@@ -20,6 +20,14 @@ const SIDEBAR_WIDTH: f32 = 240.0;
 /// Horizontal padding inside tab rows. Session rows use it as their left
 /// padding so session names line up with the tab icons below them.
 const TAB_PADDING_X: f32 = 10.0;
+/// Behind the sidebar and around the pane.
+const WINDOW_BG: u32 = 0x111113;
+/// The pane box. Matches the terminal's default background.
+const PANE_BG: u32 = 0x18181b;
+/// Gap between the pane box and the window edges.
+const PANE_INSET: f32 = 10.0;
+const PANE_RADIUS: f32 = 8.0;
+const PANE_BORDER: u32 = 0x27272c;
 /// Session names and secondary tab details.
 const MUTED_TEXT: u32 = 0x71717a;
 const TAB_TEXT: u32 = 0xb4b8bd;
@@ -543,9 +551,6 @@ impl Workspace {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(rgb(0x111113))
-            .border_r_1()
-            .border_color(rgb(0x27272a))
             .child(header)
             .child(div().id("sidebar").flex_1().overflow_y_scroll().child(list))
     }
@@ -576,6 +581,36 @@ fn icon_button(id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
 }
 
 impl Workspace {
+    /// The active tab's icon and name, shown in the strip above the terminal.
+    fn render_pane_title(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = self.active_tab().map(|(_, tab)| tab_presentation(tab));
+        div()
+            .h(px(28.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .pl_2()
+            .pr_1()
+            .text_xs()
+            .text_color(rgb(TAB_TEXT))
+            .children(look.map(|look| {
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_1p5()
+                    .child(look.icon)
+                    .child(look.name)
+                    .children(look.detail.map(|d| div().text_size(px(11.0)).text_color(rgb(MUTED_TEXT)).child(d)))
+            }))
+            .when(self.active_tab().is_some(), |d| {
+                d.child(
+                    icon_button("pane-close".into(), "×")
+                        .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::CloseTab, cx))),
+                )
+            })
+    }
+
     /// The open palette over a full-window backdrop that closes it on click.
     fn render_palette(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let palette = self.palette.as_ref()?;
@@ -630,8 +665,10 @@ impl Render for Workspace {
         let main = match self.active_terminal() {
             Some(term) => div()
                 .size_full()
-                .p_1()
-                .bg(rgb(0x18181b))
+                .px_1()
+                .pb_1()
+                // Half a terminal line of space below the pane title.
+                .pt(px((terminal_view::FONT_SIZE * terminal_view::LINE_HEIGHT / 2.0).round()))
                 .child(terminal_view::terminal_element(term.clone(), focused))
                 .into_any_element(),
             None => div()
@@ -649,11 +686,25 @@ impl Render for Workspace {
             .on_key_down(cx.listener(Self::on_key_down))
             .flex()
             .size_full()
-            .bg(rgb(0x18181b))
+            .bg(rgb(WINDOW_BG))
             .font_family(".SystemUIFont")
             .relative()
             .child(self.render_sidebar(cx))
-            .child(div().flex_1().h_full().pt(px(28.0)).child(main))
+            .child(
+                div().flex_1().h_full().py(px(PANE_INSET)).pr(px(PANE_INSET)).child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .bg(rgb(PANE_BG))
+                        .rounded(px(PANE_RADIUS))
+                        .border_1()
+                        .border_color(rgb(PANE_BORDER))
+                        .overflow_hidden()
+                        .child(self.render_pane_title(cx))
+                        .child(div().flex_1().min_h_0().child(main)),
+                ),
+            )
             .children(self.render_palette(cx))
     }
 }
