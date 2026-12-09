@@ -11,13 +11,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
+    App, Application, Bounds, ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use commands::CommandId;
 use palette::Palette;
-use terminal::{Command, Terminal};
+use terminal::{Command, Terminal, UiEvent};
 use zellij::Session;
 
 const SIDEBAR_WIDTH: f32 = 240.0;
@@ -68,6 +68,7 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_millis(16)).await;
                 let Ok(()) = this.update(cx, |this, cx| {
                     this.handle_exited_client(cx);
+                    this.handle_ui_events(cx);
                     let mut dirty = this.active_terminal().is_some_and(|t| t.take_dirty());
                     let frame = (this.started.elapsed().as_millis() / SPINNER_INTERVAL.as_millis()) as usize;
                     if frame != this.spinner_frame {
@@ -204,6 +205,17 @@ impl Workspace {
             self.run_action(&session, vec!["close-pane".into()], cx);
         } else {
             self.close_tab(&session, tab_id, cx);
+        }
+    }
+
+    /// Act on requests from the programs in every attached terminal.
+    fn handle_ui_events(&mut self, cx: &mut Context<Self>) {
+        for term in self.terminals.values() {
+            for event in term.take_ui_events() {
+                match event {
+                    UiEvent::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                }
+            }
         }
     }
 

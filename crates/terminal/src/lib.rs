@@ -17,9 +17,19 @@ pub use portable_pty::CommandBuilder as Command;
 
 type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
 
+/// Something the program in the terminal asked the app to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiEvent {
+    /// Put text on the system clipboard (OSC 52), e.g. zellij copying a
+    /// mouse selection.
+    Copy(String),
+}
+
 #[derive(Clone)]
 struct Listener {
     writer: Writer,
+    /// Events for the UI thread. The listener runs on the PTY reader thread.
+    ui_events: Arc<Mutex<Vec<UiEvent>>>,
 }
 
 impl EventListener for Listener {
@@ -27,6 +37,12 @@ impl EventListener for Listener {
         let reply = match event {
             Event::PtyWrite(s) => s,
             Event::ColorRequest(index, format) => format(palette::default_color(index)),
+            // Only OSC 52 copy is enabled (alacritty's default), so programs
+            // can write the clipboard but never read it.
+            Event::ClipboardStore(_, text) => {
+                self.ui_events.lock().unwrap().push(UiEvent::Copy(text));
+                return;
+            }
             _ => return,
         };
         let _ = self.writer.lock().unwrap().write_all(reply.as_bytes());
@@ -118,6 +134,7 @@ pub struct Terminal {
     size: Mutex<Size>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
+    ui_events: Arc<Mutex<Vec<UiEvent>>>,
 }
 
 impl Terminal {
@@ -129,7 +146,8 @@ impl Terminal {
 
         let writer: Writer = Arc::new(Mutex::new(pair.master.take_writer()?));
         let mut reader = pair.master.try_clone_reader()?;
-        let listener = Listener { writer: writer.clone() };
+        let ui_events = Arc::new(Mutex::new(Vec::new()));
+        let listener = Listener { writer: writer.clone(), ui_events: ui_events.clone() };
         let term = Arc::new(Mutex::new(Term::new(Config::default(), &size, listener)));
         let dirty = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
@@ -163,6 +181,7 @@ impl Terminal {
             size: Mutex::new(size),
             dirty,
             exited,
+            ui_events,
         })
     }
 
@@ -180,6 +199,11 @@ impl Terminal {
         self.term.lock().unwrap().resize(new);
         let _ = self.master.lock().unwrap().resize(pty_size(new));
         self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Events the program has sent for the UI since the last call.
+    pub fn take_ui_events(&self) -> Vec<UiEvent> {
+        std::mem::take(&mut *self.ui_events.lock().unwrap())
     }
 
     pub fn take_dirty(&self) -> bool {
@@ -275,4 +299,29 @@ impl Terminal {
 
 fn pty_size(s: Size) -> PtySize {
     PtySize { rows: s.rows as u16, cols: s.cols as u16, pixel_width: 0, pixel_height: 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn run(script: &str) -> Terminal {
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", script]);
+        let term = Terminal::spawn(cmd, 80, 24).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !term.has_exited() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        term
+    }
+
+    #[test]
+    fn osc52_copy_reaches_the_ui() {
+        // "hello" in base64.
+        let term = run(r"printf '\033]52;c;aGVsbG8=\007'");
+        assert_eq!(term.take_ui_events(), vec![UiEvent::Copy("hello".into())]);
+        assert!(term.take_ui_events().is_empty());
+    }
 }
