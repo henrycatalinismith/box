@@ -61,6 +61,18 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
+const RESIZE_REFRESH_DELAY: Duration = Duration::from_millis(150);
+const CLICK_REFRESH_DELAY: Duration = Duration::from_millis(50);
+const FOCUSED_PANE_BORDER: u32 = 0x3f3f46;
+/// Space between neighbouring pane boxes.
+const PANE_GAP: f32 = 4.0;
+/// Small enough that the corners don't clip pane content, which comes
+/// within a few pixels of the box edge.
+const PANE_CHROME_RADIUS: f32 = 4.0;
+/// Pane titles, matching the single-pane title strip.
+const PANE_TITLE_HEIGHT: f32 = 28.0;
+/// Between a pane's title and its content: half a terminal line.
+const PANE_TITLE_GAP: f32 = 8.0;
 
 struct Workspace {
     focus: FocusHandle,
@@ -96,6 +108,15 @@ struct Workspace {
     scroll_lines: f32,
     started: Instant,
     spinner_frame: usize,
+    /// Grid size the pane positions were last fetched for.
+    grid_size: Option<(usize, usize)>,
+    refresh_pending: bool,
+    /// A split, close or resize is waiting for zellij's new pane
+    /// positions. Until they arrive the old ones would put chrome in the
+    /// wrong places, so none is drawn.
+    layout_pending: bool,
+    /// Height kept free of grid rows for pane titles.
+    reserved_y: Pixels,
 }
 
 impl Workspace {
@@ -186,6 +207,10 @@ impl Workspace {
             scroll_lines: 0.0,
             started: Instant::now(),
             spinner_frame: 0,
+            grid_size: None,
+            refresh_pending: false,
+            layout_pending: false,
+            reserved_y: px(0.0),
         }
     }
 
@@ -233,7 +258,10 @@ impl Workspace {
                     zellij::list_sessions()
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| this.apply_sessions(result, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.layout_pending = false;
+                this.apply_sessions(result, cx);
+            });
         })
         .detach();
     }
@@ -270,20 +298,173 @@ impl Workspace {
         if let Some(dir) = then_move {
             actions.push(vec!["move-pane".into(), dir.into()]);
         }
+        self.layout_pending = true;
         self.run_actions(&session, actions, cx);
     }
 
     /// Close the focused pane, or the whole tab if it's the tab's last
     /// terminal pane (plugin panes alone would otherwise keep it open).
+    /// Zellij picks the pane: box's idea of focus lags clicks in the
+    /// terminal until the next poll.
     fn close_focused_pane(&mut self, cx: &mut Context<Self>) {
+        self.close_pane(None, cx);
+    }
+
+    /// Close a pane in the active tab (the focused one if `pane_id` is
+    /// `None`), or the whole tab if it's the tab's last terminal pane.
+    fn close_pane(&mut self, pane_id: Option<String>, cx: &mut Context<Self>) {
         let Some((session, tab)) = self.active_tab() else { return };
         let terminals = tab.panes.iter().filter(|p| !p.is_plugin && !p.is_suppressed).count();
         let (session, tab_id) = (session.to_string(), tab.id);
         if terminals > 1 {
-            self.run_action(&session, vec!["close-pane".into()], cx);
+            self.layout_pending = true;
+            cx.notify();
+            let mut args = vec!["close-pane".to_string()];
+            args.extend(pane_id.map(|id| ["--pane-id".to_string(), id]).into_iter().flatten());
+            self.run_action(&session, args, cx);
         } else {
             self.close_tab(&session, tab_id, cx);
         }
+    }
+
+    /// Focus a pane in the active tab, marking it focused until the next
+    /// poll confirms it.
+    fn focus_pane(&mut self, pane_id: u64, cx: &mut Context<Self>) {
+        let Some(session) = self.active.clone() else { return };
+        let Some(tab) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.name == session)
+            .and_then(|s| s.tabs.iter_mut().find(|t| t.active))
+        else {
+            return;
+        };
+        let Some(pane) = tab.panes.iter().find(|p| p.id == pane_id && !p.is_plugin) else { return };
+        if pane.is_focused {
+            return;
+        }
+        let qualified = pane.qualified_id();
+        for p in &mut tab.panes {
+            if !p.is_floating {
+                p.is_focused = p.id == pane_id && !p.is_plugin;
+            }
+        }
+        cx.notify();
+        self.run_action(&session, vec!["focus-pane-id".into(), qualified], cx);
+    }
+
+    /// The active tab's tiled panes, which box draws chrome around.
+    fn tiled_panes(&self) -> Vec<&zellij::Pane> {
+        let Some((_, tab)) = self.active_tab() else { return vec![] };
+        tab.panes
+            .iter()
+            .filter(|p| !p.is_floating && !p.is_suppressed && p.pane_columns > 0 && p.pane_rows > 0)
+            .collect()
+    }
+
+    /// Whether the active tab's panes have frames for box's chrome to
+    /// replace.
+    fn has_pane_frames(&self) -> bool {
+        self.tiled_panes().iter().any(|p| p.has_frame())
+    }
+
+    /// Each tiled pane with its level: how many panes are stacked above it.
+    /// Every title gets `title_extra` more height than the one grid row
+    /// zellij gives it, so a pane's content is pushed down by that much
+    /// for its own title and each title above it.
+    fn pane_levels(&self) -> Vec<(&zellij::Pane, usize)> {
+        let mut panes = self.tiled_panes();
+        panes.sort_by_key(|p| p.pane_y);
+        let mut levels: Vec<(&zellij::Pane, usize)> = vec![];
+        for pane in panes {
+            let level = levels
+                .iter()
+                .filter(|(above, _)| {
+                    above.pane_y + above.pane_rows <= pane.pane_y
+                        && above.pane_x < pane.pane_x + pane.pane_columns
+                        && pane.pane_x < above.pane_x + above.pane_columns
+                })
+                .map(|(_, level)| level + 1)
+                .max()
+                .unwrap_or(0);
+            levels.push((pane, level));
+        }
+        levels
+    }
+
+    /// Height each pane title gets beyond its grid row, plus the gap
+    /// between title and content.
+    fn title_extra(&self) -> Pixels {
+        let lh = self.term_geometry.get().map_or(px(16.0), |g| g.line_height);
+        (px(PANE_TITLE_HEIGHT + PANE_TITLE_GAP) - lh).max(px(0.0))
+    }
+
+    /// Height kept free of grid rows for the deepest stack of titles.
+    fn reserved_height(&self) -> Pixels {
+        let deepest = self.pane_levels().iter().map(|(_, level)| level + 1).max().unwrap_or(0);
+        self.title_extra() * deepest as f32
+    }
+
+    /// Grid areas to paint and where, or `None` to paint the whole grid.
+    /// Frames are themed invisible, so painting them while the layout is
+    /// pending doesn't show.
+    fn pane_regions(&self) -> Option<Vec<terminal_view::Region>> {
+        if self.layout_pending || !self.has_pane_frames() {
+            return None;
+        }
+        let extra = self.title_extra();
+        Some(
+            self.pane_levels()
+                .into_iter()
+                .map(|(p, level)| terminal_view::Region {
+                    rect: terminal_view::CellRect {
+                        x: p.pane_content_x,
+                        y: p.pane_content_y,
+                        cols: p.pane_content_columns,
+                        rows: p.pane_content_rows,
+                    },
+                    offset_y: extra * (level + 1) as f32,
+                })
+                .collect(),
+        )
+    }
+
+    /// The grid cell under a window position, following pane offsets.
+    fn cell_at(&self, position: Point<Pixels>) -> Option<(usize, usize)> {
+        let g = self.term_geometry.get()?;
+        let regions = self.pane_regions().unwrap_or_default();
+        let Some(region) = terminal_view::region_at(&regions, g.origin, g.cell_width, g.line_height, position) else {
+            return Some(g.cell_at(position));
+        };
+        let r = region.rect;
+        let x = ((position.x - g.origin.x) / g.cell_width).floor().max(0.0) as usize;
+        let y = ((position.y - g.origin.y - region.offset_y) / g.line_height).floor().max(0.0) as usize;
+        Some((x.clamp(r.x, r.x + r.cols.max(1) - 1), y.clamp(r.y, r.y + r.rows.max(1) - 1)))
+    }
+
+    /// Pane positions only arrive with the session poll, so fetch them
+    /// again shortly after the grid changes size rather than waiting.
+    fn refresh_after_resize(&mut self, cx: &mut Context<Self>) {
+        let size = self.term_geometry.get().map(|g| (g.cols, g.rows));
+        if size == self.grid_size || self.refresh_pending {
+            return;
+        }
+        if self.grid_size.is_some() {
+            self.layout_pending = true;
+        }
+        self.grid_size = size;
+        self.refresh_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RESIZE_REFRESH_DELAY).await;
+            let result = cx.background_executor().spawn(async { zellij::list_sessions() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_pending = false;
+                this.layout_pending = false;
+                this.apply_sessions(result, cx);
+                this.refresh_after_resize(cx);
+            });
+        })
+        .detach();
     }
 
     /// Act on requests from the programs in every attached terminal.
@@ -501,8 +682,7 @@ impl Workspace {
             MenuAction::RenamePane => {
                 let Some((session, tab)) = self.active_tab() else { return };
                 let Some(pane) = tab.focused_pane() else { return };
-                let kind = if pane.is_plugin { "plugin" } else { "terminal" };
-                let target = RenameTarget::Pane { session: session.to_string(), pane_id: format!("{kind}_{}", pane.id) };
+                let target = RenameTarget::Pane { session: session.to_string(), pane_id: pane.qualified_id() };
                 self.palette = Some(Palette::rename(target, pane.title.clone()));
             }
             MenuAction::ClosePane => self.close_focused_pane(cx),
@@ -656,10 +836,9 @@ impl Workspace {
 
     /// Send a mouse event to the active terminal if its program wants it.
     fn send_mouse(&self, event: mouse::Event, position: Point<Pixels>, modifiers: &Modifiers) {
-        let (Some(term), Some(geometry)) = (self.active_terminal(), self.term_geometry.get()) else {
+        let (Some(term), Some((col, row))) = (self.active_terminal(), self.cell_at(position)) else {
             return;
         };
-        let (col, row) = geometry.cell_at(position);
         let mods = mouse::Mods { shift: modifiers.shift, alt: modifiers.alt, ctrl: modifiers.control };
         if let Some(bytes) = mouse::encode(event, col, row, mods, term.mouse_mode()) {
             term.write(&bytes);
@@ -672,6 +851,13 @@ impl Workspace {
         self.mouse_button = Some(button);
         self.send_mouse(mouse::Event::Press(button), event.position, &event.modifiers);
         cx.stop_propagation();
+        // A click can move zellij's focus; pick it up for the chrome.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CLICK_REFRESH_DELAY).await;
+            let result = cx.background_executor().spawn(async { zellij::list_sessions() }).await;
+            let _ = this.update(cx, |this, cx| this.apply_sessions(result, cx));
+        })
+        .detach();
     }
 
     fn on_terminal_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -1042,13 +1228,17 @@ fn to_mouse_button(button: MouseButton) -> Option<mouse::Button> {
 
 fn tab_presentation(tab: &zellij::Tab) -> procinfo::Presentation {
     match tab.focused_pane() {
-        Some(pane) => procinfo::present(&procinfo::PaneInfo {
-            command: pane.pane_command.as_deref(),
-            title: &pane.title,
-            cwd: pane.pane_cwd.as_deref(),
-        }),
+        Some(pane) => pane_presentation(pane),
         None => procinfo::Presentation { icon: "⚙️", name: tab.name.clone(), detail: None },
     }
+}
+
+fn pane_presentation(pane: &zellij::Pane) -> procinfo::Presentation {
+    procinfo::present(&procinfo::PaneInfo {
+        command: pane.pane_command.as_deref(),
+        title: &pane.title,
+        cwd: pane.pane_cwd.as_deref(),
+    })
 }
 
 fn icon_button(id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -1126,6 +1316,125 @@ impl Workspace {
             })
     }
 
+    /// A box for each tiled pane, drawn in the zellij frame cells the
+    /// terminal leaves unpainted, with the pane's title and close button
+    /// in its top frame row. Zellij puts one divider cell between
+    /// neighbouring panes, owned by one of them, so boxes are placed from
+    /// the content areas and split each divider evenly.
+    /// Titles of panes on the top edge act as the window's titlebar.
+    fn render_pane_chrome(&self, window: &Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let (cw, lh) = terminal_view::cell_size(window);
+        let extra = self.title_extra();
+        let grid_rows = self.term_geometry.get().map_or(0, |g| g.rows);
+        let grid_bottom = lh * grid_rows as f32 + self.reserved_height();
+        self.pane_levels()
+            .into_iter()
+            .filter(|(p, _)| p.has_frame())
+            .map(|(pane, level)| {
+                let pane_id = pane.id;
+                let qualified = pane.qualified_id();
+                let at_window_top = pane.pane_y == 0;
+                let look = pane_presentation(pane);
+                let title_height = px(PANE_TITLE_HEIGHT);
+                let title = div()
+                    .id(SharedString::from(format!("pane-title-{pane_id}")))
+                    .h(title_height)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pl_2()
+                    .pr_0p5()
+                    .text_xs()
+                    .text_color(rgb(if pane.is_focused { TAB_TEXT_BRIGHT } else { TAB_TEXT }))
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&this.focus);
+                            this.focus_pane(pane_id, cx);
+                            this.dragging_title = at_window_top;
+                        }),
+                    )
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging_title = false))
+                    .on_mouse_move(cx.listener(|this, _, window, _| {
+                        if this.dragging_title {
+                            this.dragging_title = false;
+                            window.start_window_move();
+                        }
+                    }))
+                    .when(at_window_top, |d| {
+                        d.on_click(|event: &gpui::ClickEvent, window, _| {
+                            if event.click_count() == 2 {
+                                window.titlebar_double_click();
+                            }
+                        })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            this.focus_pane(pane_id, cx);
+                            this.open_context_menu(
+                                e.position,
+                                vec![("Rename Pane", MenuAction::RenamePane), ("Close Pane", MenuAction::ClosePane)],
+                                cx,
+                            )
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_1p5()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(look.icon)
+                            .child(look.name)
+                            .children(look.detail.map(|d| div().text_size(px(11.0)).text_color(rgb(MUTED_TEXT)).child(d))),
+                    )
+                    .child(
+                        icon_button(format!("pane-close-{pane_id}"), "×")
+                            .flex_none()
+                            .size(title_height.min(px(20.0)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_pane(Some(qualified.clone()), cx);
+                            })),
+                    );
+                // Reach halfway into the divider (or the window padding at
+                // the grid's edges), short of a small gap.
+                let margin_x = cw / 2.0 - px(PANE_GAP / 2.0);
+                let margin_y = lh / 2.0 - px(PANE_GAP / 2.0);
+                let left = cw * pane.pane_content_x as f32 - margin_x;
+                let right = cw * (pane.pane_content_x + pane.pane_content_columns) as f32 + margin_x;
+                let top = lh * pane.pane_y as f32 + extra * level as f32;
+                // Panes along the bottom stretch to it: columns with fewer
+                // titles stacked in them leave spare height there.
+                let bottom = if pane.pane_y + pane.pane_rows >= grid_rows {
+                    grid_bottom + margin_y
+                } else {
+                    lh * (pane.pane_content_y + pane.pane_content_rows) as f32 + extra * (level + 1) as f32 + margin_y
+                };
+                div()
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .w(right - left)
+                    .h(bottom - top)
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(PANE_BG))
+                    .rounded(px(PANE_CHROME_RADIUS))
+                    .border_1()
+                    .border_color(rgb(if pane.is_focused { FOCUSED_PANE_BORDER } else { PANE_BORDER }))
+                    .child(title)
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     /// The open palette over a full-window backdrop that closes it on click.
     fn render_palette(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let palette = self.palette.as_ref()?;
@@ -1173,8 +1482,12 @@ impl Workspace {
     fn cursor_bounds(&self) -> Option<Bounds<Pixels>> {
         let (term, g) = (self.active_terminal()?, self.term_geometry.get()?);
         let (row, col) = term.cursor_position();
+        let offset = self
+            .pane_regions()
+            .and_then(|rs| rs.into_iter().find(|r| r.rect.contains(col, row)))
+            .map_or(px(0.0), |r| r.offset_y);
         Some(Bounds::new(
-            gpui::point(g.origin.x + g.cell_width * col as f32, g.origin.y + g.line_height * row as f32),
+            gpui::point(g.origin.x + g.cell_width * col as f32, g.origin.y + g.line_height * row as f32 + offset),
             size(g.cell_width, g.line_height),
         ))
     }
@@ -1288,13 +1601,24 @@ impl Render for Workspace {
             _ => "box".into(),
         };
         window.set_window_title(&title);
+        self.refresh_after_resize(cx);
+        let regions = self.pane_regions();
+        let chrome = self.has_pane_frames();
+        // Keep the grid's size while a layout change is pending.
+        if regions.is_some() {
+            self.reserved_y = self.reserved_height();
+        } else if !chrome {
+            self.reserved_y = px(0.0);
+        }
         let main = match self.active_terminal() {
             Some(term) => div()
                 .size_full()
-                .px_1()
-                .pb_1()
-                // Half a terminal line of space below the pane title.
-                .pt(px((terminal_view::FONT_SIZE * terminal_view::LINE_HEIGHT / 2.0).round()))
+                .when(!chrome, |d| {
+                    d.px_1()
+                        .pb_1()
+                        // Half a terminal line of space below the pane title.
+                        .pt(px((terminal_view::FONT_SIZE * terminal_view::LINE_HEIGHT / 2.0).round()))
+                })
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_terminal_mouse_down))
                 .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_terminal_mouse_down))
                 .on_mouse_down(MouseButton::Right, cx.listener(Self::on_terminal_mouse_down))
@@ -1307,7 +1631,8 @@ impl Render for Workspace {
                 .on_mouse_move(cx.listener(Self::on_terminal_mouse_move))
                 .on_scroll_wheel(cx.listener(Self::on_terminal_scroll))
                 .relative()
-                .child(terminal_view::terminal_element(term.clone(), focused, self.term_geometry.clone()))
+                .children(if regions.is_some() { self.render_pane_chrome(window, cx) } else { vec![] })
+                .child(terminal_view::terminal_element(term.clone(), focused, self.term_geometry.clone(), regions, self.reserved_y))
                 .child({
                     let (focus, entity) = (self.focus.clone(), cx.entity());
                     gpui::canvas(
@@ -1363,7 +1688,10 @@ impl Render for Workspace {
             )
             .child(self.render_sidebar(cx))
             .child(
-                div().flex_1().h_full().py(px(PANE_INSET)).pr(px(PANE_INSET)).child(
+                div().flex_1().h_full().py(px(PANE_INSET)).pr(px(PANE_INSET)).child(if chrome {
+                    // Each pane draws its own box.
+                    div().size_full().child(main)
+                } else {
                     div()
                         .size_full()
                         .flex()
@@ -1374,8 +1702,8 @@ impl Render for Workspace {
                         .border_color(rgb(PANE_BORDER))
                         .overflow_hidden()
                         .child(self.render_pane_title(true, cx))
-                        .child(div().flex_1().min_h_0().child(main)),
-                ),
+                        .child(div().flex_1().min_h_0().child(main))
+                }),
             )
             .children(self.render_marked_text())
             .children(self.render_palette(cx))

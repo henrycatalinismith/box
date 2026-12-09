@@ -4,7 +4,15 @@
 
 - Nerd Font icons render as `?` boxes: Menlo lacks them. Use a Nerd Font or a fallback font chain.
 - Box-drawing joins (e.g. `╭─`) are slightly misaligned. Draw box-drawing/block glyphs procedurally like other terminals do.
-- Box attaches with its own zellij config (`~/Library/Application Support/box/zellij/`), replacing the user's: a layout without tab/status bars, no pane frames, locked mode. It only applies to sessions box creates; pre-existing sessions keep their own layouts and bars.
+- Box attaches with its own zellij config (`~/Library/Application Support/box/zellij/`), replacing the user's: a layout without tab/status bars, pane frames on and locked mode. It only applies to sessions box creates; pre-existing sessions keep their own layouts and bars.
+
+## Pane chrome
+
+- Zellij draws pane frames, and box hides them: the terminal only paints each pane's content area (`pane_content_*` from `list-panes`) and native boxes with titles and close buttons fill the frame cells. With frames, zellij gives every pane a top title row and puts one shared divider cell between neighbours, which the boxes split between them.
+- Pane positions come from the session poll, plus an extra fetch when the grid changes size. After a split, close or resize, no chrome is drawn until the new positions arrive, rather than drawing it in the old places. Regions that no longer fit the grid are ignored and the whole grid is painted. Box's zellij theme (`crates/zellij/assets/theme.kdl`, zellij's default with frames in the pane background colour) keeps frames invisible whenever they're painted.
+- Each box is placed from the pane's content area, reaching halfway into the divider zellij puts between panes. The divider belongs to one of the two panes, so the panes' outer rects can't be used directly.
+- Pane titles are 28px with an 8px gap below, the same as the single-pane strip, though zellij only gives them one grid row. Each pane's content is drawn further down by the extra height, once for its own title and once for each pane stacked above it. The grid has fewer rows to make room for the deepest stack. Painting, the cursor and mouse mapping all use these per-pane offsets (`terminal_view::Region`). Panes along the bottom stretch to fill spare height in columns with fewer titles stacked.
+- Floating panes aren't given chrome yet. Panes with no frames (sessions from before frames were on) get the old single title strip.
 
 
 ## Process detection

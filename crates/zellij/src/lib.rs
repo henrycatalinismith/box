@@ -36,6 +36,24 @@ pub struct Pane {
     pub attention: Attention,
     #[serde(default)]
     pub program_status: Vec<ProgramStatus>,
+    /// Where the pane sits in the tab, in cells, including its frame.
+    #[serde(default)]
+    pub pane_x: usize,
+    #[serde(default)]
+    pub pane_y: usize,
+    #[serde(default)]
+    pub pane_columns: usize,
+    #[serde(default)]
+    pub pane_rows: usize,
+    /// The pane's content area, inside its frame.
+    #[serde(default)]
+    pub pane_content_x: usize,
+    #[serde(default)]
+    pub pane_content_y: usize,
+    #[serde(default)]
+    pub pane_content_columns: usize,
+    #[serde(default)]
+    pub pane_content_rows: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -57,6 +75,17 @@ impl Pane {
     pub fn is_busy(&self) -> bool {
         is_busy_state(&self.attention.status)
             || self.program_status.iter().any(|p| is_busy_state(&p.state))
+    }
+
+    /// Whether zellij draws a frame around the pane. Sessions started
+    /// before box turned frames on have none.
+    pub fn has_frame(&self) -> bool {
+        self.pane_content_y > self.pane_y
+    }
+
+    /// The id zellij's `--pane-id` options take.
+    pub fn qualified_id(&self) -> String {
+        format!("{}_{}", if self.is_plugin { "plugin" } else { "terminal" }, self.id)
     }
 }
 
@@ -185,8 +214,14 @@ const LAYOUT: &str = "layout {
 }
 ";
 
-/// Write box's own zellij config, which has no tab or status bars, no pane
-/// frames and starts locked so the native UI owns all the chrome and keys.
+/// zellij's default theme with pane frames drawn in the pane background
+/// colour, so frame cells painted before box's pane positions catch up
+/// don't show.
+const THEME: &str = include_str!("../assets/theme.kdl");
+
+/// Write box's own zellij config, which has no tab or status bars and starts
+/// locked so the native UI owns all the chrome and keys. Pane frames stay
+/// on: box hides them and draws its own chrome in the space they take.
 /// It replaces the user's zellij config rather than merging with it.
 fn write_config() -> Result<std::path::PathBuf> {
     let home = std::env::var_os("HOME").context("HOME isn't set")?;
@@ -200,10 +235,12 @@ fn write_config() -> Result<std::path::PathBuf> {
         format!(
             "default_layout {:?}\n\
              default_mode \"locked\"\n\
-             pane_frames false\n\
+             pane_frames true\n\
              simplified_ui true\n\
              show_startup_tips false\n\
-             show_release_notes false\n",
+             show_release_notes false\n\
+             theme \"box\"\n\
+             {THEME}",
             layout.to_string_lossy()
         ),
     )?;

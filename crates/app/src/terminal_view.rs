@@ -184,18 +184,143 @@ fn paint_cursor(
     }
 }
 
+/// A rectangle of grid cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellRect {
+    pub x: usize,
+    pub y: usize,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl CellRect {
+    pub fn contains(&self, col: usize, row: usize) -> bool {
+        (self.x..self.x + self.cols).contains(&col) && (self.y..self.y + self.rows).contains(&row)
+    }
+}
+
+/// Part of the grid to paint, shifted down by `offset_y` from where the
+/// grid would put it. Panes are shifted to make room for their titles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Region {
+    pub rect: CellRect,
+    pub offset_y: Pixels,
+}
+
+impl Region {
+    /// Window-space top-left of a cell in this region.
+    pub fn cell_origin(&self, origin: Point<Pixels>, cw: Pixels, lh: Pixels, col: usize, row: usize) -> Point<Pixels> {
+        point(origin.x + cw * col as f32, origin.y + lh * row as f32 + self.offset_y)
+    }
+
+    /// Window-space bounds of the whole region.
+    pub fn bounds(&self, origin: Point<Pixels>, cw: Pixels, lh: Pixels) -> Bounds<Pixels> {
+        let r = self.rect;
+        Bounds::new(self.cell_origin(origin, cw, lh, r.x, r.y), size(cw * r.cols as f32, lh * r.rows as f32))
+    }
+}
+
+/// The region a window position falls in: the one containing it, or else
+/// the nearest, so drags past a pane's edge stay in that pane.
+pub fn region_at(regions: &[Region], origin: Point<Pixels>, cw: Pixels, lh: Pixels, position: Point<Pixels>) -> Option<Region> {
+    let distance = |r: &Region| {
+        let b = r.bounds(origin, cw, lh);
+        let dx = (b.origin.x - position.x).max(position.x - (b.origin.x + b.size.width)).max(px(0.0));
+        let dy = (b.origin.y - position.y).max(position.y - (b.origin.y + b.size.height)).max(px(0.0));
+        f32::from(dx) + f32::from(dy)
+    };
+    regions.iter().copied().min_by(|a, b| distance(a).total_cmp(&distance(b)))
+}
+
+/// Paint the cells of `row` from `cols` at `y`.
+#[allow(clippy::too_many_arguments)]
+fn paint_row(
+    snap: &Snapshot,
+    row: usize,
+    cols: std::ops::Range<usize>,
+    origin_x: Pixels,
+    y: Pixels,
+    cw: Pixels,
+    lh: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let cells = &snap.cells[row];
+    let end = cols.end.min(cells.len());
+    let mut col = cols.start;
+    while col < end {
+        let Some(first) = &cells[col] else {
+            col += 1;
+            continue;
+        };
+        let x = origin_x + cw * col as f32;
+        if box_drawing::is_drawn(first.ch) {
+            let cell = Bounds::new(point(x, y), size(cw, lh));
+            if first.style.bg != snap.default_bg {
+                window.paint_quad(fill(cell, color(first.style.bg)));
+            }
+            box_drawing::paint(first.ch, cell, color(first.style.fg), window);
+            col += 1;
+            continue;
+        }
+        // Group a run of same-styled, single-width cells.
+        let start = col;
+        let style = first.style;
+        let mut text = String::new();
+        let mut width = 0;
+        while col < end {
+            match &cells[col] {
+                // Wide cells and cells with combining marks are
+                // shaped on their own (see paint_text).
+                Some(c)
+                    if c.style == style
+                        && ((!c.wide && c.combining.is_none()) || col == start)
+                        && !box_drawing::is_drawn(c.ch) =>
+                {
+                    text.push(c.ch);
+                    if let Some(marks) = &c.combining {
+                        text.push_str(marks);
+                    }
+                    width += if c.wide { 2 } else { 1 };
+                    col += if c.wide { 2 } else { 1 };
+                    if c.wide || c.combining.is_some() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        if style.bg != snap.default_bg {
+            window.paint_quad(fill(Bounds::new(point(x, y), size(cw * width as f32, lh)), color(style.bg)));
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        paint_text(text, width, &style, color(style.fg), point(x, y), cw, lh, window, cx);
+    }
+}
+
 /// A canvas that sizes the terminal to fit its bounds and paints its grid.
 /// The grid's geometry is written to `geometry` on every paint.
+///
+/// `reserved_y` is height kept free of grid rows, for pane titles. With
+/// `regions`, only cells inside them are painted, each at its own offset,
+/// leaving the rest (zellij's pane frames) for native chrome. Regions
+/// that don't fit the grid are stale, from before a resize, so the whole
+/// grid is painted.
 pub fn terminal_element(
     term: Arc<Terminal>,
     focused: bool,
     geometry: Rc<Cell<Option<Geometry>>>,
+    regions: Option<Vec<Region>>,
+    reserved_y: Pixels,
 ) -> impl IntoElement {
     canvas(
         move |bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
             let (cw, lh) = cell_size(window);
             let cols = (bounds.size.width / cw).floor() as usize;
-            let rows = (bounds.size.height / lh).floor() as usize;
+            let rows = ((bounds.size.height - reserved_y).max(px(0.0)) / lh).floor() as usize;
             let scale = window.scale_factor();
             let device = |v: Pixels| (f32::from(v) * scale).round() as u16;
             term.resize(cols, rows, device(cw), device(lh));
@@ -209,73 +334,34 @@ pub fn terminal_element(
             (term.snapshot(), cw, lh)
         },
         move |bounds, (snap, cw, lh): (Snapshot, Pixels, Pixels), window, cx| {
-            window.paint_quad(fill(bounds, color(snap.default_bg)));
             let origin = bounds.origin;
+            let whole = Region { rect: CellRect { x: 0, y: 0, cols: snap.cols, rows: snap.rows }, offset_y: px(0.0) };
+            let regions = match regions.filter(|rs| {
+                rs.iter().all(|r| r.rect.x + r.rect.cols <= snap.cols && r.rect.y + r.rect.rows <= snap.rows)
+            }) {
+                Some(rs) => rs,
+                None => {
+                    window.paint_quad(fill(bounds, color(snap.default_bg)));
+                    vec![whole]
+                }
+            };
 
-            for (row, cells) in snap.cells.iter().enumerate() {
-                let y = origin.y + lh * row as f32;
-                let mut col = 0;
-                while col < cells.len() {
-                    let Some(first) = &cells[col] else {
-                        col += 1;
-                        continue;
-                    };
-                    let x = origin.x + cw * col as f32;
-                    if box_drawing::is_drawn(first.ch) {
-                        let cell = Bounds::new(point(x, y), size(cw, lh));
-                        if first.style.bg != snap.default_bg {
-                            window.paint_quad(fill(cell, color(first.style.bg)));
-                        }
-                        box_drawing::paint(first.ch, cell, color(first.style.fg), window);
-                        col += 1;
-                        continue;
-                    }
-                    // Group a run of same-styled, single-width cells.
-                    let start = col;
-                    let style = first.style;
-                    let mut text = String::new();
-                    let mut width = 0;
-                    while col < cells.len() {
-                        match &cells[col] {
-                            // Wide cells and cells with combining marks are
-                            // shaped on their own (see paint_text).
-                            Some(c)
-                                if c.style == style
-                                    && ((!c.wide && c.combining.is_none()) || col == start)
-                                    && !box_drawing::is_drawn(c.ch) =>
-                            {
-                                text.push(c.ch);
-                                if let Some(marks) = &c.combining {
-                                    text.push_str(marks);
-                                }
-                                width += if c.wide { 2 } else { 1 };
-                                col += if c.wide { 2 } else { 1 };
-                                if c.wide || c.combining.is_some() {
-                                    break;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-
-                    if style.bg != snap.default_bg {
-                        window.paint_quad(fill(
-                            Bounds::new(point(x, y), size(cw * width as f32, lh)),
-                            color(style.bg),
-                        ));
-                    }
-                    if text.trim().is_empty() {
-                        continue;
-                    }
-                    paint_text(text, width, &style, color(style.fg), point(x, y), cw, lh, window, cx);
+            for region in &regions {
+                window.paint_quad(fill(region.bounds(origin, cw, lh), color(snap.default_bg)));
+                let r = region.rect;
+                for row in r.y..r.y + r.rows {
+                    let y = region.cell_origin(origin, cw, lh, 0, row).y;
+                    paint_row(&snap, row, r.x..r.x + r.cols, origin.x, y, cw, lh, window, cx);
                 }
             }
 
             if let Some(cursor) = snap.cursor
                 && cursor.row < snap.rows
                 && cursor.col < snap.cols
+                && let Some(region) = regions.iter().find(|r| r.rect.contains(cursor.col, cursor.row))
             {
-                paint_cursor(&snap, cursor, focused, origin, cw, lh, window, cx);
+                let shifted = point(origin.x, origin.y + region.offset_y);
+                paint_cursor(&snap, cursor, focused, shifted, cw, lh, window, cx);
             }
         },
     )
