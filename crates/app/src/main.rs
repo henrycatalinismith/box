@@ -371,6 +371,12 @@ impl Workspace {
                 }
             }
             CommandId::CloseTab => self.close_focused_pane(cx),
+            CommandId::Paste => {
+                let text = cx.read_from_clipboard().and_then(|item| item.text());
+                if let (Some(term), Some(text)) = (self.active_terminal(), text) {
+                    term.paste(&text);
+                }
+            }
             CommandId::SplitRight => self.split("right", cx),
             CommandId::SplitLeft => self.split("left", cx),
             CommandId::SplitDown => self.split("down", cx),

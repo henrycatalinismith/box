@@ -6,6 +6,7 @@ use gpui::Keystroke;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandId {
     NewTab,
+    Paste,
     CloseTab,
     SplitRight,
     SplitLeft,
@@ -84,6 +85,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::NewTab, name: "New Tab", shortcut: Some(cmd("t")) },
     // Closes the focused pane, and the tab with it if that was its last pane.
     Command { id: CommandId::CloseTab, name: "Close Tab", shortcut: Some(cmd("w")) },
+    Command { id: CommandId::Paste, name: "Paste", shortcut: Some(cmd("v")) },
     Command { id: CommandId::SplitRight, name: "Split Pane Right", shortcut: Some(cmd_shift("right")) },
     Command { id: CommandId::SplitLeft, name: "Split Pane Left", shortcut: Some(cmd_shift("left")) },
     Command { id: CommandId::SplitDown, name: "Split Pane Down", shortcut: Some(cmd_shift("down")) },

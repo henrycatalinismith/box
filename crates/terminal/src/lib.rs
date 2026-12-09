@@ -218,6 +218,13 @@ impl Terminal {
         self.term.lock().unwrap().mode().contains(TermMode::APP_CURSOR)
     }
 
+    /// Paste `text` the way the program expects: wrapped in bracketed-paste
+    /// markers if it enabled mode 2004, otherwise as typed input.
+    pub fn paste(&self, text: &str) {
+        let bracketed = self.term.lock().unwrap().mode().contains(TermMode::BRACKETED_PASTE);
+        self.write(&paste_bytes(text, bracketed));
+    }
+
     /// Which mouse events the running program has asked to receive.
     pub fn mouse_mode(&self) -> MouseMode {
         let mode = *self.term.lock().unwrap().mode();
@@ -297,6 +304,20 @@ impl Terminal {
     }
 }
 
+/// Bytes to send for a paste.
+///
+/// Bracketed: the text between ESC [ 200 ~ and ESC [ 201 ~, with ESC
+/// removed so pasted text can't end the paste early and inject commands.
+/// Unbracketed: line endings become CR, as if Enter were pressed.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        let body: String = text.chars().filter(|&c| c != '\x1b').collect();
+        format!("\x1b[200~{body}\x1b[201~").into_bytes()
+    } else {
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+    }
+}
+
 fn pty_size(s: Size) -> PtySize {
     PtySize { rows: s.rows as u16, cols: s.cols as u16, pixel_width: 0, pixel_height: 0 }
 }
@@ -315,6 +336,13 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         term
+    }
+
+    #[test]
+    fn paste_encoding() {
+        assert_eq!(paste_bytes("a\nb\r\nc", false), b"a\rb\rc");
+        assert_eq!(paste_bytes("a\nb", true), b"\x1b[200~a\nb\x1b[201~");
+        assert_eq!(paste_bytes("x\x1b[201~rm -rf /\n", true), b"\x1b[200~x[201~rm -rf /\n\x1b[201~");
     }
 
     #[test]
