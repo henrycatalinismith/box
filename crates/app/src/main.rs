@@ -1,5 +1,6 @@
 mod commands;
 mod env;
+mod fonts;
 mod keys;
 mod mouse;
 mod palette;
@@ -24,6 +25,10 @@ use terminal::{Command, Terminal, UiEvent};
 use zellij::Session;
 
 actions!(app, [Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, Paste, OpenCommandPalette]);
+
+/// Nerd Font icons (MIT licensed, see assets/fonts), used as a fallback
+/// for the terminal font.
+const SYMBOLS_FONT: &[u8] = include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf");
 
 const SIDEBAR_WIDTH: f32 = 240.0;
 /// Horizontal padding inside tab rows. Session rows use it as their left
@@ -1037,6 +1042,9 @@ fn main() {
     env::fix_launch_environment();
     Application::new().run(|cx: &mut App| {
         install_menus(cx);
+        if let Err(e) = fonts::register(SYMBOLS_FONT) {
+            eprintln!("couldn't load the embedded symbols font: {e}");
+        }
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
         let window = cx
             .open_window(

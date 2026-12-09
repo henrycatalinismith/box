@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, Font, Point, FontStyle, FontWeight, Hsla, IntoElement, Pixels, Rgba, SharedString,
+    App, Bounds, Font, FontFallbacks, Point, FontStyle, FontWeight, Hsla, IntoElement, Pixels, Rgba, SharedString,
     Styled, TextRun, UnderlineStyle, Window, canvas, fill, font, point, px, size,
 };
 use terminal::{Rgb8, Snapshot, Style, Terminal};
@@ -11,6 +11,17 @@ use terminal::{Rgb8, Snapshot, Style, Terminal};
 pub const FONT_FAMILY: &str = "Menlo";
 pub const FONT_SIZE: f32 = 13.0;
 pub const LINE_HEIGHT: f32 = 1.25;
+/// Tried in order for characters the main font lacks. Symbols Nerd Font
+/// Mono is embedded in the app (see main), so Nerd Font icons work
+/// without the user installing a patched font.
+const FALLBACK_FONTS: &[&str] = &["Symbols Nerd Font Mono", "Apple Color Emoji", "Apple Symbols", "PingFang SC"];
+
+/// The terminal's font, with its fallback chain.
+pub fn terminal_font() -> Font {
+    let mut f = font(FONT_FAMILY);
+    f.fallbacks = Some(FontFallbacks::from_fonts(FALLBACK_FONTS.iter().map(|s| s.to_string()).collect()));
+    f
+}
 
 fn color(c: Rgb8) -> Hsla {
     Rgba { r: c.r as f32 / 255.0, g: c.g as f32 / 255.0, b: c.b as f32 / 255.0, a: 1.0 }.into()
@@ -18,7 +29,7 @@ fn color(c: Rgb8) -> Hsla {
 
 pub fn cell_size(window: &Window) -> (Pixels, Pixels) {
     let text = window.text_system();
-    let font_id = text.resolve_font(&font(FONT_FAMILY));
+    let font_id = text.resolve_font(&terminal_font());
     let width = text
         .advance(font_id, px(FONT_SIZE), 'm')
         .map(|s| s.width)
@@ -27,7 +38,7 @@ pub fn cell_size(window: &Window) -> (Pixels, Pixels) {
 }
 
 fn run_font(style: &Style) -> Font {
-    let mut f = font(FONT_FAMILY);
+    let mut f = terminal_font();
     if style.bold {
         f.weight = FontWeight::BOLD;
     }
