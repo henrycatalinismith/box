@@ -1,4 +1,5 @@
 mod commands;
+mod env;
 mod keys;
 mod mouse;
 mod palette;
@@ -284,6 +285,7 @@ impl Workspace {
             cmd.args(&argv[1..]);
             cmd.env("TERM", "xterm-256color");
             cmd.env("COLORTERM", "truecolor");
+            cmd.env("TERM_PROGRAM", "box");
             cmd.env_remove("ZELLIJ");
             cmd.env_remove("ZELLIJ_SESSION_NAME");
             if let Some(home) = std::env::var_os("HOME") {
@@ -993,6 +995,7 @@ fn install_menus(cx: &mut App) {
 }
 
 fn main() {
+    env::fix_launch_environment();
     Application::new().run(|cx: &mut App| {
         install_menus(cx);
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);

@@ -80,7 +80,13 @@ fn zellij() -> Command {
 }
 
 fn run(cmd: &mut Command) -> Result<String> {
-    let out = cmd.output().context("failed to run zellij")?;
+    let out = match cmd.output() {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("zellij isn't installed, or isn't on PATH")
+        }
+        Err(e) => return Err(e).context("failed to run zellij"),
+    };
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
