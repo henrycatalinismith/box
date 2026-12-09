@@ -13,6 +13,13 @@ use terminal::{Command, Terminal};
 use zellij::Session;
 
 const SIDEBAR_WIDTH: f32 = 240.0;
+/// Horizontal padding inside tab rows. Session rows use it as their left
+/// padding so session names line up with the tab icons below them.
+const TAB_PADDING_X: f32 = 10.0;
+/// Session names and secondary tab details.
+const MUTED_TEXT: u32 = 0x71717a;
+const TAB_TEXT: u32 = 0xb4b8bd;
+const TAB_TEXT_BRIGHT: u32 = 0xe6e8eb;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
 
@@ -23,6 +30,9 @@ struct Workspace {
     collapsed: HashSet<String>,
     terminals: HashMap<String, Arc<Terminal>>,
     error: Option<String>,
+    /// Tab under the mouse. Tracked here because gpui's hover styles don't
+    /// change text colour: text is laid out before hover state is known.
+    hovered_tab: Option<(String, u64)>,
     started: Instant,
     spinner_frame: usize,
 }
@@ -70,6 +80,7 @@ impl Workspace {
             collapsed: HashSet::new(),
             terminals: HashMap::new(),
             error: None,
+            hovered_tab: None,
             started: Instant::now(),
             spinner_frame: 0,
         }
@@ -350,8 +361,8 @@ impl Workspace {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div().flex().flex_col().gap_1().p_2();
-        for session in &self.sessions {
+        let mut list = div().flex().flex_col().gap_0p5().p_2();
+        for (i, session) in self.sessions.iter().enumerate() {
             let is_active = self.active.as_deref() == Some(&session.name);
             let collapsed = self.collapsed.contains(&session.name);
             let name = session.name.clone();
@@ -362,14 +373,14 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_2()
+                    .when(i > 0, |d| d.mt_2())
+                    .pl(px(TAB_PADDING_X))
+                    .pr_2()
                     .py_1()
-                    .rounded_md()
+                    .rounded_full()
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(0x71717a))
-                    .when(is_active, |d| d.bg(rgb(0x27272a)))
-                    .hover(|d| d.bg(rgb(0x2f2f33)))
+                    .text_color(rgb(MUTED_TEXT))
                     .group(SharedString::from(format!("session-row-{name}")))
                     .child(session.name.clone())
                     .map(|row| {
@@ -411,33 +422,54 @@ impl Workspace {
                 let tab_id = tab.id;
                 let selected = is_active && tab.active;
                 let look = tab_presentation(tab);
+                let hovered = self.hovered_tab.as_ref().is_some_and(|(s, id)| *s == session.name && *id == tab_id);
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("tab-{}-{tab_id}", session.name)))
                         .flex()
                         .items_center()
                         .gap_2()
-                        .ml_3()
-                        .px_2()
+                        .px(px(TAB_PADDING_X))
                         .py_1()
-                        .rounded_md()
+                        .rounded_full()
                         .text_sm()
-                        .text_color(rgb(0xa1a1aa))
-                        .when(selected, |d| d.bg(rgb(0x27272a)).text_color(rgb(0xf4f4f5)))
-                        .hover(|d| d.bg(rgb(0x2f2f33)))
+                        .text_color(rgb(if selected || hovered { TAB_TEXT_BRIGHT } else { TAB_TEXT }))
+                        .when(selected, |d| d.bg(rgb(0x27272a)))
+                        .on_hover({
+                            let key = (session.name.clone(), tab_id);
+                            cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    this.hovered_tab = Some(key.clone());
+                                } else if this.hovered_tab.as_ref() == Some(&key) {
+                                    this.hovered_tab = None;
+                                }
+                                cx.notify();
+                            })
+                        })
                         .group(SharedString::from(format!("tab-row-{}-{tab_id}", session.name)))
                         .child(if tab.is_busy() {
                             div()
                                 .flex_none()
                                 .w(px(20.0))
-                                .flex()
-                                .justify_center()
                                 .text_color(rgb(0x60a5fa))
                                 .child(SPINNER[self.spinner_frame % SPINNER.len()])
                         } else {
-                            div().flex_none().w(px(20.0)).flex().justify_center().child(look.icon)
+                            div().flex_none().w(px(20.0)).child(look.icon)
                         })
-                        .child(div().flex_1().overflow_hidden().text_ellipsis().whitespace_nowrap().child(look.name))
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .flex()
+                                .items_baseline()
+                                .gap_1()
+                                .child(look.name)
+                                .children(
+                                    look.detail.map(|d| div().text_xs().text_color(rgb(MUTED_TEXT)).child(d)),
+                                ),
+                        )
                         .child({
                             let name = session.name.clone();
                             icon_button(format!("close-{}-{tab_id}", session.name), "×")
@@ -495,7 +527,7 @@ fn tab_presentation(tab: &zellij::Tab) -> procinfo::Presentation {
             title: &pane.title,
             cwd: pane.pane_cwd.as_deref(),
         }),
-        None => procinfo::Presentation { icon: "⚙️", name: tab.name.clone() },
+        None => procinfo::Presentation { icon: "⚙️", name: tab.name.clone(), detail: None },
     }
 }
 
@@ -506,7 +538,7 @@ fn icon_button(id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
         .items_center()
         .justify_center()
         .size(px(20.0))
-        .rounded_sm()
+        .rounded_full()
         .text_color(rgb(0x8b8b94))
         .hover(|d| d.bg(rgb(0x3f3f46)).text_color(rgb(0xf4f4f5)))
         .child(label)
