@@ -6,7 +6,6 @@ use serde::Deserialize;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
     pub name: String,
-    pub exited: bool,
     pub tabs: Vec<Tab>,
 }
 
@@ -98,9 +97,12 @@ pub fn list_sessions() -> Result<Vec<Session>> {
         .lines()
         .filter_map(|line| {
             let name = line.split_whitespace().next()?.to_string();
-            let exited = line.contains("EXITED");
-            let tabs = if exited { vec![] } else { list_tabs(&name).unwrap_or_default() };
-            Some(Session { name, exited, tabs })
+            // Exited sessions are resurrectable but not running; skip them.
+            if line.contains("EXITED") {
+                return None;
+            }
+            let tabs = list_tabs(&name).unwrap_or_default();
+            Some(Session { name, tabs })
         })
         .collect())
 }

@@ -85,7 +85,7 @@ impl Workspace {
                 sessions.sort_by_key(|s| known(&s.name).unwrap_or(usize::MAX));
                 self.sessions = sessions;
                 if self.active.is_none()
-                    && let Some(first) = self.sessions.iter().find(|s| !s.exited)
+                    && let Some(first) = self.sessions.first()
                 {
                     let name = first.name.clone();
                     self.activate(&name, cx);
@@ -183,7 +183,7 @@ impl Workspace {
         let next = self.sessions[pos.min(self.sessions.len())..]
             .iter()
             .chain(self.sessions.iter())
-            .find(|s| !s.exited)
+            .next()
             .map(|s| s.name.clone());
         if let Some(next) = next {
             self.activate(&next, cx);
@@ -274,7 +274,7 @@ impl Workspace {
     fn nav_order(&self) -> Vec<(String, u64)> {
         self.sessions
             .iter()
-            .filter(|s| !s.exited && !self.collapsed.contains(&s.name))
+            .filter(|s| !self.collapsed.contains(&s.name))
             .flat_map(|s| s.tabs.iter().map(|t| (s.name.clone(), t.id)))
             .collect()
     }
@@ -367,12 +367,12 @@ impl Workspace {
                     .rounded_md()
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(if session.exited { rgb(0x6b6b73) } else { rgb(0xe4e4e7) })
+                    .text_color(rgb(0xe4e4e7))
                     .when(is_active, |d| d.bg(rgb(0x27272a)))
                     .hover(|d| d.bg(rgb(0x2f2f33)))
                     .group(SharedString::from(format!("session-row-{name}")))
                     .child(session.name.clone())
-                    .when(!session.exited, |row| {
+                    .map(|row| {
                         let group = SharedString::from(format!("session-row-{name}"));
                         let new_tab_name = session.name.clone();
                         row.child(
