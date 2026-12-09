@@ -32,6 +32,8 @@ actions!(app, [Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, Paste, OpenComma
 const SYMBOLS_FONT: &[u8] = include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf");
 
 const SIDEBAR_WIDTH: f32 = 240.0;
+const SIDEBAR_MIN_WIDTH: f32 = 160.0;
+const SIDEBAR_MAX_WIDTH: f32 = 480.0;
 /// Horizontal padding inside tab rows. Session rows use it as their left
 /// padding so session names line up with the tab icons below them.
 const TAB_PADDING_X: f32 = 10.0;
@@ -63,6 +65,9 @@ struct Workspace {
     collapsed: HashSet<String>,
     terminals: HashMap<String, Arc<Terminal>>,
     error: Option<String>,
+    sidebar_width: f32,
+    /// Whether the sidebar edge is being dragged.
+    resizing_sidebar: bool,
     /// Tab under the mouse. Tracked here because gpui's hover styles don't
     /// change text colour: text is laid out before hover state is known.
     hovered_tab: Option<(String, u64)>,
@@ -157,6 +162,8 @@ impl Workspace {
             collapsed: HashSet::new(),
             terminals: HashMap::new(),
             error: None,
+            sidebar_width: SIDEBAR_WIDTH,
+            resizing_sidebar: false,
             hovered_tab: None,
             palette: None,
             title: None,
@@ -711,14 +718,38 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::NewTab, cx))),
             );
 
+        let handle = div()
+            .id("sidebar-resize")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right(px(-3.0))
+            .w(px(6.0))
+            .cursor_col_resize()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.resizing_sidebar = true;
+                    cx.stop_propagation();
+                }),
+            )
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.sidebar_width = SIDEBAR_WIDTH;
+                    cx.notify();
+                }
+            }));
+
         div()
-            .w(px(SIDEBAR_WIDTH))
+            .w(px(self.sidebar_width))
             .h_full()
             .flex_none()
             .flex()
             .flex_col()
+            .relative()
             .child(header)
             .child(div().id("sidebar").flex_1().overflow_y_scroll().child(list))
+            .child(handle)
     }
 }
 
@@ -1014,6 +1045,23 @@ impl Render for Workspace {
             .bg(rgb(WINDOW_BG))
             .font_family(".SystemUIFont")
             .relative()
+            .when(self.resizing_sidebar, |el| el.cursor_col_resize())
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.resizing_sidebar {
+                    let x = f32::from(event.position.x);
+                    this.sidebar_width = x.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.resizing_sidebar {
+                        this.resizing_sidebar = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.render_sidebar(cx))
             .child(
                 div().flex_1().h_full().py(px(PANE_INSET)).pr(px(PANE_INSET)).child(
