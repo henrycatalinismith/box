@@ -88,7 +88,7 @@ pub struct Command {
 
 pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::NewTab, name: "New Tab", shortcut: Some(cmd("t")) },
-    Command { id: CommandId::NewSession, name: "New Session", shortcut: None },
+    Command { id: CommandId::NewSession, name: "New Session", shortcut: Some(cmd("n")) },
     // Closes the focused pane, and the tab with it if that was its last pane.
     Command { id: CommandId::CloseTab, name: "Close Tab", shortcut: Some(cmd("w")) },
     Command { id: CommandId::Paste, name: "Paste", shortcut: Some(cmd("v")) },
