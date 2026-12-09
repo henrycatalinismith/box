@@ -120,12 +120,30 @@ pub enum MouseReport {
     Motion,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorStyle {
+    Block,
+    /// A thin vertical bar, e.g. helix's insert mode.
+    Beam,
+    Underline,
+    HollowBlock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    pub row: usize,
+    pub col: usize,
+    pub style: CursorStyle,
+}
+
 pub struct Snapshot {
     pub cols: usize,
     pub rows: usize,
     /// `rows` rows of `cols` cells. Wide-char spacer cells are `None`.
     pub cells: Vec<Vec<Option<Cell>>>,
-    pub cursor: Option<(usize, usize)>,
+    pub cursor: Option<Cursor>,
+    /// Cursor colour set by the program (OSC 12), if any.
+    pub cursor_color: Option<Rgb8>,
     pub default_bg: Rgb8,
 }
 
@@ -321,12 +339,18 @@ impl Terminal {
             });
         }
 
-        let cursor = (content.cursor.shape != CursorShape::Hidden).then(|| {
-            let p = content.cursor.point;
-            ((p.line.0 + offset).max(0) as usize, p.column.0)
-        });
+        let p = content.cursor.point;
+        let style = match content.cursor.shape {
+            CursorShape::Hidden => None,
+            CursorShape::Block => Some(CursorStyle::Block),
+            CursorShape::Beam => Some(CursorStyle::Beam),
+            CursorShape::Underline => Some(CursorStyle::Underline),
+            CursorShape::HollowBlock => Some(CursorStyle::HollowBlock),
+        };
+        let cursor = style.map(|style| Cursor { row: (p.line.0 + offset).max(0) as usize, col: p.column.0, style });
+        let cursor_color = colors[NamedColor::Cursor].map(Rgb8::from);
 
-        Snapshot { cols, rows, cells, cursor, default_bg }
+        Snapshot { cols, rows, cells, cursor, cursor_color, default_bg }
     }
 }
 

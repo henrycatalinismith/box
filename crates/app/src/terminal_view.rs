@@ -7,7 +7,7 @@ use gpui::{
     Styled, TextRun, UnderlineStyle, Window, canvas, fill, font, point, px, size,
 };
 use crate::box_drawing;
-use terminal::{Rgb8, Snapshot, Style, Terminal};
+use terminal::{CursorStyle, Rgb8, Snapshot, Style, Terminal};
 
 pub const FONT_FAMILY: &str = "Menlo";
 pub const FONT_SIZE: f32 = 13.0;
@@ -68,6 +68,81 @@ impl Geometry {
     }
 }
 
+/// Shape and paint a run of same-styled text starting at `at`.
+#[allow(clippy::too_many_arguments)]
+fn paint_text(
+    text: String,
+    style: &Style,
+    fg: Hsla,
+    at: Point<Pixels>,
+    cw: Pixels,
+    lh: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let run = TextRun {
+        len: text.len(),
+        font: run_font(style),
+        color: fg,
+        background_color: None,
+        underline: style.underline.then(|| UnderlineStyle { thickness: px(1.0), color: Some(fg), wavy: false }),
+        strikethrough: None,
+    };
+    let line = window.text_system().shape_line(SharedString::from(text), px(FONT_SIZE), &[run], Some(cw));
+    let _ = line.paint(at, lh, window, cx);
+}
+
+/// Default cursor colour when the program hasn't set one.
+const CURSOR: Rgb8 = Rgb8 { r: 0xd8, g: 0xd8, b: 0xd8 };
+
+/// Paint the cursor in the shape the program asked for. A focused block
+/// cursor is solid with the character under it redrawn in the background
+/// colour; an unfocused terminal always shows a hollow block.
+#[allow(clippy::too_many_arguments)]
+fn paint_cursor(
+    snap: &Snapshot,
+    cursor: terminal::Cursor,
+    focused: bool,
+    origin: Point<Pixels>,
+    cw: Pixels,
+    lh: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let cell = snap.cells[cursor.row][cursor.col].as_ref();
+    let wide = cell.is_some_and(|c| c.wide);
+    let pos = point(origin.x + cw * cursor.col as f32, origin.y + lh * cursor.row as f32);
+    let width = if wide { cw * 2.0 } else { cw };
+    let bar = px(2.0);
+    let cursor_color = color(snap.cursor_color.unwrap_or(CURSOR));
+
+    let style = if focused { cursor.style } else { CursorStyle::HollowBlock };
+    match style {
+        CursorStyle::Block => {
+            window.paint_quad(fill(Bounds::new(pos, size(width, lh)), cursor_color));
+            if let Some(c) = cell
+                && !c.ch.is_whitespace()
+            {
+                let behind = c.style.bg;
+                if box_drawing::is_drawn(c.ch) {
+                    box_drawing::paint(c.ch, Bounds::new(pos, size(cw, lh)), color(behind), window);
+                } else {
+                    paint_text(c.ch.to_string(), &c.style, color(behind), pos, cw, lh, window, cx);
+                }
+            }
+        }
+        CursorStyle::Beam => window.paint_quad(fill(Bounds::new(pos, size(bar, lh)), cursor_color)),
+        CursorStyle::Underline => {
+            window.paint_quad(fill(Bounds::new(point(pos.x, pos.y + lh - bar), size(width, bar)), cursor_color))
+        }
+        CursorStyle::HollowBlock => window.paint_quad(gpui::outline(
+            Bounds::new(pos, size(width, lh)),
+            cursor_color,
+            gpui::BorderStyle::Solid,
+        )),
+    }
+}
+
 /// A canvas that sizes the terminal to fit its bounds and paints its grid.
 /// The grid's geometry is written to `geometry` on every paint.
 pub fn terminal_element(
@@ -93,7 +168,6 @@ pub fn terminal_element(
         move |bounds, (snap, cw, lh): (Snapshot, Pixels, Pixels), window, cx| {
             window.paint_quad(fill(bounds, color(snap.default_bg)));
             let origin = bounds.origin;
-            let font_size = px(FONT_SIZE);
 
             for (row, cells) in snap.cells.iter().enumerate() {
                 let y = origin.y + lh * row as f32;
@@ -145,42 +219,15 @@ pub fn terminal_element(
                     if text.trim().is_empty() {
                         continue;
                     }
-                    let fg = color(style.fg);
-                    let run = TextRun {
-                        len: text.len(),
-                        font: run_font(&style),
-                        color: fg,
-                        background_color: None,
-                        underline: style.underline.then(|| UnderlineStyle {
-                            thickness: px(1.0),
-                            color: Some(fg),
-                            wavy: false,
-                        }),
-                        strikethrough: None,
-                    };
-                    let line = window.text_system().shape_line(
-                        SharedString::from(text),
-                        font_size,
-                        &[run],
-                        Some(cw),
-                    );
-                    let _ = line.paint(point(x, y), lh, window, cx);
+                    paint_text(text, &style, color(style.fg), point(x, y), cw, lh, window, cx);
                 }
             }
 
-            if let Some((row, col)) = snap.cursor
-                && row < snap.rows
-                && col < snap.cols
+            if let Some(cursor) = snap.cursor
+                && cursor.row < snap.rows
+                && cursor.col < snap.cols
             {
-                let pos = point(origin.x + cw * col as f32, origin.y + lh * row as f32);
-                let cursor_color = color(Rgb8 { r: 0xd8, g: 0xd8, b: 0xd8 });
-                if focused {
-                    window.paint_quad(fill(Bounds::new(pos, size(cw, lh)), cursor_color.opacity(0.6)));
-                } else {
-                    window.paint_quad(
-                        gpui::outline(Bounds::new(pos, size(cw, lh)), cursor_color, gpui::BorderStyle::Solid),
-                    );
-                }
+                paint_cursor(&snap, cursor, focused, origin, cw, lh, window, cx);
             }
         },
     )
