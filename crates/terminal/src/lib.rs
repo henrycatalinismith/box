@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
@@ -502,10 +502,36 @@ const RESIZE_SETTLE: Duration = Duration::from_millis(50);
 /// redraw. Dragging a window edge changes the size every frame, so
 /// resizing immediately would send a storm of redraws. The local grid is
 /// still resized immediately (in Terminal::resize); only the PTY waits.
+///
+/// A program that's still starting up can miss a SIGWINCH, because it
+/// reads the size before it installs its handler. zellij then stays at
+/// its startup size for good. So if the size changed during startup, it's
+/// set again once startup is over, with a one-row nudge so the kernel
+/// actually signals (it doesn't for an unchanged size).
 fn spawn_resizer(master: Box<dyn MasterPty + Send>) -> mpsc::Sender<PtySize> {
     let (tx, rx) = mpsc::channel::<PtySize>();
+    let startup_over = Instant::now() + STARTUP;
     thread::spawn(move || {
-        while let Ok(mut size) = rx.recv() {
+        let mut reassert: Option<PtySize> = None;
+        loop {
+            let first = match reassert {
+                Some(size) => match rx.recv_timeout(startup_over.saturating_duration_since(Instant::now())) {
+                    Ok(newer) => newer,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        reassert = None;
+                        let nudged = PtySize { rows: size.rows.saturating_sub(1).max(1), ..size };
+                        let _ = master.resize(nudged);
+                        let _ = master.resize(size);
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                },
+                None => match rx.recv() {
+                    Ok(size) => size,
+                    Err(_) => return,
+                },
+            };
+            let mut size = first;
             loop {
                 match rx.recv_timeout(RESIZE_SETTLE) {
                     Ok(newer) => size = newer,
@@ -517,10 +543,16 @@ fn spawn_resizer(master: Box<dyn MasterPty + Send>) -> mpsc::Sender<PtySize> {
                 }
             }
             let _ = master.resize(size);
+            if Instant::now() < startup_over {
+                reassert = Some(size);
+            }
         }
     });
     tx
 }
+
+/// How long after spawning a program might still miss a SIGWINCH.
+const STARTUP: Duration = Duration::from_millis(1000);
 
 /// Bytes to send for a paste.
 ///
@@ -668,6 +700,17 @@ mod tests {
         wait_for_exit(&term);
         // stty size prints "rows cols".
         assert!(screen_text(&term).contains("39 110"), "{}", screen_text(&term));
+    }
+
+    #[test]
+    fn a_resize_during_startup_is_signalled_again_later() {
+        // Like zellij: the resize lands before the WINCH trap exists.
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", "sleep 0.3; trap 'stty size; exit' WINCH; sleep 3"]);
+        let term = Terminal::spawn(cmd, 80, 24).unwrap();
+        term.resize(120, 40, 16, 34);
+        wait_for_exit(&term);
+        assert!(screen_text(&term).contains("40 120"), "{}", screen_text(&term));
     }
 
     #[test]
