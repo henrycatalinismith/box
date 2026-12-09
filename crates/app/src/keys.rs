@@ -1,5 +1,18 @@
 use gpui::Keystroke;
 
+/// Whether `ks` just types text, with no modifiers that change its meaning
+/// (Shift is fine). These go through macOS text input instead of being
+/// encoded here, so composition and input methods work.
+pub fn is_text_input(ks: &Keystroke) -> bool {
+    let m = &ks.modifiers;
+    if m.control || m.alt || m.platform || m.function {
+        return false;
+    }
+    ks.key_char
+        .as_deref()
+        .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control))
+}
+
 /// Translate a gpui keystroke into the bytes a terminal application expects.
 pub fn to_bytes(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     let m = &ks.modifiers;
@@ -101,4 +114,40 @@ pub fn to_bytes(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         return Some(b" ".to_vec());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A keystroke with key_char filled in the way macOS reports it.
+    fn ks(s: &str) -> Keystroke {
+        let mut ks = Keystroke::parse(s).unwrap();
+        let m = ks.modifiers;
+        ks.key_char = match ks.key.as_str() {
+            _ if m.control || m.platform => None,
+            "space" => Some(" ".into()),
+            "enter" => Some("\r".into()),
+            "tab" => Some("\t".into()),
+            k if k.chars().count() == 1 => {
+                Some(if m.shift { k.to_uppercase() } else { k.to_string() })
+            }
+            _ => None,
+        };
+        ks
+    }
+
+    #[test]
+    fn text_input_routing() {
+        assert!(is_text_input(&ks("a")));
+        assert!(is_text_input(&ks("shift-a")));
+        assert!(is_text_input(&ks("space")));
+        assert!(!is_text_input(&ks("ctrl-a")));
+        assert!(!is_text_input(&ks("alt-a")));
+        assert!(!is_text_input(&ks("cmd-a")));
+        assert!(!is_text_input(&ks("enter")));
+        assert!(!is_text_input(&ks("backspace")));
+        assert!(!is_text_input(&ks("up")));
+        assert!(!is_text_input(&ks("tab")));
+    }
 }

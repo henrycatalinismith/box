@@ -218,6 +218,13 @@ impl Terminal {
         self.term.lock().unwrap().mode().contains(TermMode::APP_CURSOR)
     }
 
+    /// The cursor's 0-based (row, column) on screen.
+    pub fn cursor_position(&self) -> (usize, usize) {
+        let term = self.term.lock().unwrap();
+        let point = term.grid().cursor.point;
+        (point.line.0.max(0) as usize, point.column.0)
+    }
+
     /// Paste `text` the way the program expects: wrapped in bracketed-paste
     /// markers if it enabled mode 2004, otherwise as typed input.
     pub fn paste(&self, text: &str) {

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, ClipboardItem, Context, KeyBinding, Menu, MenuItem, SystemMenuType, actions, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
+    App, Application, Bounds, ClipboardItem, ElementInputHandler, EntityInputHandler, UTF16Selection, Context, KeyBinding, Menu, MenuItem, SystemMenuType, actions, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
@@ -56,6 +56,9 @@ struct Workspace {
     term_geometry: Rc<Cell<Option<terminal_view::Geometry>>>,
     /// Button held down over the terminal, for drag reports.
     mouse_button: Option<mouse::Button>,
+    /// Text being composed by macOS text input (a dead key, the accent
+    /// picker or an IME), shown at the cursor until it's committed.
+    marked_text: Option<String>,
     /// Scroll distance not yet sent, in lines. Trackpads scroll in pixels.
     scroll_lines: f32,
     started: Instant,
@@ -110,6 +113,7 @@ impl Workspace {
             palette: None,
             term_geometry: Rc::new(Cell::new(None)),
             mouse_button: None,
+            marked_text: None,
             scroll_lines: 0.0,
             started: Instant::now(),
             spinner_frame: 0,
@@ -455,8 +459,8 @@ impl Workspace {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        cx.stop_propagation();
         if let Some(palette) = &mut self.palette {
+            cx.stop_propagation();
             match palette.on_key_down(event) {
                 palette::Outcome::Handled => {}
                 palette::Outcome::Close => self.palette = None,
@@ -469,7 +473,14 @@ impl Workspace {
             return;
         }
         if let Some(id) = commands::for_keystroke(&event.keystroke) {
+            cx.stop_propagation();
             self.run_command(id, cx);
+            return;
+        }
+        // Leave plain text unhandled so macOS text input gets it: it comes
+        // back through the input handler (replace_text_in_range), which is
+        // what makes dead keys, press-and-hold accents and IMEs work.
+        if keys::is_text_input(&event.keystroke) {
             return;
         }
         let Some(term) = self.active_terminal() else { return };
@@ -744,6 +755,110 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// Window-space bounds of the terminal cell under the cursor.
+    fn cursor_bounds(&self) -> Option<Bounds<Pixels>> {
+        let (term, g) = (self.active_terminal()?, self.term_geometry.get()?);
+        let (row, col) = term.cursor_position();
+        Some(Bounds::new(
+            gpui::point(g.origin.x + g.cell_width * col as f32, g.origin.y + g.line_height * row as f32),
+            size(g.cell_width, g.line_height),
+        ))
+    }
+
+    /// In-progress composition, drawn over the cursor cell.
+    fn render_marked_text(&self) -> Option<impl IntoElement> {
+        let text = self.marked_text.as_ref()?;
+        let at = self.cursor_bounds()?;
+        Some(
+            div()
+                .absolute()
+                .left(at.origin.x)
+                .top(at.origin.y)
+                .h(at.size.height)
+                .flex()
+                .items_center()
+                .bg(rgb(PANE_BG))
+                .border_b_1()
+                .border_color(rgb(TAB_TEXT_BRIGHT))
+                .font_family(terminal_view::FONT_FAMILY)
+                .text_size(px(terminal_view::FONT_SIZE))
+                .text_color(rgb(TAB_TEXT_BRIGHT))
+                .child(text.clone()),
+        )
+    }
+}
+
+/// macOS text input for the terminal. The terminal has no editable text
+/// buffer, so ranges are mostly meaningless: committed text is written
+/// straight to the program, and only the marked (composing) text is kept.
+impl EntityInputHandler for Workspace {
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        let len = self.marked_text.as_ref().map_or(0, |t| t.encode_utf16().count());
+        Some(UTF16Selection { range: len..len, reversed: false })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        self.marked_text.as_ref().map(|t| 0..t.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_text = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = None;
+        if let Some(term) = self.active_terminal() {
+            term.write(text.as_bytes());
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = (!text.is_empty()).then(|| text.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // Where macOS puts the accent picker and IME candidate window.
+        self.cursor_bounds()
+    }
+
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        None
+    }
+}
+
 impl Focusable for Workspace {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -771,7 +886,19 @@ impl Render for Workspace {
                 .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_terminal_mouse_up))
                 .on_mouse_move(cx.listener(Self::on_terminal_mouse_move))
                 .on_scroll_wheel(cx.listener(Self::on_terminal_scroll))
+                .relative()
                 .child(terminal_view::terminal_element(term.clone(), focused, self.term_geometry.clone()))
+                .child({
+                    let (focus, entity) = (self.focus.clone(), cx.entity());
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx)
+                        },
+                    )
+                    .absolute()
+                    .size_full()
+                })
                 .into_any_element(),
             None => div()
                 .size_full()
@@ -813,6 +940,7 @@ impl Render for Workspace {
                         .child(div().flex_1().min_h_0().child(main)),
                 ),
             )
+            .children(self.render_marked_text())
             .children(self.render_palette(cx))
     }
 }
