@@ -1456,7 +1456,7 @@ fn main() {
                     titlebar: Some(TitlebarOptions {
                         title: Some("box".into()),
                         appears_transparent: true,
-                        traffic_light_position: Some(gpui::point(px(12.0), px(12.0))),
+                        traffic_light_position: Some(gpui::point(px(8.0 + TAB_PADDING_X), px(8.0 + TAB_PADDING_X))),
                     }),
                     ..Default::default()
                 },
