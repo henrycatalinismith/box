@@ -4,12 +4,6 @@ use gpui::{Div, KeyDownEvent, MouseButton, SharedString, div, prelude::*, px, rg
 
 use crate::commands::{self, Command, CommandId};
 
-const PANEL_BG: u32 = 0x1c1c20;
-const PANEL_BORDER: u32 = 0x34343a;
-const SELECTED_BG: u32 = 0x2563eb;
-const TEXT: u32 = 0xe6e8eb;
-const MUTED: u32 = 0x71717a;
-const SELECTED_MUTED: u32 = 0xdbeafe;
 
 #[derive(Default)]
 pub struct Palette {
@@ -127,13 +121,13 @@ pub fn render(
         .px_4()
         .py_3()
         .text_sm()
-        .when(palette.rename.is_none(), |d| d.border_b_1().border_color(rgb(PANEL_BORDER)))
+        .when(palette.rename.is_none(), |d| d.border_b_1().border_color(rgb(crate::config::theme().panel_border)))
         .when(palette.query.is_empty(), |d| {
             let placeholder = if palette.rename.is_some() { "New name" } else { "Search commands" };
-            d.child(caret()).child(div().text_color(rgb(MUTED)).child(placeholder))
+            d.child(caret()).child(div().text_color(rgb(crate::config::theme().muted_text)).child(placeholder))
         })
         .when(!palette.query.is_empty(), |d| {
-            d.child(div().text_color(rgb(TEXT)).child(palette.query.clone())).child(caret())
+            d.child(div().text_color(rgb(crate::config::theme().tab_text_bright)).child(palette.query.clone())).child(caret())
         });
 
     let results = palette.results();
@@ -146,7 +140,7 @@ pub fn render(
         .flex_col()
         .gap_0p5();
     if results.is_empty() {
-        list = list.child(div().px_3().py_2().text_sm().text_color(rgb(MUTED)).child("No matching commands"));
+        list = list.child(div().px_3().py_2().text_sm().text_color(rgb(crate::config::theme().muted_text)).child("No matching commands"));
     }
     for (i, command) in results.iter().enumerate() {
         let selected = i == palette.selected;
@@ -161,13 +155,13 @@ pub fn render(
                 .py_1p5()
                 .rounded_lg()
                 .text_sm()
-                .text_color(rgb(TEXT))
-                .when(selected, |d| d.bg(rgb(SELECTED_BG)))
+                .text_color(rgb(crate::config::theme().tab_text_bright))
+                .when(selected, |d| d.bg(rgb(crate::config::theme().panel_selected_bg)))
                 .child(command.name_when(palette.sidebar_visible))
                 .children(command.shortcut.map(|s| {
                     div()
                         .text_xs()
-                        .text_color(rgb(if selected { SELECTED_MUTED } else { MUTED }))
+                        .text_color(rgb(if selected { crate::config::theme().panel_selected_muted } else { crate::config::theme().muted_text }))
                         .child(s.label())
                 }))
                 .on_hover(move |hovered, window, cx| {
@@ -183,9 +177,9 @@ pub fn render(
         .w(px(500.0))
         .flex()
         .flex_col()
-        .bg(rgb(PANEL_BG))
+        .bg(rgb(crate::config::theme().panel_bg))
         .border_1()
-        .border_color(rgb(PANEL_BORDER))
+        .border_color(rgb(crate::config::theme().panel_border))
         .rounded_xl()
         .shadow_lg()
         .overflow_hidden()
@@ -195,5 +189,5 @@ pub fn render(
 }
 
 fn caret() -> Div {
-    div().w(px(1.5)).h(px(16.0)).bg(rgb(SELECTED_BG))
+    div().w(px(1.5)).h(px(16.0)).bg(rgb(crate::config::theme().panel_selected_bg))
 }

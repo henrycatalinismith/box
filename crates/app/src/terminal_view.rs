@@ -9,8 +9,6 @@ use gpui::{
 use crate::box_drawing;
 use terminal::{CursorStyle, Underline, Rgb8, Snapshot, Style, Terminal};
 
-pub const FONT_FAMILY: &str = "Menlo";
-pub const FONT_SIZE: f32 = 13.0;
 pub const LINE_HEIGHT: f32 = 1.25;
 /// Tried in order for characters the main font lacks. Symbols Nerd Font
 /// Mono is embedded in the app (see main), so Nerd Font icons work
@@ -19,7 +17,7 @@ const FALLBACK_FONTS: &[&str] = &["Symbols Nerd Font Mono", "Apple Color Emoji",
 
 /// The terminal's font, with its fallback chain.
 pub fn terminal_font() -> Font {
-    let mut f = font(FONT_FAMILY);
+    let mut f = font(crate::config::get().font_family);
     f.fallbacks = Some(FontFallbacks::from_fonts(FALLBACK_FONTS.iter().map(|s| s.to_string()).collect()));
     f
 }
@@ -31,11 +29,12 @@ fn color(c: Rgb8) -> Hsla {
 pub fn cell_size(window: &Window) -> (Pixels, Pixels) {
     let text = window.text_system();
     let font_id = text.resolve_font(&terminal_font());
+    let size = crate::config::get().font_size;
     let width = text
-        .advance(font_id, px(FONT_SIZE), 'm')
+        .advance(font_id, px(size), 'm')
         .map(|s| s.width)
-        .unwrap_or(px(FONT_SIZE * 0.6));
-    (width, px((FONT_SIZE * LINE_HEIGHT).round()))
+        .unwrap_or(px(size * 0.6));
+    (width, px((size * LINE_HEIGHT).round()))
 }
 
 fn run_font(style: &Style) -> Font {
@@ -100,7 +99,7 @@ fn paint_text(
     // next cell. Text with more characters than cells is a single cell with
     // combining marks (see the grid painter), so let it shape naturally.
     let force = (text.chars().count() <= cells).then_some(cw);
-    let line = window.text_system().shape_line(SharedString::from(text), px(FONT_SIZE), &[run], force);
+    let line = window.text_system().shape_line(SharedString::from(text), px(crate::config::get().font_size), &[run], force);
     let _ = line.paint(at, lh, window, cx);
     paint_underline(style.underline, line_color, at, cw * cells as f32, lh, window);
 }

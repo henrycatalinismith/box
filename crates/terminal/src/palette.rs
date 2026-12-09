@@ -1,35 +1,40 @@
+use std::sync::RwLock;
+
 use alacritty_terminal::vte::ansi::Rgb;
 
-const ANSI: [(u8, u8, u8); 16] = [
-    (0x1d, 0x1f, 0x21),
-    (0xcc, 0x66, 0x66),
-    (0xb5, 0xbd, 0x68),
-    (0xf0, 0xc6, 0x74),
-    (0x81, 0xa2, 0xbe),
-    (0xb2, 0x94, 0xbb),
-    (0x8a, 0xbe, 0xb7),
-    (0xc5, 0xc8, 0xc6),
-    (0x66, 0x66, 0x66),
-    (0xd5, 0x4e, 0x53),
-    (0xb9, 0xca, 0x4a),
-    (0xe7, 0xc5, 0x47),
-    (0x7a, 0xa6, 0xda),
-    (0xc3, 0x97, 0xd8),
-    (0x70, 0xc0, 0xb1),
-    (0xea, 0xea, 0xea),
-];
+/// The default foreground, background and 16 ANSI colours, which programs
+/// get unless they set their own with OSC 4/10/11.
+#[derive(Clone, Copy, Debug)]
+pub struct Colors {
+    pub foreground: u32,
+    pub background: u32,
+    pub ansi: [u32; 16],
+}
 
-pub const FOREGROUND: Rgb = Rgb { r: 0xd8, g: 0xd8, b: 0xd8 };
-pub const BACKGROUND: Rgb = Rgb { r: 0x18, g: 0x18, b: 0x1b };
+static COLORS: RwLock<Colors> = RwLock::new(Colors {
+    foreground: 0xd8d8d8,
+    background: 0x18181b,
+    ansi: [
+        0x1d1f21, 0xcc6666, 0xb5bd68, 0xf0c674, 0x81a2be, 0xb294bb, 0x8abeb7, 0xc5c8c6, 0x666666, 0xd54e53, 0xb9ca4a,
+        0xe7c547, 0x7aa6da, 0xc397d8, 0x70c0b1, 0xeaeaea,
+    ],
+});
+
+/// Replace the default colours for every terminal.
+pub fn set_colors(colors: Colors) {
+    *COLORS.write().unwrap_or_else(|e| e.into_inner()) = colors;
+}
+
+fn rgb(c: u32) -> Rgb {
+    Rgb { r: (c >> 16) as u8, g: (c >> 8) as u8, b: c as u8 }
+}
 
 /// Default colour for an xterm-style colour index, including alacritty's
 /// named colours (256 = foreground, 257 = background, 258 = cursor, 259.. = dim).
 pub fn default_color(index: usize) -> Rgb {
+    let colors = *COLORS.read().unwrap_or_else(|e| e.into_inner());
     match index {
-        0..=15 => {
-            let (r, g, b) = ANSI[index];
-            Rgb { r, g, b }
-        }
+        0..=15 => rgb(colors.ansi[index]),
         16..=231 => {
             let i = index - 16;
             let level = |v: usize| if v == 0 { 0 } else { (v * 40 + 55) as u8 };
@@ -39,11 +44,11 @@ pub fn default_color(index: usize) -> Rgb {
             let v = (8 + (index - 232) * 10) as u8;
             Rgb { r: v, g: v, b: v }
         }
-        257 => BACKGROUND,
+        257 => rgb(colors.background),
         259..=266 => {
             let c = default_color(index - 259);
             Rgb { r: c.r / 3 * 2, g: c.g / 3 * 2, b: c.b / 3 * 2 }
         }
-        _ => FOREGROUND,
+        _ => rgb(colors.foreground),
     }
 }

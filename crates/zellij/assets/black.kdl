@@ -1,5 +1,5 @@
 themes {
-    box {
+    black {
         text_unselected {
             base 215 215 215
             background 11 11 11

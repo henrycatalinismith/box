@@ -4,10 +4,6 @@ use std::rc::Rc;
 
 use gpui::{AnyElement, MouseButton, Pixels, Point, SharedString, anchored, deferred, div, prelude::*, px, rgb};
 
-const PANEL_BG: u32 = 0x1c1c20;
-const PANEL_BORDER: u32 = 0x34343a;
-const HOVER_BG: u32 = 0x2563eb;
-const TEXT: u32 = 0xe6e8eb;
 
 #[derive(Clone, Debug)]
 pub enum MenuAction {
@@ -39,13 +35,13 @@ pub fn render(
         .p_1()
         .flex()
         .flex_col()
-        .bg(rgb(PANEL_BG))
+        .bg(rgb(crate::config::theme().panel_bg))
         .border_1()
-        .border_color(rgb(PANEL_BORDER))
+        .border_color(rgb(crate::config::theme().panel_border))
         .rounded_lg()
         .shadow_lg()
         .text_sm()
-        .text_color(rgb(TEXT))
+        .text_color(rgb(crate::config::theme().tab_text_bright))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
     for (i, (label, action)) in menu.items.iter().enumerate() {
@@ -56,7 +52,7 @@ pub fn render(
                 .px_3()
                 .py_1()
                 .rounded_md()
-                .hover(|d| d.bg(rgb(HOVER_BG)))
+                .hover(|d| d.bg(rgb(crate::config::theme().panel_selected_bg)))
                 .child(*label)
                 .on_click(move |_, window, cx| pick(Some(action.clone()), window, cx)),
         );

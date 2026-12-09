@@ -20,6 +20,7 @@ pub enum CommandId {
     RenamePane,
     ToggleSidebar,
     CommandPalette,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +105,7 @@ pub const COMMANDS: &[Command] = &[
     // Named for what it does now; see Command::name_when.
     Command { id: CommandId::ToggleSidebar, name: "Hide Sidebar", shortcut: Some(cmd("/")) },
     Command { id: CommandId::CommandPalette, name: "Command Palette", shortcut: Some(cmd_shift("p")) },
+    Command { id: CommandId::Settings, name: "Settings", shortcut: Some(cmd(",")) },
 ];
 
 impl Command {

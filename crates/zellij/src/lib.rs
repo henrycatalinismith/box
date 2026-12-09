@@ -287,10 +287,22 @@ const LAYOUT: &str = "layout {
 }
 ";
 
-/// zellij's default theme with pane frames drawn in the pane background
-/// colour, so frame cells painted before box's pane positions catch up
-/// don't show.
-const THEME: &str = include_str!("../assets/theme.kdl");
+/// box's themes, with pane frames drawn in the pane background colour, so
+/// frame cells painted before box's pane positions catch up don't show.
+const THEMES: &[(&str, &str)] = &[
+    ("black", include_str!("../assets/black.kdl")),
+    ("darkstar", include_str!("../assets/darkstar.kdl")),
+];
+
+static THEME: std::sync::Mutex<&str> = std::sync::Mutex::new("black");
+
+/// Switch to one of box's themes. Running sessions pick it up when zellij
+/// notices its config file changed.
+pub fn set_theme(name: &str) -> Result<()> {
+    let (name, _) = THEMES.iter().find(|(n, _)| *n == name).context("unknown theme")?;
+    *THEME.lock().unwrap_or_else(|e| e.into_inner()) = name;
+    write_config().map(|_| ())
+}
 
 /// Write box's own zellij config, which starts locked so the native UI owns
 /// all the chrome and keys. Pane frames stay on: box hides them and draws
@@ -298,6 +310,8 @@ const THEME: &str = include_str!("../assets/theme.kdl");
 /// client, which shows the compact bar box hides.
 /// It replaces the user's zellij config rather than merging with it.
 fn write_config() -> Result<std::path::PathBuf> {
+    let theme = *THEME.lock().unwrap_or_else(|e| e.into_inner());
+    let kdl = THEMES.iter().find(|(n, _)| *n == theme).map_or("", |(_, kdl)| kdl);
     let home = std::env::var_os("HOME").context("HOME isn't set")?;
     let dir = std::path::Path::new(&home).join("Library/Application Support/box/zellij");
     std::fs::create_dir_all(&dir)?;
@@ -314,8 +328,8 @@ fn write_config() -> Result<std::path::PathBuf> {
              show_startup_tips false\n\
              show_release_notes false\n\
              web_sharing \"on\"\n\
-             theme \"box\"\n\
-             {THEME}",
+             theme {theme:?}\n\
+             {kdl}",
             layout.to_string_lossy()
         ),
     )?;

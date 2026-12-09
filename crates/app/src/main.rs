@@ -1,12 +1,15 @@
 mod box_drawing;
 mod commands;
+mod config;
 mod context_menu;
 mod env;
 mod fonts;
 mod keys;
 mod mouse;
 mod palette;
+mod settings;
 mod terminal_view;
+mod theme;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -27,7 +30,7 @@ use palette::{Palette, RenameTarget};
 use terminal::{Command, Terminal, UiEvent};
 use zellij::Session;
 
-actions!(app, [Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, Paste, OpenCommandPalette]);
+actions!(app, [Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, Paste, OpenCommandPalette, OpenSettings]);
 
 /// Nerd Font icons (MIT licensed, see assets/fonts), used as a fallback
 /// for the terminal font.
@@ -55,31 +58,19 @@ const SIDEBAR_HEADER_HEIGHT: f32 = 38.0;
 /// With the sidebar hidden, the top-left pane title starts this far from
 /// the window's left edge, clear of the traffic lights and the toggle.
 const TITLE_START_WITHOUT_SIDEBAR: f32 = SIDEBAR_TOGGLE_X + SIDEBAR_TOGGLE_SIZE + 8.0;
-/// Behind the sidebar and around the pane.
-const WINDOW_BG: u32 = 0x111113;
-/// Background of the selected tab row.
-const SELECTED_TAB_BG: u32 = 0x27272a;
 /// Width of the fade over the end of long tab titles.
 const TAB_FADE_WIDTH: f32 = 12.0;
 /// Space kept clear for a tab's close button while the row is hovered.
 const CLOSE_BUTTON_ROOM: f32 = 24.0;
-/// The pane box. Matches the terminal's default background.
-const PANE_BG: u32 = 0x18181b;
 /// Gap between the pane box and the window edges.
 const PANE_INSET: f32 = 10.0;
 const PANE_RADIUS: f32 = 8.0;
-const PANE_BORDER: u32 = 0x27272c;
-/// Session names and secondary tab details.
-const MUTED_TEXT: u32 = 0x71717a;
-const TAB_TEXT: u32 = 0xb4b8bd;
-const TAB_TEXT_BRIGHT: u32 = 0xe6e8eb;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
 const RESIZE_REFRESH_DELAY: Duration = Duration::from_millis(150);
 const CLICK_REFRESH_DELAY: Duration = Duration::from_millis(50);
-const FOCUSED_PANE_BORDER: u32 = 0x3f3f46;
 /// Space between neighbouring pane boxes.
 const PANE_GAP: f32 = 4.0;
 /// Small enough that the corners don't clip pane content, which comes
@@ -200,6 +191,7 @@ struct Workspace {
     /// change text colour: text is laid out before hover state is known.
     hovered_tab: Option<(String, u64)>,
     palette: Option<Palette>,
+    settings: Option<settings::Settings>,
     context_menu: Option<ContextMenu>,
     /// Window title set by the program in the visible terminal.
     title: Option<String>,
@@ -283,6 +275,21 @@ impl Workspace {
         })
         .detach();
 
+        // Apply changes to the config file without a restart.
+        cx.spawn(async move |this, cx| {
+            let mut last = config::modified();
+            loop {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                let modified = config::modified();
+                if modified != last {
+                    last = modified;
+                    config::load();
+                    let Ok(()) = this.update(cx, |_, cx| cx.notify()) else { break };
+                }
+            }
+        })
+        .detach();
+
         cx.observe_window_activation(window, |this, window, _| {
             this.window_active = window.is_window_active();
             if let Some(term) = this.active_terminal() {
@@ -308,6 +315,7 @@ impl Workspace {
             dragging_title: false,
             hovered_tab: None,
             palette: None,
+            settings: None,
             context_menu: None,
             title: None,
             term_geometry: Rc::new(Cell::new(None)),
@@ -982,6 +990,7 @@ impl Workspace {
             CommandId::NextTab => self.cycle_tab(true, cx),
             CommandId::PreviousTab => self.cycle_tab(false, cx),
             CommandId::CommandPalette => self.toggle_palette(cx),
+            CommandId::Settings => self.toggle_settings(cx),
             CommandId::RenameSession => {
                 if let Some(session) = active {
                     self.run_menu_action(MenuAction::RenameSession(session), cx);
@@ -1012,7 +1021,18 @@ impl Workspace {
         from + (target - from) * ease_out(t)
     }
 
+    fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        self.palette = None;
+        self.context_menu = None;
+        self.settings = match self.settings.take() {
+            Some(_) => None,
+            None => Some(settings::Settings::new(vec![])),
+        };
+        cx.notify();
+    }
+
     fn toggle_palette(&mut self, cx: &mut Context<Self>) {
+        self.settings = None;
         self.palette = match self.palette {
             Some(_) => None,
             None => Some(Palette { sidebar_visible: self.sidebar_visible, ..Palette::default() }),
@@ -1092,6 +1112,14 @@ impl Workspace {
             }
             return;
         }
+        if let Some(settings) = &mut self.settings {
+            cx.stop_propagation();
+            if let settings::Outcome::Close = settings.on_key_down(event) {
+                self.settings = None;
+            }
+            cx.notify();
+            return;
+        }
         if let Some(palette) = &mut self.palette {
             cx.stop_propagation();
             match palette.on_key_down(event) {
@@ -1147,7 +1175,7 @@ impl Workspace {
                     .rounded_full()
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(MUTED_TEXT))
+                    .text_color(rgb(crate::config::theme().muted_text))
                     .group(SharedString::from(format!("session-row-{name}")))
                     .child(session.name.clone())
                     .map(|row| {
@@ -1215,8 +1243,8 @@ impl Workspace {
                         .py_1()
                         .rounded_full()
                         .text_sm()
-                        .text_color(rgb(if selected || hovered { TAB_TEXT_BRIGHT } else { TAB_TEXT }))
-                        .when(selected, |d| d.bg(rgb(SELECTED_TAB_BG)))
+                        .text_color(rgb(if selected || hovered { crate::config::theme().tab_text_bright } else { crate::config::theme().tab_text }))
+                        .when(selected, |d| d.bg(rgb(crate::config::theme().selected_tab_bg)))
                         .on_hover({
                             let key = (session.name.clone(), tab_id);
                             cx.listener(move |this, hovered: &bool, _, cx| {
@@ -1233,7 +1261,7 @@ impl Workspace {
                             div()
                                 .flex_none()
                                 .w(px(20.0))
-                                .text_color(rgb(0x60a5fa))
+                                .text_color(rgb(crate::config::theme().accent))
                                 .child(SPINNER[self.spinner_frame % SPINNER.len()])
                         } else {
                             div().flex_none().w(px(20.0)).child(look.icon)
@@ -1249,10 +1277,10 @@ impl Workspace {
                                 .gap_1()
                                 .child(look.name)
                                 .children(
-                                    look.detail.map(|d| div().text_xs().text_color(rgb(MUTED_TEXT)).child(d)),
+                                    look.detail.map(|d| div().text_xs().text_color(rgb(crate::config::theme().muted_text)).child(d)),
                                 )
                                 .child({
-                                    let bg: Rgba = rgb(if selected { SELECTED_TAB_BG } else { WINDOW_BG });
+                                    let bg: Rgba = rgb(if selected { crate::config::theme().selected_tab_bg } else { crate::config::theme().window_bg });
                                     div()
                                         .absolute()
                                         .top_0()
@@ -1311,7 +1339,7 @@ impl Workspace {
             }
         }
         if let Some(err) = &self.error {
-            list = list.child(div().p_2().text_xs().text_color(rgb(0xf87171)).child(err.clone()));
+            list = list.child(div().p_2().text_xs().text_color(rgb(crate::config::theme().error)).child(err.clone()));
         }
 
         // Top padding moves the centre of the rest of the header down to the
@@ -1447,15 +1475,15 @@ fn icon_button(id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
         .justify_center()
         .size(px(20.0))
         .rounded_full()
-        .text_color(rgb(0x8b8b94))
-        .hover(|d| d.bg(rgb(0x3f3f46)).text_color(rgb(0xf4f4f5)))
+        .text_color(rgb(crate::config::theme().icon))
+        .hover(|d| d.bg(rgb(crate::config::theme().button_hover_bg)).text_color(rgb(crate::config::theme().icon_hover)))
         .child(label)
 }
 
 /// The button that hides and shows the sidebar, next to the traffic
 /// lights: a window outline with a strip down its left side.
 fn sidebar_toggle_button() -> gpui::Stateful<gpui::Div> {
-    let (idle, hover) = (rgb(0x8b8b94), rgb(0xf4f4f5));
+    let (idle, hover) = (rgb(crate::config::theme().icon), rgb(crate::config::theme().icon_hover));
     div()
         .id("sidebar-toggle")
         .group("sidebar-toggle")
@@ -1464,7 +1492,7 @@ fn sidebar_toggle_button() -> gpui::Stateful<gpui::Div> {
         .justify_center()
         .size(px(SIDEBAR_TOGGLE_SIZE))
         .rounded(px(5.0))
-        .hover(|d| d.bg(rgb(0x3f3f46)))
+        .hover(|d| d.bg(rgb(crate::config::theme().button_hover_bg)))
         .child(
             div()
                 .w(px(15.0))
@@ -1503,7 +1531,7 @@ impl Workspace {
                 d.pl(px(TITLE_START_WITHOUT_SIDEBAR - PANE_INSET))
             })
             .text_xs()
-            .text_color(rgb(TAB_TEXT))
+            .text_color(rgb(crate::config::theme().tab_text))
             .when(at_window_top, |d| {
                 d.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging_title = true))
                     .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging_title = false))
@@ -1538,7 +1566,7 @@ impl Workspace {
                     .gap_1p5()
                     .child(look.icon)
                     .child(look.name)
-                    .children(look.detail.map(|d| div().text_size(px(11.0)).text_color(rgb(MUTED_TEXT)).child(d)))
+                    .children(look.detail.map(|d| div().text_size(px(11.0)).text_color(rgb(crate::config::theme().muted_text)).child(d)))
             }))
             .when(self.active_tab().is_some(), |d| {
                 d.child(
@@ -1579,7 +1607,7 @@ impl Workspace {
                     .pr_0p5()
                     .when(under_controls, |d| d.pl(px(TITLE_START_WITHOUT_SIDEBAR - PANE_INSET) - left))
                     .text_xs()
-                    .text_color(rgb(if pane.is_focused { TAB_TEXT_BRIGHT } else { TAB_TEXT }))
+                    .text_color(rgb(if pane.is_focused { crate::config::theme().tab_text_bright } else { crate::config::theme().tab_text }))
                     .overflow_hidden()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1624,7 +1652,7 @@ impl Workspace {
                             .overflow_hidden()
                             .child(look.icon)
                             .child(look.name)
-                            .children(look.detail.map(|d| div().text_size(px(11.0)).text_color(rgb(MUTED_TEXT)).child(d))),
+                            .children(look.detail.map(|d| div().text_size(px(11.0)).text_color(rgb(crate::config::theme().muted_text)).child(d))),
                     )
                     .child(
                         icon_button(format!("pane-close-{pane_id}"), "×")
@@ -1645,14 +1673,50 @@ impl Workspace {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .bg(rgb(PANE_BG))
+                    .bg(rgb(crate::config::theme().pane_bg))
                     .rounded(px(PANE_CHROME_RADIUS))
                     .border_1()
-                    .border_color(rgb(if pane.is_focused { FOCUSED_PANE_BORDER } else { PANE_BORDER }))
+                    .border_color(rgb(if pane.is_focused { crate::config::theme().focused_pane_border } else { crate::config::theme().pane_border }))
                     .child(title)
                     .into_any_element()
             })
             .collect()
+    }
+
+    /// The open settings panel over a full-window backdrop that closes it
+    /// on click.
+    fn render_settings(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let settings = self.settings.as_ref()?;
+        let this = cx.entity().downgrade();
+        let panel = settings::render(settings, move |change, _, cx| {
+            let _ = this.update(cx, |this, cx| {
+                if let Some(s) = &mut this.settings {
+                    s.apply(change);
+                    cx.notify();
+                }
+            });
+        });
+        Some(
+            div()
+                .id("settings-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(80.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(mut s) = this.settings.take() {
+                            s.apply(settings::Change::Select(0));
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(panel),
+        )
     }
 
     /// The open palette over a full-window backdrop that closes it on click.
@@ -1724,12 +1788,12 @@ impl Workspace {
                 .h(at.size.height)
                 .flex()
                 .items_center()
-                .bg(rgb(PANE_BG))
+                .bg(rgb(crate::config::theme().pane_bg))
                 .border_b_1()
-                .border_color(rgb(TAB_TEXT_BRIGHT))
-                .font_family(terminal_view::FONT_FAMILY)
-                .text_size(px(terminal_view::FONT_SIZE))
-                .text_color(rgb(TAB_TEXT_BRIGHT))
+                .border_color(rgb(crate::config::theme().tab_text_bright))
+                .font_family(crate::config::get().font_family)
+                .text_size(px(crate::config::get().font_size))
+                .text_color(rgb(crate::config::theme().tab_text_bright))
                 .child(text.clone()),
         )
     }
@@ -1814,6 +1878,11 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
+        if let Some(s) = &mut self.settings
+            && s.fonts.is_empty()
+        {
+            s.fonts = settings::monospace_fonts(window);
+        }
         // Shown in Mission Control and the Window menu; the titlebar itself
         // is hidden.
         let title = match &self.title {
@@ -1851,7 +1920,7 @@ impl Render for Workspace {
                     d.px_1()
                         .pb_1()
                         // Half a terminal line of space below the pane title.
-                        .pt(px((terminal_view::FONT_SIZE * terminal_view::LINE_HEIGHT / 2.0).round()))
+                        .pt(px((crate::config::get().font_size * terminal_view::LINE_HEIGHT / 2.0).round()))
                 })
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_terminal_mouse_down))
                 .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_terminal_mouse_down))
@@ -1892,7 +1961,7 @@ impl Render for Workspace {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(0x71717a))
+                .text_color(rgb(crate::config::theme().muted_text))
                 .child("No zellij session")
                 .into_any_element(),
         };
@@ -1901,6 +1970,7 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.run_command(CommandId::Paste, cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.toggle_settings(cx)))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
                 this.run_command(CommandId::CommandPalette, cx)
             }))
@@ -1908,7 +1978,7 @@ impl Render for Workspace {
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .flex()
             .size_full()
-            .bg(rgb(WINDOW_BG))
+            .bg(rgb(crate::config::theme().window_bg))
             .font_family(".SystemUIFont")
             .relative()
             .overflow_hidden()
@@ -1972,10 +2042,10 @@ impl Render for Workspace {
                             .size_full()
                             .flex()
                             .flex_col()
-                            .bg(rgb(PANE_BG))
+                            .bg(rgb(crate::config::theme().pane_bg))
                             .rounded(px(PANE_RADIUS))
                             .border_1()
-                            .border_color(rgb(PANE_BORDER))
+                            .border_color(rgb(crate::config::theme().pane_border))
                             .overflow_hidden()
                             .child(self.render_pane_title(true, cx))
                             .child(div().flex_1().min_h_0().child(main))
@@ -1993,6 +2063,7 @@ impl Render for Workspace {
             )
             .children(self.render_marked_text())
             .children(self.render_palette(cx))
+            .children(self.render_settings(cx))
             .children(self.context_menu.as_ref().map(|menu| {
                 let this = cx.entity().downgrade();
                 context_menu::render(menu, move |action, _, cx| {
@@ -2021,11 +2092,14 @@ fn install_menus(cx: &mut App) {
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-v", Paste, None),
         KeyBinding::new("cmd-shift-p", OpenCommandPalette, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
     ]);
     cx.set_menus(vec![
         Menu {
             name: "box".into(),
             items: vec![
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
                 MenuItem::action("Hide box", Hide),
@@ -2057,6 +2131,7 @@ fn install_menus(cx: &mut App) {
 
 fn main() {
     env::fix_launch_environment();
+    config::load();
     Application::new().run(|cx: &mut App| {
         install_menus(cx);
         if let Err(e) = fonts::register(SYMBOLS_FONT) {

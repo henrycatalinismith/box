@@ -1,4 +1,5 @@
 mod palette;
+pub use palette::{Colors, set_colors};
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
