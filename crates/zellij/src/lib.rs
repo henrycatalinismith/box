@@ -1,4 +1,6 @@
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -138,6 +140,52 @@ fn run(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// How long a query run on every poll may take. A session whose server
+/// stops responding would otherwise hold up the poll for every session.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Like `run`, but kills zellij if it hasn't finished within `timeout`.
+fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<String> {
+    let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("zellij isn't installed, or isn't on PATH")
+        }
+        Err(e) => return Err(e).context("failed to run zellij"),
+    };
+    // Read the pipes as zellij writes, so a large reply can't fill them
+    // and block it.
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout = read(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("zellij didn't respond within {}s", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    if !status.success() {
+        bail!("{}", String::from_utf8_lossy(&stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
 pub fn list_sessions() -> Result<Vec<Session>> {
     let out = match run(zellij().args(["list-sessions", "--no-formatting"])) {
         Ok(out) => out,
@@ -191,7 +239,10 @@ pub fn rename_session(session: &str, name: &str) -> Result<()> {
 pub fn list_tabs(session: &str) -> Result<Vec<Tab>> {
     let (tabs, panes) = std::thread::scope(|scope| {
         let panes = scope.spawn(|| list_panes(session).unwrap_or_default());
-        let tabs = run(zellij().args(["--session", session, "action", "list-tabs", "--json", "--state"]));
+        let tabs = run_with_timeout(
+            zellij().args(["--session", session, "action", "list-tabs", "--json", "--state"]),
+            QUERY_TIMEOUT,
+        );
         (tabs, panes.join().unwrap_or_default())
     });
     let mut tabs: Vec<Tab> = serde_json::from_str(&tabs?)?;
@@ -203,7 +254,10 @@ pub fn list_tabs(session: &str) -> Result<Vec<Tab>> {
 }
 
 pub fn list_panes(session: &str) -> Result<Vec<Pane>> {
-    let out = run(zellij().args(["--session", session, "action", "list-panes", "--json", "--all"]))?;
+    let out = run_with_timeout(
+        zellij().args(["--session", session, "action", "list-panes", "--json", "--all"]),
+        QUERY_TIMEOUT,
+    )?;
     Ok(serde_json::from_str(&out)?)
 }
 
