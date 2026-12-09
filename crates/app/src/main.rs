@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
+    App, Application, Bounds, ClipboardItem, Context, KeyBinding, Menu, MenuItem, SystemMenuType, actions, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
@@ -19,6 +19,8 @@ use commands::CommandId;
 use palette::Palette;
 use terminal::{Command, Terminal, UiEvent};
 use zellij::Session;
+
+actions!(app, [Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, Paste, OpenCommandPalette]);
 
 const SIDEBAR_WIDTH: f32 = 240.0;
 /// Horizontal padding inside tab rows. Session rows use it as their left
@@ -784,6 +786,12 @@ impl Render for Workspace {
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(|this, _: &Paste, _, cx| this.run_command(CommandId::Paste, cx)))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
+                this.run_command(CommandId::CommandPalette, cx)
+            }))
+            .on_action(|_: &Minimize, window, _| window.minimize_window())
+            .on_action(|_: &Zoom, window, _| window.zoom_window())
             .flex()
             .size_full()
             .bg(rgb(WINDOW_BG))
@@ -809,8 +817,56 @@ impl Render for Workspace {
     }
 }
 
+/// The macOS menu bar and its standard shortcuts.
+fn install_menus(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-v", Paste, None),
+        KeyBinding::new("cmd-shift-p", OpenCommandPalette, None),
+    ]);
+    cx.set_menus(vec![
+        Menu {
+            name: "box".into(),
+            items: vec![
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Hide box", Hide),
+                MenuItem::action("Hide Others", HideOthers),
+                MenuItem::action("Show All", ShowAll),
+                MenuItem::separator(),
+                MenuItem::action("Quit box", Quit),
+            ],
+        },
+        Menu { name: "Edit".into(), items: vec![MenuItem::action("Paste", Paste)] },
+        Menu {
+            name: "View".into(),
+            items: vec![MenuItem::action("Command Palette", OpenCommandPalette)],
+        },
+        Menu {
+            name: "Window".into(),
+            items: vec![MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)],
+        },
+    ]);
+    // There's only one window, so closing it quits rather than leaving a
+    // windowless process with attached zellij clients running.
+    cx.on_window_closed(|cx| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
+}
+
 fn main() {
     Application::new().run(|cx: &mut App| {
+        install_menus(cx);
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
         let window = cx
             .open_window(
