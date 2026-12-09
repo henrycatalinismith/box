@@ -1,7 +1,9 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, Font, FontStyle, FontWeight, Hsla, IntoElement, Pixels, Rgba, SharedString,
+    App, Bounds, Font, Point, FontStyle, FontWeight, Hsla, IntoElement, Pixels, Rgba, SharedString,
     Styled, TextRun, UnderlineStyle, Window, canvas, fill, font, point, px, size,
 };
 use terminal::{Rgb8, Snapshot, Style, Terminal};
@@ -35,14 +37,45 @@ fn run_font(style: &Style) -> Font {
     f
 }
 
+/// Where the grid was last painted, for mapping mouse positions to cells.
+#[derive(Clone, Copy, Debug)]
+pub struct Geometry {
+    pub origin: Point<Pixels>,
+    pub cell_width: Pixels,
+    pub line_height: Pixels,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl Geometry {
+    /// The 0-based cell under `position`, clamped to the grid.
+    pub fn cell_at(&self, position: Point<Pixels>) -> (usize, usize) {
+        let x = ((position.x - self.origin.x) / self.cell_width).floor().max(0.0) as usize;
+        let y = ((position.y - self.origin.y) / self.line_height).floor().max(0.0) as usize;
+        (x.min(self.cols.saturating_sub(1)), y.min(self.rows.saturating_sub(1)))
+    }
+}
+
 /// A canvas that sizes the terminal to fit its bounds and paints its grid.
-pub fn terminal_element(term: Arc<Terminal>, focused: bool) -> impl IntoElement {
+/// The grid's geometry is written to `geometry` on every paint.
+pub fn terminal_element(
+    term: Arc<Terminal>,
+    focused: bool,
+    geometry: Rc<Cell<Option<Geometry>>>,
+) -> impl IntoElement {
     canvas(
         move |bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
             let (cw, lh) = cell_size(window);
             let cols = (bounds.size.width / cw).floor() as usize;
             let rows = (bounds.size.height / lh).floor() as usize;
             term.resize(cols, rows);
+            geometry.set(Some(Geometry {
+                origin: bounds.origin,
+                cell_width: cw,
+                line_height: lh,
+                cols: cols.max(2),
+                rows: rows.max(2),
+            }));
             (term.snapshot(), cw, lh)
         },
         move |bounds, (snap, cw, lh): (Snapshot, Pixels, Pixels), window, cx| {

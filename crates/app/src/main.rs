@@ -1,14 +1,18 @@
 mod commands;
 mod keys;
+mod mouse;
 mod palette;
 mod terminal_view;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString,
+    App, Application, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use commands::CommandId;
@@ -46,6 +50,12 @@ struct Workspace {
     /// change text colour: text is laid out before hover state is known.
     hovered_tab: Option<(String, u64)>,
     palette: Option<Palette>,
+    /// Where the terminal grid was last painted.
+    term_geometry: Rc<Cell<Option<terminal_view::Geometry>>>,
+    /// Button held down over the terminal, for drag reports.
+    mouse_button: Option<mouse::Button>,
+    /// Scroll distance not yet sent, in lines. Trackpads scroll in pixels.
+    scroll_lines: f32,
     started: Instant,
     spinner_frame: usize,
 }
@@ -95,6 +105,9 @@ impl Workspace {
             error: None,
             hovered_tab: None,
             palette: None,
+            term_geometry: Rc::new(Cell::new(None)),
+            mouse_button: None,
+            scroll_lines: 0.0,
             started: Instant::now(),
             spinner_frame: 0,
         }
@@ -372,6 +385,55 @@ impl Workspace {
         }
     }
 
+    /// Send a mouse event to the active terminal if its program wants it.
+    fn send_mouse(&self, event: mouse::Event, position: Point<Pixels>, modifiers: &Modifiers) {
+        let (Some(term), Some(geometry)) = (self.active_terminal(), self.term_geometry.get()) else {
+            return;
+        };
+        let (col, row) = geometry.cell_at(position);
+        let mods = mouse::Mods { shift: modifiers.shift, alt: modifiers.alt, ctrl: modifiers.control };
+        if let Some(bytes) = mouse::encode(event, col, row, mods, term.mouse_mode()) {
+            term.write(&bytes);
+        }
+    }
+
+    fn on_terminal_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        let Some(button) = to_mouse_button(event.button) else { return };
+        self.mouse_button = Some(button);
+        self.send_mouse(mouse::Event::Press(button), event.position, &event.modifiers);
+        cx.stop_propagation();
+    }
+
+    fn on_terminal_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        let Some(button) = to_mouse_button(event.button) else { return };
+        // on_mouse_up and on_mouse_up_out can't both fire, but only report
+        // buttons we saw pressed over the terminal.
+        if self.mouse_button.take() == Some(button) {
+            self.send_mouse(mouse::Event::Release(button), event.position, &event.modifiers);
+        }
+    }
+
+    fn on_terminal_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, _: &mut Context<Self>) {
+        let held = event.pressed_button.and_then(to_mouse_button).filter(|_| self.mouse_button.is_some());
+        self.send_mouse(mouse::Event::Move(held), event.position, &event.modifiers);
+    }
+
+    fn on_terminal_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(geometry) = self.term_geometry.get() else { return };
+        self.scroll_lines += match event.delta {
+            ScrollDelta::Lines(d) => d.y,
+            ScrollDelta::Pixels(d) => d.y / geometry.line_height,
+        };
+        let lines = self.scroll_lines.trunc();
+        self.scroll_lines -= lines;
+        let scroll = if lines > 0.0 { mouse::Event::ScrollUp } else { mouse::Event::ScrollDown };
+        for _ in 0..lines.abs() as usize {
+            self.send_mouse(scroll, event.position, &event.modifiers);
+        }
+        cx.stop_propagation();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         if let Some(palette) = &mut self.palette {
@@ -556,6 +618,15 @@ impl Workspace {
     }
 }
 
+fn to_mouse_button(button: MouseButton) -> Option<mouse::Button> {
+    match button {
+        MouseButton::Left => Some(mouse::Button::Left),
+        MouseButton::Middle => Some(mouse::Button::Middle),
+        MouseButton::Right => Some(mouse::Button::Right),
+        MouseButton::Navigate(_) => None,
+    }
+}
+
 fn tab_presentation(tab: &zellij::Tab) -> procinfo::Presentation {
     match tab.focused_pane() {
         Some(pane) => procinfo::present(&procinfo::PaneInfo {
@@ -669,7 +740,18 @@ impl Render for Workspace {
                 .pb_1()
                 // Half a terminal line of space below the pane title.
                 .pt(px((terminal_view::FONT_SIZE * terminal_view::LINE_HEIGHT / 2.0).round()))
-                .child(terminal_view::terminal_element(term.clone(), focused))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_terminal_mouse_down))
+                .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_terminal_mouse_down))
+                .on_mouse_down(MouseButton::Right, cx.listener(Self::on_terminal_mouse_down))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_terminal_mouse_up))
+                .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_terminal_mouse_up))
+                .on_mouse_up(MouseButton::Right, cx.listener(Self::on_terminal_mouse_up))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_terminal_mouse_up))
+                .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_terminal_mouse_up))
+                .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_terminal_mouse_up))
+                .on_mouse_move(cx.listener(Self::on_terminal_mouse_move))
+                .on_scroll_wheel(cx.listener(Self::on_terminal_scroll))
+                .child(terminal_view::terminal_element(term.clone(), focused, self.term_geometry.clone()))
                 .into_any_element(),
             None => div()
                 .size_full()

@@ -81,6 +81,27 @@ pub struct Cell {
     pub wide: bool,
 }
 
+/// Mouse reporting requested by the program in the terminal (e.g. zellij).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MouseMode {
+    /// `None` when the program hasn't asked for mouse events.
+    pub report: Option<MouseReport>,
+    /// SGR encoding (`CSI < b ; x ; y M/m`).
+    pub sgr: bool,
+    /// UTF-8 extended legacy encoding.
+    pub utf8: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseReport {
+    /// Presses, releases and the scroll wheel.
+    Click,
+    /// As `Click`, plus movement while a button is held.
+    Drag,
+    /// As `Click`, plus all movement.
+    Motion,
+}
+
 pub struct Snapshot {
     pub cols: usize,
     pub rows: usize,
@@ -171,6 +192,25 @@ impl Terminal {
 
     pub fn app_cursor(&self) -> bool {
         self.term.lock().unwrap().mode().contains(TermMode::APP_CURSOR)
+    }
+
+    /// Which mouse events the running program has asked to receive.
+    pub fn mouse_mode(&self) -> MouseMode {
+        let mode = *self.term.lock().unwrap().mode();
+        let report = if mode.contains(TermMode::MOUSE_MOTION) {
+            Some(MouseReport::Motion)
+        } else if mode.contains(TermMode::MOUSE_DRAG) {
+            Some(MouseReport::Drag)
+        } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+            Some(MouseReport::Click)
+        } else {
+            None
+        };
+        MouseMode {
+            report,
+            sgr: mode.contains(TermMode::SGR_MOUSE),
+            utf8: mode.contains(TermMode::UTF8_MOUSE),
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {
