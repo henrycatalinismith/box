@@ -1275,6 +1275,7 @@ impl Workspace {
                                 .flex()
                                 .items_baseline()
                                 .gap_1()
+                                .text_size(px(13.0))
                                 .child(look.name)
                                 .children(
                                     look.detail.map(|d| div().text_xs().text_color(rgb(crate::config::theme().muted_text)).child(d)),
