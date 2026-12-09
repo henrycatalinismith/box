@@ -74,6 +74,13 @@ impl Palette {
                 self.selected = (self.selected + 1) % results.len();
             }
             "backspace" if m.platform => self.set_query(String::new()),
+            "backspace" if m.alt => {
+                // Like macOS text fields: skip trailing punctuation and
+                // spaces, then delete the word before them.
+                let q = self.query.trim_end_matches(|c: char| !c.is_alphanumeric());
+                let q = q.trim_end_matches(char::is_alphanumeric).to_string();
+                self.set_query(q);
+            }
             "backspace" => {
                 let mut q = self.query.clone();
                 q.pop();
