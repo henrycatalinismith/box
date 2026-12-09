@@ -34,6 +34,7 @@ impl Workspace {
             loop {
                 cx.background_executor().timer(Duration::from_millis(16)).await;
                 let Ok(()) = this.update(cx, |this, cx| {
+                    this.handle_exited_client(cx);
                     let mut dirty = this.active_terminal().is_some_and(|t| t.take_dirty());
                     let frame = (this.started.elapsed().as_millis() / SPINNER_INTERVAL.as_millis()) as usize;
                     if frame != this.spinner_frame {
@@ -76,8 +77,12 @@ impl Workspace {
 
     fn apply_sessions(&mut self, result: anyhow::Result<Vec<Session>>, cx: &mut Context<Self>) {
         match result {
-            Ok(sessions) => {
+            Ok(mut sessions) => {
                 self.error = None;
+                // zellij's listing order isn't stable, so keep sessions in the
+                // order we first saw them and append new ones at the end.
+                let known = |name: &str| self.sessions.iter().position(|s| s.name == name);
+                sessions.sort_by_key(|s| known(&s.name).unwrap_or(usize::MAX));
                 self.sessions = sessions;
                 if self.active.is_none()
                     && let Some(first) = self.sessions.iter().find(|s| !s.exited)
@@ -93,13 +98,21 @@ impl Workspace {
 
     /// Run a zellij action in the background, then refresh the sidebar.
     fn run_action(&mut self, session: &str, args: Vec<String>, cx: &mut Context<Self>) {
+        self.run_actions(session, vec![args], cx);
+    }
+
+    /// Run zellij actions one after another in the background, then refresh
+    /// the sidebar.
+    fn run_actions(&mut self, session: &str, actions: Vec<Vec<String>>, cx: &mut Context<Self>) {
         let session = session.to_string();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                    zellij::action(&session, &args)?;
+                    for args in &actions {
+                        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                        zellij::action(&session, &args)?;
+                    }
                     zellij::list_sessions()
                 })
                 .await;
@@ -108,10 +121,84 @@ impl Workspace {
         .detach();
     }
 
+    /// Working directory of the focused pane in a session's active tab. New
+    /// panes and tabs open here; otherwise zellij would use the app's cwd.
+    fn focused_cwd(&self, session: &str) -> Option<String> {
+        let session = self.sessions.iter().find(|s| s.name == session)?;
+        let tab = session.tabs.iter().find(|t| t.active)?;
+        tab.focused_pane()?.pane_cwd.clone()
+    }
+
+    fn active_tab(&self) -> Option<(&str, &zellij::Tab)> {
+        let name = self.active.as_deref()?;
+        let session = self.sessions.iter().find(|s| s.name == name)?;
+        Some((name, session.tabs.iter().find(|t| t.active)?))
+    }
+
+    /// Split the focused pane and focus the new one. Zellij can only split
+    /// right or down, so left and up split and then move the new pane over.
+    fn split(&mut self, direction: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.active.clone() else { return };
+        let (split, then_move) = match direction {
+            "right" | "down" => (direction, None),
+            "left" => ("right", Some("left")),
+            "up" => ("down", Some("up")),
+            _ => return,
+        };
+        let mut new_pane = vec!["new-pane".to_string(), "--direction".into(), split.into()];
+        if let Some(cwd) = self.focused_cwd(&session) {
+            new_pane.extend(["--cwd".into(), cwd]);
+        }
+        let mut actions = vec![new_pane];
+        if let Some(dir) = then_move {
+            actions.push(vec!["move-pane".into(), dir.into()]);
+        }
+        self.run_actions(&session, actions, cx);
+    }
+
+    /// Close the focused pane, or the whole tab if it's the tab's last
+    /// terminal pane (plugin panes alone would otherwise keep it open).
+    fn close_focused_pane(&mut self, cx: &mut Context<Self>) {
+        let Some((session, tab)) = self.active_tab() else { return };
+        let terminals = tab.panes.iter().filter(|p| !p.is_plugin && !p.is_suppressed).count();
+        let (session, tab_id) = (session.to_string(), tab.id);
+        if terminals > 1 {
+            self.run_action(&session, vec!["close-pane".into()], cx);
+        } else {
+            self.close_tab(&session, tab_id, cx);
+        }
+    }
+
+    /// The active session's client has exited (e.g. its last tab was
+    /// closed): forget it and move to the next live session.
+    fn handle_exited_client(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.active.clone() else { return };
+        if !self.terminals.get(&name).is_some_and(|t| t.has_exited()) {
+            return;
+        }
+        self.terminals.remove(&name);
+        let pos = self.sessions.iter().position(|s| s.name == name).unwrap_or(0);
+        self.sessions.retain(|s| s.name != name);
+        self.active = None;
+        let next = self.sessions[pos.min(self.sessions.len())..]
+            .iter()
+            .chain(self.sessions.iter())
+            .find(|s| !s.exited)
+            .map(|s| s.name.clone());
+        if let Some(next) = next {
+            self.activate(&next, cx);
+        }
+        cx.notify();
+    }
+
     fn new_tab(&mut self, session: &str, cx: &mut Context<Self>) {
         self.collapsed.remove(session);
         self.activate(session, cx);
-        self.run_action(session, vec!["new-tab".into()], cx);
+        let mut args = vec!["new-tab".to_string()];
+        if let Some(cwd) = self.focused_cwd(session) {
+            args.extend(["--cwd".into(), cwd]);
+        }
+        self.run_action(session, args, cx);
     }
 
     fn close_tab(&mut self, session: &str, tab_id: u64, cx: &mut Context<Self>) {
@@ -231,6 +318,29 @@ impl Workspace {
             self.cycle_tab(!ks.modifiers.shift, cx);
             cx.stop_propagation();
             return;
+        }
+        if ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt {
+            let handled = match (ks.key.as_str(), ks.modifiers.shift) {
+                ("t", false) => {
+                    if let Some(session) = self.active.clone() {
+                        self.new_tab(&session, cx);
+                    }
+                    true
+                }
+                ("w", false) => {
+                    self.close_focused_pane(cx);
+                    true
+                }
+                ("left" | "right" | "up" | "down", true) => {
+                    self.split(&ks.key.clone(), cx);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                cx.stop_propagation();
+                return;
+            }
         }
         let Some(term) = self.active_terminal() else { return };
         if let Some(bytes) = keys::to_bytes(&event.keystroke, term.app_cursor()) {
