@@ -783,6 +783,7 @@ impl Workspace {
                     self.new_tab(&session, cx);
                 }
             }
+            CommandId::NewSession => self.new_session(cx),
             CommandId::CloseTab => self.close_focused_pane(cx),
             CommandId::Paste => {
                 let Some(item) = cx.read_from_clipboard() else { return };
