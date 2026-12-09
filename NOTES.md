@@ -4,7 +4,7 @@
 
 - Nerd Font icons render as `?` boxes: Menlo lacks them. Use a Nerd Font or a fallback font chain.
 - Box-drawing joins (e.g. `╭─`) are slightly misaligned. Draw box-drawing/block glyphs procedurally like other terminals do.
-- Box attaches with its own zellij config (`~/Library/Application Support/box/zellij/`), replacing the user's: a layout without tab/status bars, pane frames on and locked mode. It only applies to sessions box creates; pre-existing sessions keep their own layouts and bars.
+- Box attaches with its own zellij config (`~/Library/Application Support/box/zellij/`), replacing the user's: pane frames on, locked mode, web sharing on, and a layout with a one-row `compact-bar` along the bottom of every tab. Box makes the grid one row taller than its window and never paints that row, so the bar is only seen by other clients (the web client at `zellij web`, or a plain `zellij attach`). The config only applies to sessions box creates; pre-existing sessions keep their own layouts, and only a compact bar at the very bottom is hidden.
 
 ## Pane chrome
 

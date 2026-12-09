@@ -304,17 +304,23 @@ fn paint_row(
 /// A canvas that sizes the terminal to fit its bounds and paints its grid.
 /// The grid's geometry is written to `geometry` on every paint.
 ///
-/// `reserved_y` is height kept free of grid rows, for pane titles. With
+/// `reserved_y` is height kept free of grid rows, for pane titles.
+/// `hidden_rows` more rows are added below the visible grid and never
+/// painted, for zellij's bar. Nothing from `bar_row` down is painted
+/// either: zellij lays a session out at its smallest client's size, so
+/// with a smaller client attached the bar sits higher up. With
 /// `regions`, only cells inside them are painted, each at its own offset,
 /// leaving the rest (zellij's pane frames) for native chrome. Regions
 /// that don't fit the grid are stale, from before a resize, so the whole
-/// grid is painted.
+/// visible grid is painted.
 pub fn terminal_element(
     term: Arc<Terminal>,
     focused: bool,
     geometry: Rc<Cell<Option<Geometry>>>,
     regions: Option<Vec<Region>>,
     reserved_y: Pixels,
+    hidden_rows: usize,
+    bar_row: Option<usize>,
 ) -> impl IntoElement {
     canvas(
         move |bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
@@ -323,7 +329,7 @@ pub fn terminal_element(
             let rows = ((bounds.size.height - reserved_y).max(px(0.0)) / lh).floor() as usize;
             let scale = window.scale_factor();
             let device = |v: Pixels| (f32::from(v) * scale).round() as u16;
-            term.resize(cols, rows, device(cw), device(lh));
+            term.resize(cols, rows + hidden_rows, device(cw), device(lh));
             geometry.set(Some(Geometry {
                 origin: bounds.origin,
                 cell_width: cw,
@@ -335,9 +341,10 @@ pub fn terminal_element(
         },
         move |bounds, (snap, cw, lh): (Snapshot, Pixels, Pixels), window, cx| {
             let origin = bounds.origin;
-            let whole = Region { rect: CellRect { x: 0, y: 0, cols: snap.cols, rows: snap.rows }, offset_y: px(0.0) };
+            let visible_rows = snap.rows.saturating_sub(hidden_rows).min(bar_row.unwrap_or(usize::MAX));
+            let whole = Region { rect: CellRect { x: 0, y: 0, cols: snap.cols, rows: visible_rows }, offset_y: px(0.0) };
             let regions = match regions.filter(|rs| {
-                rs.iter().all(|r| r.rect.x + r.rect.cols <= snap.cols && r.rect.y + r.rect.rows <= snap.rows)
+                rs.iter().all(|r| r.rect.x + r.rect.cols <= snap.cols && r.rect.y + r.rect.rows <= visible_rows)
             }) {
                 Some(rs) => rs,
                 None => {

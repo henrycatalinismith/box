@@ -32,6 +32,9 @@ pub struct Pane {
     /// The command zellij reports for the pane's process.
     pub pane_command: Option<String>,
     pub pane_cwd: Option<String>,
+    /// The plugin running in a plugin pane, e.g. `compact-bar`.
+    #[serde(default)]
+    pub plugin_url: Option<String>,
     #[serde(default)]
     pub attention: Attention,
     #[serde(default)]
@@ -92,6 +95,19 @@ impl Pane {
 impl Tab {
     pub fn is_busy(&self) -> bool {
         self.panes.iter().any(|p| !p.is_plugin && p.is_busy())
+    }
+
+    /// The compact bar along the bottom of the tab, from box's layout.
+    /// box keeps it out of sight so the bar only shows in other clients,
+    /// such as the web client or a plain `zellij attach`.
+    pub fn bottom_bar(&self) -> Option<&Pane> {
+        let tiled = || self.panes.iter().filter(|p| !p.is_floating && !p.is_suppressed && p.pane_rows > 0);
+        let bottom = tiled().map(|p| p.pane_y + p.pane_rows).max()?;
+        tiled().find(|p| {
+            p.is_plugin
+                && p.plugin_url.as_deref().is_some_and(|u| u.ends_with("compact-bar"))
+                && p.pane_y + p.pane_rows == bottom
+        })
     }
 
     /// The pane the user is looking at in this tab.
@@ -204,12 +220,15 @@ pub fn delete_session(session: &str) -> Result<()> {
     run(zellij().args(["delete-session", "--force", session])).map(|_| ())
 }
 
+/// Every tab gets a one-row compact bar along the bottom. box hides it
+/// (see `Tab::bottom_bar`), but other clients, like the web client, need
+/// it to see and switch tabs.
 const LAYOUT: &str = "layout {
     default_tab_template {
         children
-    }
-    tab {
-        pane
+        pane size=1 borderless=true {
+            plugin location=\"compact-bar\"
+        }
     }
 }
 ";
@@ -219,9 +238,10 @@ const LAYOUT: &str = "layout {
 /// don't show.
 const THEME: &str = include_str!("../assets/theme.kdl");
 
-/// Write box's own zellij config, which has no tab or status bars and starts
-/// locked so the native UI owns all the chrome and keys. Pane frames stay
-/// on: box hides them and draws its own chrome in the space they take.
+/// Write box's own zellij config, which starts locked so the native UI owns
+/// all the chrome and keys. Pane frames stay on: box hides them and draws
+/// its own chrome in the space they take. Sessions are shared with the web
+/// client, which shows the compact bar box hides.
 /// It replaces the user's zellij config rather than merging with it.
 fn write_config() -> Result<std::path::PathBuf> {
     let home = std::env::var_os("HOME").context("HOME isn't set")?;
@@ -239,6 +259,7 @@ fn write_config() -> Result<std::path::PathBuf> {
              simplified_ui true\n\
              show_startup_tips false\n\
              show_release_notes false\n\
+             web_sharing \"on\"\n\
              theme \"box\"\n\
              {THEME}",
             layout.to_string_lossy()
@@ -259,4 +280,32 @@ pub fn attach_command(session: &str) -> Result<Vec<String>> {
         "--create".into(),
         session.into(),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pane(id: u64, plugin: Option<&str>, y: usize, rows: usize) -> Pane {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "tab_id": 0, "title": "", "is_plugin": plugin.is_some(), "is_focused": false,
+            "is_floating": false, "is_suppressed": false, "pane_command": null, "pane_cwd": null,
+            "plugin_url": plugin, "pane_y": y, "pane_rows": rows, "pane_columns": 80,
+        }))
+        .unwrap()
+    }
+
+    fn tab(panes: Vec<Pane>) -> Tab {
+        Tab { id: 0, position: 0, name: String::new(), active: true, panes }
+    }
+
+    #[test]
+    fn finds_the_compact_bar_along_the_bottom() {
+        let t = tab(vec![pane(0, None, 0, 49), pane(2, Some("compact-bar"), 49, 1)]);
+        assert_eq!(t.bottom_bar().map(|p| p.id), Some(2));
+        assert_eq!(tab(vec![pane(0, None, 0, 50)]).bottom_bar(), None);
+        // A user's own layout with its tab bar at the top is left alone.
+        let top = tab(vec![pane(2, Some("compact-bar"), 0, 1), pane(0, None, 1, 49)]);
+        assert_eq!(top.bottom_bar(), None);
+    }
 }

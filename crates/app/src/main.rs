@@ -356,10 +356,18 @@ impl Workspace {
     /// The active tab's tiled panes, which box draws chrome around.
     fn tiled_panes(&self) -> Vec<&zellij::Pane> {
         let Some((_, tab)) = self.active_tab() else { return vec![] };
+        let bar = tab.bottom_bar().map(|p| p.id);
         tab.panes
             .iter()
             .filter(|p| !p.is_floating && !p.is_suppressed && p.pane_columns > 0 && p.pane_rows > 0)
+            .filter(|p| !(p.is_plugin && Some(p.id) == bar))
             .collect()
+    }
+
+    /// Rows the active tab's bottom bar takes. They're added below the
+    /// visible grid, so zellij lays the bar out out of sight.
+    fn hidden_rows(&self) -> usize {
+        self.active_tab().and_then(|(_, tab)| tab.bottom_bar()).map_or(0, |p| p.pane_rows)
     }
 
     /// Whether the active tab's panes have frames for box's chrome to
@@ -445,7 +453,7 @@ impl Workspace {
     /// Pane positions only arrive with the session poll, so fetch them
     /// again shortly after the grid changes size rather than waiting.
     fn refresh_after_resize(&mut self, cx: &mut Context<Self>) {
-        let size = self.term_geometry.get().map(|g| (g.cols, g.rows));
+        let size = self.term_geometry.get().map(|g| (g.cols, g.rows + self.hidden_rows()));
         if size == self.grid_size || self.refresh_pending {
             return;
         }
@@ -1633,7 +1641,15 @@ impl Render for Workspace {
                 .on_scroll_wheel(cx.listener(Self::on_terminal_scroll))
                 .relative()
                 .children(if regions.is_some() { self.render_pane_chrome(window, cx) } else { vec![] })
-                .child(terminal_view::terminal_element(term.clone(), focused, self.term_geometry.clone(), regions, self.reserved_y))
+                .child(terminal_view::terminal_element(
+                    term.clone(),
+                    focused,
+                    self.term_geometry.clone(),
+                    regions,
+                    self.reserved_y,
+                    self.hidden_rows(),
+                    self.active_tab().and_then(|(_, tab)| tab.bottom_bar()).map(|p| p.pane_y),
+                ))
                 .child({
                     let (focus, entity) = (self.focus.clone(), cx.entity());
                     gpui::canvas(
