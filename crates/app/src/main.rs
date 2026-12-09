@@ -459,17 +459,32 @@ impl Workspace {
             list = list.child(div().p_2().text_xs().text_color(rgb(0xf87171)).child(err.clone()));
         }
 
+        let header = div()
+            .h(px(38.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_end()
+            .px_2()
+            .child(
+                icon_button("sidebar-new-tab".into(), "+").on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(session) = this.active.clone() {
+                        this.new_tab(&session, cx);
+                    }
+                })),
+            );
+
         div()
-            .id("sidebar")
             .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex_none()
-            .pt(px(32.0))
+            .flex()
+            .flex_col()
             .bg(rgb(0x111113))
             .border_r_1()
             .border_color(rgb(0x27272a))
-            .overflow_y_scroll()
-            .child(list)
+            .child(header)
+            .child(div().id("sidebar").flex_1().overflow_y_scroll().child(list))
     }
 }
 
