@@ -99,25 +99,35 @@ pub fn list_sessions() -> Result<Vec<Session>> {
         Err(e) if e.to_string().contains("No active zellij sessions") => return Ok(vec![]),
         Err(e) => return Err(e),
     };
-    Ok(out
+    // Exited sessions are resurrectable but not running; skip them.
+    let names: Vec<String> = out
         .lines()
-        .filter_map(|line| {
-            let name = line.split_whitespace().next()?.to_string();
-            // Exited sessions are resurrectable but not running; skip them.
-            if line.contains("EXITED") {
-                return None;
-            }
-            let tabs = list_tabs(&name).unwrap_or_default();
-            Some(Session { name, tabs })
-        })
-        .collect())
+        .filter(|line| !line.contains("EXITED"))
+        .filter_map(|line| line.split_whitespace().next().map(str::to_string))
+        .collect();
+    // Each query is a separate zellij process talking to the server, so
+    // query every session at once rather than one after another.
+    Ok(std::thread::scope(|scope| {
+        let handles: Vec<_> = names
+            .iter()
+            .map(|name| scope.spawn(move || list_tabs(name).unwrap_or_default()))
+            .collect();
+        names
+            .iter()
+            .zip(handles)
+            .map(|(name, handle)| Session { name: name.clone(), tabs: handle.join().unwrap_or_default() })
+            .collect()
+    }))
 }
 
 pub fn list_tabs(session: &str) -> Result<Vec<Tab>> {
-    let out = run(zellij().args(["--session", session, "action", "list-tabs", "--json", "--state"]))?;
-    let mut tabs: Vec<Tab> = serde_json::from_str(&out)?;
+    let (tabs, panes) = std::thread::scope(|scope| {
+        let panes = scope.spawn(|| list_panes(session).unwrap_or_default());
+        let tabs = run(zellij().args(["--session", session, "action", "list-tabs", "--json", "--state"]));
+        (tabs, panes.join().unwrap_or_default())
+    });
+    let mut tabs: Vec<Tab> = serde_json::from_str(&tabs?)?;
     tabs.sort_by_key(|t| t.position);
-    let panes = list_panes(session).unwrap_or_default();
     for tab in &mut tabs {
         tab.panes = panes.iter().filter(|p| p.tab_id == tab.id).cloned().collect();
     }

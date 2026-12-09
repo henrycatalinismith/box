@@ -42,12 +42,16 @@ const MUTED_TEXT: u32 = 0x71717a;
 const TAB_TEXT: u32 = 0xb4b8bd;
 const TAB_TEXT_BRIGHT: u32 = 0xe6e8eb;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
 
 struct Workspace {
     focus: FocusHandle,
     /// Given to every terminal so it can wake the update loop.
     wake: terminal::Wake,
+    /// Whether the window is the key window; polling slows down when not.
+    window_active: bool,
     sessions: Vec<Session>,
     active: Option<String>,
     collapsed: HashSet<String>,
@@ -71,7 +75,7 @@ struct Workspace {
 }
 
 impl Workspace {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Wake when any terminal has news, instead of polling. Each read
         // from a PTY sends a wake; they're drained in a batch per update.
         let (wake_tx, mut wake_rx) = futures::channel::mpsc::unbounded::<()>();
@@ -108,21 +112,35 @@ impl Workspace {
         })
         .detach();
 
-        // Poll the session list until the zellij plugin feed exists.
+        // Poll the session list: every second while the window is active,
+        // every few seconds in the background. Checked each second so
+        // coming back to the window refreshes within a second.
         cx.spawn(async move |this, cx| {
+            let mut last_poll: Option<Instant> = None;
             loop {
-                let result = cx.background_executor().spawn(async { zellij::list_sessions() }).await;
-                let Ok(()) = this.update(cx, |this, cx| this.apply_sessions(result, cx)) else {
-                    break;
-                };
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let Ok(active) = this.read_with(cx, |this, _| this.window_active) else { break };
+                let interval = if active { POLL_INTERVAL } else { BACKGROUND_POLL_INTERVAL };
+                if last_poll.is_none_or(|t| t.elapsed() >= interval) {
+                    last_poll = Some(Instant::now());
+                    let result = cx.background_executor().spawn(async { zellij::list_sessions() }).await;
+                    let Ok(()) = this.update(cx, |this, cx| this.apply_sessions(result, cx)) else {
+                        break;
+                    };
+                }
+                cx.background_executor().timer(POLL_INTERVAL).await;
             }
+        })
+        .detach();
+
+        cx.observe_window_activation(window, |this, window, _| {
+            this.window_active = window.is_window_active();
         })
         .detach();
 
         Self {
             focus: cx.focus_handle(),
             wake,
+            window_active: true,
             sessions: vec![],
             active: None,
             collapsed: HashSet::new(),
@@ -1032,7 +1050,7 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
-                    let view = cx.new(Workspace::new);
+                    let view = cx.new(|cx| Workspace::new(window, cx));
                     window.focus(&view.focus_handle(cx));
                     view
                 },
