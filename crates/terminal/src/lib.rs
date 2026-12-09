@@ -283,6 +283,14 @@ impl Terminal {
         self.write(&paste_bytes(text, bracketed));
     }
 
+    /// Tell the program the terminal gained or lost focus, if it asked to
+    /// be told (mode 1004).
+    pub fn report_focus(&self, focused: bool) {
+        if lock(&self.term).mode().contains(TermMode::FOCUS_IN_OUT) {
+            self.write(if focused { b"\x1b[I" } else { b"\x1b[O" });
+        }
+    }
+
     /// Which mouse events the running program has asked to receive.
     pub fn mouse_mode(&self) -> MouseMode {
         let mode = *lock(&self.term).mode();
@@ -464,6 +472,26 @@ mod tests {
         term.write(b"hi\r");
         wait_for_exit(&term);
         assert!(screen_text(&term).contains("got:hi"));
+    }
+
+    #[test]
+    fn focus_reports_only_when_enabled() {
+        // ESC shows up as "E" so the report is readable on screen.
+        let script = |enable: &str| {
+            format!("printf '{enable}'; read -r x; printf 'got:%s' \"$x\" | tr '\\033' E")
+        };
+        for (enable, reported) in [("\\033[?1004h", true), ("", false)] {
+            let mut cmd = CommandBuilder::new("sh");
+            cmd.args(["-c", &script(enable)]);
+            let term = Terminal::spawn(cmd, 80, 24).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            term.report_focus(true);
+            term.write(b"\r");
+            wait_for_exit(&term);
+            let screen = screen_text(&term);
+            assert!(screen.contains("got:"), "{screen:?}");
+            assert_eq!(screen.contains("got:E[I"), reported, "{enable:?}: {screen:?}");
+        }
     }
 
     #[test]

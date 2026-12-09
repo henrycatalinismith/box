@@ -140,6 +140,9 @@ impl Workspace {
 
         cx.observe_window_activation(window, |this, window, _| {
             this.window_active = window.is_window_active();
+            if let Some(term) = this.active_terminal() {
+                term.report_focus(this.window_active);
+            }
         })
         .detach();
 
@@ -344,6 +347,16 @@ impl Workspace {
                     self.error = Some(format!("attach {name}: {e}"));
                     return;
                 }
+            }
+        }
+        if self.active.as_deref() != Some(name) {
+            // The terminal being hidden loses focus and the one being shown
+            // gains it, for programs that track focus (mode 1004).
+            if let Some(old) = self.active_terminal() {
+                old.report_focus(false);
+            }
+            if let Some(new) = self.terminals.get(name) {
+                new.report_focus(self.window_active);
             }
         }
         self.active = Some(name.to_string());
