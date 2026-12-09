@@ -76,6 +76,8 @@ struct Workspace {
     sidebar_width: f32,
     /// Whether the sidebar edge is being dragged.
     resizing_sidebar: bool,
+    /// Left button went down on a top-edge pane title; dragging moves the window.
+    dragging_title: bool,
     /// Tab under the mouse. Tracked here because gpui's hover styles don't
     /// change text colour: text is laid out before hover state is known.
     hovered_tab: Option<(String, u64)>,
@@ -173,6 +175,7 @@ impl Workspace {
             error: None,
             sidebar_width: SIDEBAR_WIDTH,
             resizing_sidebar: false,
+            dragging_title: false,
             hovered_tab: None,
             palette: None,
             context_menu: None,
@@ -1035,9 +1038,12 @@ fn icon_button(id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
 
 impl Workspace {
     /// The active tab's icon and name, shown in the strip above the terminal.
-    fn render_pane_title(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `at_window_top` makes the strip act as the window's titlebar: drag to
+    /// move, double-click for the system titlebar action.
+    fn render_pane_title(&self, at_window_top: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let look = self.active_tab().map(|(_, tab)| tab_presentation(tab));
         div()
+            .id("pane-title")
             .h(px(28.0))
             .flex_none()
             .flex()
@@ -1047,6 +1053,21 @@ impl Workspace {
             .pr_1()
             .text_xs()
             .text_color(rgb(TAB_TEXT))
+            .when(at_window_top, |d| {
+                d.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging_title = true))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging_title = false))
+                    .on_mouse_move(cx.listener(|this, _, window, _| {
+                        if this.dragging_title {
+                            this.dragging_title = false;
+                            window.start_window_move();
+                        }
+                    }))
+                    .on_click(|event: &gpui::ClickEvent, window, _| {
+                        if event.click_count() == 2 {
+                            window.titlebar_double_click();
+                        }
+                    })
+            })
             .when(self.active_tab().is_some(), |d| {
                 d.on_mouse_down(
                     MouseButton::Right,
@@ -1071,6 +1092,7 @@ impl Workspace {
             .when(self.active_tab().is_some(), |d| {
                 d.child(
                     icon_button("pane-close".into(), "×")
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::CloseTab, cx))),
                 )
             })
@@ -1323,7 +1345,7 @@ impl Render for Workspace {
                         .border_1()
                         .border_color(rgb(PANE_BORDER))
                         .overflow_hidden()
-                        .child(self.render_pane_title(cx))
+                        .child(self.render_pane_title(true, cx))
                         .child(div().flex_1().min_h_0().child(main)),
                 ),
             )
