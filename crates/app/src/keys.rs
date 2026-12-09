@@ -38,13 +38,26 @@ pub fn to_bytes(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         }
     };
 
+    // F1–F4 are SS3 sequences unmodified, CSI 1;<mods> P–S with modifiers.
+    let ss3 = |final_byte: char| -> Vec<u8> {
+        if modifier_param > 1 {
+            format!("\x1b[1;{modifier_param}{final_byte}").into_bytes()
+        } else {
+            format!("\x1bO{final_byte}").into_bytes()
+        }
+    };
+
     let named = match ks.key.as_str() {
+        // Shift/Ctrl+Enter use the CSI u form most programs (and zellij)
+        // understand, so apps like opencode can tell them from Enter.
+        "enter" if m.shift || m.control => Some(format!("\x1b[13;{modifier_param}u").into_bytes()),
         "enter" => Some(if m.alt { b"\x1b\r".to_vec() } else { b"\r".to_vec() }),
         "tab" if m.shift => Some(b"\x1b[Z".to_vec()),
         "tab" => Some(b"\t".to_vec()),
         "backspace" if m.control => Some(vec![0x08]),
         "backspace" if m.alt => Some(b"\x1b\x7f".to_vec()),
         "backspace" => Some(vec![0x7f]),
+        "escape" if m.alt => Some(b"\x1b\x1b".to_vec()),
         "escape" => Some(vec![0x1b]),
         "up" => Some(csi('A')),
         "down" => Some(csi('B')),
@@ -56,10 +69,10 @@ pub fn to_bytes(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         "delete" => Some(tilde(3)),
         "pageup" => Some(tilde(5)),
         "pagedown" => Some(tilde(6)),
-        "f1" => Some(b"\x1bOP".to_vec()),
-        "f2" => Some(b"\x1bOQ".to_vec()),
-        "f3" => Some(b"\x1bOR".to_vec()),
-        "f4" => Some(b"\x1bOS".to_vec()),
+        "f1" => Some(ss3('P')),
+        "f2" => Some(ss3('Q')),
+        "f3" => Some(ss3('R')),
+        "f4" => Some(ss3('S')),
         "f5" => Some(tilde(15)),
         "f6" => Some(tilde(17)),
         "f7" => Some(tilde(18)),
@@ -85,7 +98,7 @@ pub fn to_bytes(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
                 '\\' | '4' => Some(0x1c),
                 ']' | '5' => Some(0x1d),
                 '^' | '6' => Some(0x1e),
-                '_' | '-' | '7' => Some(0x1f),
+                '_' | '-' | '/' | '7' => Some(0x1f),
                 '?' | '8' => Some(0x7f),
                 _ => None,
             };
@@ -135,6 +148,27 @@ mod tests {
             _ => None,
         };
         ks
+    }
+
+    fn bytes(s: &str) -> Vec<u8> {
+        to_bytes(&ks(s), false).unwrap()
+    }
+
+    #[test]
+    fn encodings() {
+        assert_eq!(bytes("enter"), b"\r");
+        assert_eq!(bytes("shift-enter"), b"\x1b[13;2u");
+        assert_eq!(bytes("ctrl-enter"), b"\x1b[13;5u");
+        assert_eq!(bytes("alt-enter"), b"\x1b\r");
+        assert_eq!(bytes("f1"), b"\x1bOP");
+        assert_eq!(bytes("shift-f1"), b"\x1b[1;2P");
+        assert_eq!(bytes("ctrl-f4"), b"\x1b[1;5S");
+        assert_eq!(bytes("shift-f5"), b"\x1b[15;2~");
+        assert_eq!(bytes("ctrl-/"), vec![0x1f]);
+        assert_eq!(bytes("ctrl-a"), vec![0x01]);
+        assert_eq!(bytes("alt-escape"), b"\x1b\x1b");
+        assert_eq!(bytes("shift-up"), b"\x1b[1;2A");
+        assert_eq!(to_bytes(&ks("up"), true).unwrap(), b"\x1bOA");
     }
 
     #[test]
