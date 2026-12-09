@@ -67,6 +67,8 @@ struct Workspace {
     /// change text colour: text is laid out before hover state is known.
     hovered_tab: Option<(String, u64)>,
     palette: Option<Palette>,
+    /// Window title set by the program in the visible terminal.
+    title: Option<String>,
     /// Where the terminal grid was last painted.
     term_geometry: Rc<Cell<Option<terminal_view::Geometry>>>,
     /// Button held down over the terminal, for drag reports.
@@ -157,6 +159,7 @@ impl Workspace {
             error: None,
             hovered_tab: None,
             palette: None,
+            title: None,
             term_geometry: Rc::new(Cell::new(None)),
             mouse_button: None,
             marked_text: None,
@@ -265,10 +268,17 @@ impl Workspace {
 
     /// Act on requests from the programs in every attached terminal.
     fn handle_ui_events(&mut self, cx: &mut Context<Self>) {
-        for term in self.terminals.values() {
+        let active = self.active.clone();
+        for (session, term) in &self.terminals {
+            let visible = active.as_ref() == Some(session);
             for event in term.take_ui_events() {
                 match event {
                     UiEvent::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                    // Only the visible session's client names the window.
+                    UiEvent::Title(title) if visible => self.title = title,
+                    UiEvent::Title(_) => {}
+                    UiEvent::Bell if visible => bell(),
+                    UiEvent::Bell => {}
                 }
             }
         }
@@ -712,6 +722,16 @@ impl Workspace {
     }
 }
 
+/// Play the system alert sound.
+fn bell() {
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {
+        fn NSBeep();
+    }
+    // SAFETY: NSBeep takes no arguments and is safe to call on the main thread.
+    unsafe { NSBeep() }
+}
+
 fn to_mouse_button(button: MouseButton) -> Option<mouse::Button> {
     match button {
         MouseButton::Left => Some(mouse::Button::Left),
@@ -931,6 +951,13 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
+        // Shown in Mission Control and the Window menu; the titlebar itself
+        // is hidden.
+        let title = match &self.title {
+            Some(t) if !t.is_empty() => format!("{t} — box"),
+            _ => "box".into(),
+        };
+        window.set_window_title(&title);
         let main = match self.active_terminal() {
             Some(term) => div()
                 .size_full()

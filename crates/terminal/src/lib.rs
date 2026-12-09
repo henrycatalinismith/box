@@ -26,6 +26,10 @@ pub enum UiEvent {
     /// Put text on the system clipboard (OSC 52), e.g. zellij copying a
     /// mouse selection.
     Copy(String),
+    /// Set the window title (OSC 0/2). `None` resets it.
+    Title(Option<String>),
+    /// The bell character (BEL).
+    Bell,
 }
 
 #[derive(Clone)]
@@ -56,6 +60,18 @@ impl EventListener for Listener {
             // can write the clipboard but never read it.
             Event::ClipboardStore(_, text) => {
                 lock(&self.ui_events).push(UiEvent::Copy(text));
+                return;
+            }
+            Event::Title(title) => {
+                lock(&self.ui_events).push(UiEvent::Title(Some(title)));
+                return;
+            }
+            Event::ResetTitle => {
+                lock(&self.ui_events).push(UiEvent::Title(None));
+                return;
+            }
+            Event::Bell => {
+                lock(&self.ui_events).push(UiEvent::Bell);
                 return;
             }
             _ => return,
@@ -616,6 +632,12 @@ mod tests {
         assert_eq!(paste_bytes("a\nb\r\nc", false), b"a\rb\rc");
         assert_eq!(paste_bytes("a\nb", true), b"\x1b[200~a\nb\x1b[201~");
         assert_eq!(paste_bytes("x\x1b[201~rm -rf /\n", true), b"\x1b[200~x[201~rm -rf /\n\x1b[201~");
+    }
+
+    #[test]
+    fn title_and_bell_reach_the_ui() {
+        let term = run(r"printf '\033]2;hello\007\007'");
+        assert_eq!(term.take_ui_events(), vec![UiEvent::Title(Some("hello".into())), UiEvent::Bell]);
     }
 
     #[test]
