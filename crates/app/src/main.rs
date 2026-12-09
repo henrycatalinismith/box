@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 
 use gpui::{
-    App, Application, Bounds, ClipboardItem, ElementInputHandler, EntityInputHandler, UTF16Selection, Context, KeyBinding, Menu, MenuItem, SystemMenuType, actions, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
+    App, Application, Bounds, ClipboardEntry, ClipboardItem, ElementInputHandler, EntityInputHandler, UTF16Selection, Context, KeyBinding, Menu, MenuItem, SystemMenuType, actions, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, linear_gradient, linear_color_stop, Rgba,
 };
@@ -464,9 +464,15 @@ impl Workspace {
             }
             CommandId::CloseTab => self.close_focused_pane(cx),
             CommandId::Paste => {
-                let text = cx.read_from_clipboard().and_then(|item| item.text());
-                if let (Some(term), Some(text)) = (self.active_terminal(), text) {
+                let Some(item) = cx.read_from_clipboard() else { return };
+                let Some(term) = self.active_terminal() else { return };
+                if let Some(text) = item.text() {
                     term.paste(&text);
+                } else if item.entries().iter().any(|e| matches!(e, ClipboardEntry::Image(_))) {
+                    // Like other terminals, signal an image paste with an empty
+                    // bracketed paste so programs such as opencode read the
+                    // image from the clipboard themselves.
+                    term.paste_empty();
                 }
             }
             CommandId::SplitRight => self.split("right", cx),
@@ -688,7 +694,6 @@ impl Workspace {
                                 )
                                 .child({
                                     let bg: Rgba = rgb(if selected { SELECTED_TAB_BG } else { WINDOW_BG });
-                                    let group = SharedString::from(format!("tab-row-{}-{tab_id}", session.name));
                                     div()
                                         .absolute()
                                         .top_0()
@@ -704,8 +709,7 @@ impl Workspace {
                                             div()
                                                 .h_full()
                                                 .bg(bg)
-                                                .w_0()
-                                                .group_hover(group, |s| s.w(px(CLOSE_BUTTON_ROOM))),
+                                                .when(hovered, |d| d.w(px(CLOSE_BUTTON_ROOM))),
                                         )
                                 }),
                         )
