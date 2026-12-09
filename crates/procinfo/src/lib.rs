@@ -79,7 +79,6 @@ pub fn present(pane: &PaneInfo<'_>) -> Presentation {
             .map(|(_, t)| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .unwrap_or(program.clone()),
-        p if SHELLS.contains(&p) => dir.unwrap_or(program.clone()),
         _ => match dir {
             Some(dir) => format!("{program} · {dir}"),
             None => program.clone(),
@@ -106,7 +105,7 @@ mod tests {
     #[test]
     fn presentations() {
         assert_eq!(p(Some("lazygit"), "lg", Some("/a/dotfiles")).name, "lazygit · dotfiles");
-        assert_eq!(p(Some("/bin/zsh"), "zsh: ~/.config", Some("/a/.config")).name, ".config");
+        assert_eq!(p(Some("/bin/zsh"), "zsh: ~/.config", Some("/a/.config")).name, "zsh · .config");
         let oc = p(Some("opencode"), "OC | Zellij session template setup", None);
         assert_eq!((oc.icon, oc.name.as_str()), ("🤖", "Zellij session template setup"));
         assert_eq!(p(None, "nvim: main.rs", None).icon, "📝");
