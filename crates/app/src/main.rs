@@ -1,5 +1,6 @@
 mod box_drawing;
 mod commands;
+mod context_menu;
 mod env;
 mod fonts;
 mod keys;
@@ -21,7 +22,8 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, linear_gradient, linear_color_stop, Rgba,
 };
 use commands::CommandId;
-use palette::Palette;
+use context_menu::{ContextMenu, MenuAction};
+use palette::{Palette, RenameTarget};
 use terminal::{Command, Terminal, UiEvent};
 use zellij::Session;
 
@@ -78,6 +80,7 @@ struct Workspace {
     /// change text colour: text is laid out before hover state is known.
     hovered_tab: Option<(String, u64)>,
     palette: Option<Palette>,
+    context_menu: Option<ContextMenu>,
     /// Window title set by the program in the visible terminal.
     title: Option<String>,
     /// Where the terminal grid was last painted.
@@ -172,6 +175,7 @@ impl Workspace {
             resizing_sidebar: false,
             hovered_tab: None,
             palette: None,
+            context_menu: None,
             title: None,
             term_geometry: Rc::new(Cell::new(None)),
             mouse_button: None,
@@ -454,6 +458,112 @@ impl Workspace {
         order.iter().position(|(s, _)| later.contains(s.as_str()))
     }
 
+    fn open_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        items: Vec<(&'static str, MenuAction)>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.palette = None;
+        self.context_menu = Some(ContextMenu { position, items });
+        cx.notify();
+    }
+
+    fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
+        match action {
+            MenuAction::NewTab(session) => self.new_tab(&session, cx),
+            MenuAction::NewSession => self.new_session(cx),
+            MenuAction::RenameSession(session) => {
+                self.palette = Some(Palette::rename(RenameTarget::Session(session.clone()), session));
+            }
+            MenuAction::CloseSession(session) => self.close_session(&session, cx),
+            MenuAction::RenameTab { session, tab_id } => {
+                let current = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.name == session)
+                    .and_then(|s| s.tabs.iter().find(|t| t.id == tab_id))
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                self.palette = Some(Palette::rename(RenameTarget::Tab { session, tab_id }, current));
+            }
+            MenuAction::CloseTab { session, tab_id } => self.close_tab(&session, tab_id, cx),
+            MenuAction::RenamePane => {
+                let Some((session, tab)) = self.active_tab() else { return };
+                let Some(pane) = tab.focused_pane() else { return };
+                let kind = if pane.is_plugin { "plugin" } else { "terminal" };
+                let target = RenameTarget::Pane { session: session.to_string(), pane_id: format!("{kind}_{}", pane.id) };
+                self.palette = Some(Palette::rename(target, pane.title.clone()));
+            }
+            MenuAction::ClosePane => self.close_focused_pane(cx),
+        }
+        cx.notify();
+    }
+
+    fn rename(&mut self, target: RenameTarget, name: String, cx: &mut Context<Self>) {
+        match target {
+            RenameTarget::Session(old) => {
+                if old == name {
+                    return;
+                }
+                // The attached client follows the session, so move our
+                // state over to the new name rather than reattaching.
+                if let Some(term) = self.terminals.remove(&old) {
+                    self.terminals.insert(name.clone(), term);
+                }
+                if self.collapsed.remove(&old) {
+                    self.collapsed.insert(name.clone());
+                }
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.name == old) {
+                    s.name = name.clone();
+                }
+                if self.active.as_deref() == Some(&old) {
+                    self.active = Some(name.clone());
+                }
+                cx.notify();
+                self.run_action(&old, vec!["rename-session".into(), name], cx);
+            }
+            RenameTarget::Tab { session, tab_id } => {
+                if let Some(tab) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.name == session)
+                    .and_then(|s| s.tabs.iter_mut().find(|t| t.id == tab_id))
+                {
+                    tab.name = name.clone();
+                }
+                cx.notify();
+                self.run_action(&session, vec!["rename-tab".into(), "--tab-id".into(), tab_id.to_string(), name], cx);
+            }
+            RenameTarget::Pane { session, pane_id } => {
+                self.run_action(&session, vec!["rename-pane".into(), "--pane-id".into(), pane_id, name], cx);
+            }
+        }
+    }
+
+    /// Start a new session with a generated name and switch to it.
+    fn new_session(&mut self, cx: &mut Context<Self>) {
+        let name = new_session_name(|n| self.sessions.iter().any(|s| s.name == n));
+        self.sessions.push(Session { name: name.clone(), tabs: vec![] });
+        self.activate(&name, cx);
+    }
+
+    fn close_session(&mut self, session: &str, cx: &mut Context<Self>) {
+        let session = session.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    zellij::delete_session(&session)?;
+                    zellij::list_sessions()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| this.apply_sessions(result, cx));
+        })
+        .detach();
+    }
+
     fn run_command(&mut self, id: CommandId, cx: &mut Context<Self>) {
         let active = self.active.clone();
         match id {
@@ -482,6 +592,18 @@ impl Workspace {
             CommandId::NextTab => self.cycle_tab(true, cx),
             CommandId::PreviousTab => self.cycle_tab(false, cx),
             CommandId::CommandPalette => self.toggle_palette(cx),
+            CommandId::RenameSession => {
+                if let Some(session) = active {
+                    self.run_menu_action(MenuAction::RenameSession(session), cx);
+                }
+            }
+            CommandId::RenameTab => {
+                if let Some((session, tab)) = self.active_tab() {
+                    let action = MenuAction::RenameTab { session: session.to_string(), tab_id: tab.id };
+                    self.run_menu_action(action, cx);
+                }
+            }
+            CommandId::RenamePane => self.run_menu_action(MenuAction::RenamePane, cx),
         }
     }
 
@@ -551,6 +673,14 @@ impl Workspace {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.is_some() {
+            cx.stop_propagation();
+            if event.keystroke.key == "escape" {
+                self.context_menu = None;
+                cx.notify();
+            }
+            return;
+        }
         if let Some(palette) = &mut self.palette {
             cx.stop_propagation();
             match palette.on_key_down(event) {
@@ -559,6 +689,10 @@ impl Workspace {
                 palette::Outcome::Run(id) => {
                     self.palette = None;
                     self.run_command(id, cx);
+                }
+                palette::Outcome::Rename(target, name) => {
+                    self.palette = None;
+                    self.rename(target, name, cx);
                 }
             }
             cx.notify();
@@ -633,6 +767,20 @@ impl Workspace {
                                     })),
                                 ),
                         )
+                    })
+                    .on_mouse_down(MouseButton::Right, {
+                        let name = session.name.clone();
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            this.open_context_menu(
+                                e.position,
+                                vec![
+                                    ("New Tab in Session", MenuAction::NewTab(name.clone())),
+                                    ("Rename Session", MenuAction::RenameSession(name.clone())),
+                                    ("Close Session", MenuAction::CloseSession(name.clone())),
+                                ],
+                                cx,
+                            )
+                        })
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.activate(&name, cx))),
             );
@@ -734,6 +882,19 @@ impl Workspace {
                                     }),
                                 ))
                         })
+                        .on_mouse_down(MouseButton::Right, {
+                            let session = session.name.clone();
+                            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                this.open_context_menu(
+                                    e.position,
+                                    vec![
+                                        ("Rename Tab", MenuAction::RenameTab { session: session.clone(), tab_id }),
+                                        ("Close Tab", MenuAction::CloseTab { session: session.clone(), tab_id }),
+                                    ],
+                                    cx,
+                                )
+                            })
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| this.select_tab(&name, tab_id, cx))),
                 );
             }
@@ -789,12 +950,47 @@ impl Workspace {
             .flex_col()
             .relative()
             .child(header)
-            .child(div().id("sidebar").flex_1().overflow_y_scroll().child(list))
+            .child(
+                div()
+                    .id("sidebar")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                            let mut items = vec![];
+                            if let Some(session) = this.active.clone() {
+                                items.push(("New Tab", MenuAction::NewTab(session)));
+                            }
+                            items.push(("New Session", MenuAction::NewSession));
+                            this.open_context_menu(e.position, items, cx)
+                        }),
+                    )
+                    .child(list),
+            )
             .child(handle)
     }
 }
 
 /// Play the system alert sound.
+/// A zellij-style "adjective-noun" name not already taken.
+fn new_session_name(taken: impl Fn(&str) -> bool) -> String {
+    const ADJECTIVES: [&str; 12] =
+        ["amber", "brave", "calm", "eager", "fuzzy", "gentle", "jolly", "lucky", "mellow", "nimble", "quiet", "witty"];
+    const NOUNS: [&str; 12] =
+        ["badger", "comet", "falcon", "harbor", "lantern", "maple", "otter", "pebble", "river", "sparrow", "tulip", "willow"];
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as usize);
+    for i in 0.. {
+        let n = seed.wrapping_add(i * 7919);
+        let name = format!("{}-{}", ADJECTIVES[n % ADJECTIVES.len()], NOUNS[(n / ADJECTIVES.len()) % NOUNS.len()]);
+        let name = if i < 144 { name } else { format!("{name}-{i}") };
+        if !taken(&name) {
+            return name;
+        }
+    }
+    unreachable!()
+}
+
 fn bell() {
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {
@@ -851,6 +1047,18 @@ impl Workspace {
             .pr_1()
             .text_xs()
             .text_color(rgb(TAB_TEXT))
+            .when(self.active_tab().is_some(), |d| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        this.open_context_menu(
+                            e.position,
+                            vec![("Rename Pane", MenuAction::RenamePane), ("Close Pane", MenuAction::ClosePane)],
+                            cx,
+                        )
+                    }),
+                )
+            })
             .children(look.map(|look| {
                 div()
                     .flex()
@@ -1121,6 +1329,18 @@ impl Render for Workspace {
             )
             .children(self.render_marked_text())
             .children(self.render_palette(cx))
+            .children(self.context_menu.as_ref().map(|menu| {
+                let this = cx.entity().downgrade();
+                context_menu::render(menu, move |action, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.context_menu = None;
+                        cx.notify();
+                        if let Some(action) = action {
+                            this.run_menu_action(action, cx);
+                        }
+                    });
+                })
+            }))
     }
 }
 

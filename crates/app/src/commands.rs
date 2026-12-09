@@ -14,6 +14,9 @@ pub enum CommandId {
     SplitUp,
     NextTab,
     PreviousTab,
+    RenameSession,
+    RenameTab,
+    RenamePane,
     CommandPalette,
 }
 
@@ -92,6 +95,9 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::SplitUp, name: "Split Pane Up", shortcut: Some(cmd_shift("up")) },
     Command { id: CommandId::NextTab, name: "Next Tab", shortcut: Some(ctrl("tab")) },
     Command { id: CommandId::PreviousTab, name: "Previous Tab", shortcut: Some(ctrl_shift("tab")) },
+    Command { id: CommandId::RenameSession, name: "Rename Session", shortcut: None },
+    Command { id: CommandId::RenameTab, name: "Rename Tab", shortcut: None },
+    Command { id: CommandId::RenamePane, name: "Rename Pane", shortcut: None },
     Command { id: CommandId::CommandPalette, name: "Command Palette", shortcut: Some(cmd_shift("p")) },
 ];
 

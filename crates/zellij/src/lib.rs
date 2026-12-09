@@ -147,6 +147,11 @@ pub fn go_to_tab(session: &str, tab_id: u64) -> Result<()> {
     action(session, &["go-to-tab-by-id", &tab_id.to_string()])
 }
 
+/// Kill a session if it's running and delete it so it can't be resurrected.
+pub fn delete_session(session: &str) -> Result<()> {
+    run(zellij().args(["delete-session", "--force", session])).map(|_| ())
+}
+
 /// Command that attaches a client to `session` (creating it if needed).
 pub fn attach_command(session: &str) -> Vec<String> {
     vec!["zellij".into(), "attach".into(), "--create".into(), session.into()]

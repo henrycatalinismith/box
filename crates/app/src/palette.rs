@@ -15,6 +15,16 @@ const SELECTED_MUTED: u32 = 0xdbeafe;
 pub struct Palette {
     pub query: String,
     pub selected: usize,
+    /// When set, the palette is a prompt for a new name instead of a
+    /// command search.
+    pub rename: Option<RenameTarget>,
+}
+
+#[derive(Clone, Debug)]
+pub enum RenameTarget {
+    Session(String),
+    Tab { session: String, tab_id: u64 },
+    Pane { session: String, pane_id: String },
 }
 
 pub enum Outcome {
@@ -22,10 +32,19 @@ pub enum Outcome {
     Handled,
     Close,
     Run(CommandId),
+    Rename(RenameTarget, String),
 }
 
 impl Palette {
+    /// A rename prompt, starting with the current name.
+    pub fn rename(target: RenameTarget, current: String) -> Self {
+        Self { query: current, selected: 0, rename: Some(target) }
+    }
+
     pub fn results(&self) -> Vec<&'static Command> {
+        if self.rename.is_some() {
+            return vec![];
+        }
         commands::filter(&self.query)
     }
 
@@ -35,6 +54,13 @@ impl Palette {
         let results = self.results();
         match ks.key.as_str() {
             "escape" => return Outcome::Close,
+            "enter" if self.rename.is_some() => {
+                let name = self.query.trim();
+                return match (&self.rename, name.is_empty()) {
+                    (Some(target), false) => Outcome::Rename(target.clone(), name.to_string()),
+                    _ => Outcome::Handled,
+                };
+            }
             "enter" => {
                 return match results.get(self.selected) {
                     Some(c) => Outcome::Run(c.id),
@@ -91,10 +117,10 @@ pub fn render(
         .px_4()
         .py_3()
         .text_sm()
-        .border_b_1()
-        .border_color(rgb(PANEL_BORDER))
+        .when(palette.rename.is_none(), |d| d.border_b_1().border_color(rgb(PANEL_BORDER)))
         .when(palette.query.is_empty(), |d| {
-            d.child(caret()).child(div().text_color(rgb(MUTED)).child("Search commands"))
+            let placeholder = if palette.rename.is_some() { "New name" } else { "Search commands" };
+            d.child(caret()).child(div().text_color(rgb(MUTED)).child(placeholder))
         })
         .when(!palette.query.is_empty(), |d| {
             d.child(div().text_color(rgb(TEXT)).child(palette.query.clone())).child(caret())
@@ -155,7 +181,7 @@ pub fn render(
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(input)
-        .child(list)
+        .when(palette.rename.is_none(), |d| d.child(list))
 }
 
 fn caret() -> Div {
