@@ -2,7 +2,8 @@ mod palette;
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -41,7 +42,7 @@ impl EventListener for Listener {
             // Only OSC 52 copy is enabled (alacritty's default), so programs
             // can write the clipboard but never read it.
             Event::ClipboardStore(_, text) => {
-                self.ui_events.lock().unwrap().push(UiEvent::Copy(text));
+                lock(&self.ui_events).push(UiEvent::Copy(text));
                 return;
             }
             _ => return,
@@ -172,7 +173,14 @@ impl Terminal {
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            parser.advance(&mut *term.lock().unwrap(), &buf[..n]);
+                            // A parser bug shouldn't kill the app. Treat it like
+                            // the program exiting, so the client is replaced.
+                            let parsed = catch_unwind(AssertUnwindSafe(|| {
+                                parser.advance(&mut *lock(&term), &buf[..n]);
+                            }));
+                            if parsed.is_err() {
+                                break;
+                            }
                             dirty.store(true, Ordering::Release);
                             wake();
                         }
@@ -202,19 +210,19 @@ impl Terminal {
 
     pub fn resize(&self, cols: usize, rows: usize) {
         let new = Size { cols: cols.max(2), rows: rows.max(2) };
-        let mut size = self.size.lock().unwrap();
+        let mut size = lock(&self.size);
         if size.cols == new.cols && size.rows == new.rows {
             return;
         }
         *size = new;
-        self.term.lock().unwrap().resize(new);
-        let _ = self.master.lock().unwrap().resize(pty_size(new));
+        lock(&self.term).resize(new);
+        let _ = lock(&self.master).resize(pty_size(new));
         self.dirty.store(true, Ordering::Release);
     }
 
     /// Events the program has sent for the UI since the last call.
     pub fn take_ui_events(&self) -> Vec<UiEvent> {
-        std::mem::take(&mut *self.ui_events.lock().unwrap())
+        std::mem::take(&mut *lock(&self.ui_events))
     }
 
     pub fn take_dirty(&self) -> bool {
@@ -226,12 +234,12 @@ impl Terminal {
     }
 
     pub fn app_cursor(&self) -> bool {
-        self.term.lock().unwrap().mode().contains(TermMode::APP_CURSOR)
+        lock(&self.term).mode().contains(TermMode::APP_CURSOR)
     }
 
     /// The cursor's 0-based (row, column) on screen.
     pub fn cursor_position(&self) -> (usize, usize) {
-        let term = self.term.lock().unwrap();
+        let term = lock(&self.term);
         let point = term.grid().cursor.point;
         (point.line.0.max(0) as usize, point.column.0)
     }
@@ -239,13 +247,13 @@ impl Terminal {
     /// Paste `text` the way the program expects: wrapped in bracketed-paste
     /// markers if it enabled mode 2004, otherwise as typed input.
     pub fn paste(&self, text: &str) {
-        let bracketed = self.term.lock().unwrap().mode().contains(TermMode::BRACKETED_PASTE);
+        let bracketed = lock(&self.term).mode().contains(TermMode::BRACKETED_PASTE);
         self.write(&paste_bytes(text, bracketed));
     }
 
     /// Which mouse events the running program has asked to receive.
     pub fn mouse_mode(&self) -> MouseMode {
-        let mode = *self.term.lock().unwrap().mode();
+        let mode = *lock(&self.term).mode();
         let report = if mode.contains(TermMode::MOUSE_MOTION) {
             Some(MouseReport::Motion)
         } else if mode.contains(TermMode::MOUSE_DRAG) {
@@ -263,7 +271,7 @@ impl Terminal {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let term = self.term.lock().unwrap();
+        let term = lock(&self.term);
         let cols = term.columns();
         let rows = term.screen_lines();
         let content = term.renderable_content();
@@ -320,6 +328,13 @@ impl Terminal {
 
         Snapshot { cols, rows, cells, cursor, default_bg }
     }
+}
+
+/// Lock a mutex even if a thread panicked while holding it. The data is
+/// a terminal grid or a queue, so a half-finished update is better than
+/// every later lock panicking and taking the UI down with it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Write to the PTY on a dedicated thread.
@@ -411,6 +426,20 @@ mod tests {
             term.write(&[b'x'; 16 * 1024]);
         }
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn poisoned_locks_still_lock() {
+        let m = Arc::new(Mutex::new(1));
+        let m2 = m.clone();
+        let _ = thread::spawn(move || {
+            let _guard = m2.lock().unwrap();
+            panic!("poison it");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        *lock(&m) += 1;
+        assert_eq!(*lock(&m), 2);
     }
 
     #[test]
