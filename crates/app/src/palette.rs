@@ -18,6 +18,9 @@ pub struct Palette {
     /// When set, the palette is a prompt for a new name instead of a
     /// command search.
     pub rename: Option<RenameTarget>,
+    /// Whether the sidebar was showing when the palette opened, which
+    /// decides whether its toggle reads Hide or Show.
+    pub sidebar_visible: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -38,14 +41,14 @@ pub enum Outcome {
 impl Palette {
     /// A rename prompt, starting with the current name.
     pub fn rename(target: RenameTarget, current: String) -> Self {
-        Self { query: current, selected: 0, rename: Some(target) }
+        Self { query: current, selected: 0, rename: Some(target), sidebar_visible: true }
     }
 
     pub fn results(&self) -> Vec<&'static Command> {
         if self.rename.is_some() {
             return vec![];
         }
-        commands::filter(&self.query)
+        commands::filter(&self.query, self.sidebar_visible)
     }
 
     pub fn on_key_down(&mut self, event: &KeyDownEvent) -> Outcome {
@@ -160,7 +163,7 @@ pub fn render(
                 .text_sm()
                 .text_color(rgb(TEXT))
                 .when(selected, |d| d.bg(rgb(SELECTED_BG)))
-                .child(command.name)
+                .child(command.name_when(palette.sidebar_visible))
                 .children(command.shortcut.map(|s| {
                     div()
                         .text_xs()

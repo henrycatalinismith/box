@@ -18,6 +18,7 @@ pub enum CommandId {
     RenameSession,
     RenameTab,
     RenamePane,
+    ToggleSidebar,
     CommandPalette,
 }
 
@@ -100,8 +101,21 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::RenameSession, name: "Rename Session", shortcut: None },
     Command { id: CommandId::RenameTab, name: "Rename Tab", shortcut: None },
     Command { id: CommandId::RenamePane, name: "Rename Pane", shortcut: None },
+    // Named for what it does now; see Command::name_when.
+    Command { id: CommandId::ToggleSidebar, name: "Hide Sidebar", shortcut: Some(cmd("/")) },
     Command { id: CommandId::CommandPalette, name: "Command Palette", shortcut: Some(cmd_shift("p")) },
 ];
+
+impl Command {
+    /// The name shown in the palette, which for a toggle depends on the
+    /// current state.
+    pub fn name_when(&self, sidebar_visible: bool) -> &'static str {
+        match self.id {
+            CommandId::ToggleSidebar if !sidebar_visible => "Show Sidebar",
+            _ => self.name,
+        }
+    }
+}
 
 pub fn for_keystroke(ks: &Keystroke) -> Option<CommandId> {
     COMMANDS
@@ -143,11 +157,11 @@ pub fn score(query: &str, name: &str) -> Option<i32> {
 }
 
 /// Palette commands matching `query`, best first. Ties keep table order.
-pub fn filter(query: &str) -> Vec<&'static Command> {
+pub fn filter(query: &str, sidebar_visible: bool) -> Vec<&'static Command> {
     let mut matches: Vec<(i32, &Command)> = COMMANDS
         .iter()
         .filter(|c| c.id != CommandId::CommandPalette)
-        .filter_map(|c| Some((score(query, c.name)?, c)))
+        .filter_map(|c| Some((score(query, c.name_when(sidebar_visible))?, c)))
         .collect();
     matches.sort_by_key(|(s, _)| -s);
     matches.into_iter().map(|(_, c)| c).collect()
@@ -158,7 +172,15 @@ mod tests {
     use super::*;
 
     fn names(query: &str) -> Vec<&'static str> {
-        filter(query).iter().map(|c| c.name).collect()
+        filter(query, true).iter().map(|c| c.name).collect()
+    }
+
+    #[test]
+    fn sidebar_toggle_is_named_for_what_it_does() {
+        assert_eq!(names("sidebar"), vec!["Hide Sidebar"]);
+        let hidden: Vec<_> = filter("sidebar", false).iter().map(|c| c.name_when(false)).collect();
+        assert_eq!(hidden, vec!["Show Sidebar"]);
+        assert!(filter("show", true).iter().all(|c| c.id != CommandId::ToggleSidebar));
     }
 
     #[test]
@@ -187,5 +209,6 @@ mod tests {
         assert_eq!(cmd("t").label(), "⌘T");
         assert_eq!(cmd_shift("right").label(), "⇧⌘→");
         assert_eq!(ctrl_shift("tab").label(), "⌃⇧⇥");
+        assert_eq!(cmd("/").label(), "⌘/");
     }
 }

@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, Font, FontFallbacks, Point, FontStyle, FontWeight, Hsla, IntoElement, Pixels, Rgba, SharedString,
+    App, Bounds, ContentMask, Font, FontFallbacks, Point, FontStyle, FontWeight, Hsla, IntoElement, Pixels, Rgba, SharedString,
     StrikethroughStyle, Styled, TextRun, UnderlineStyle, Window, canvas, fill, font, point, px, size,
 };
 use crate::box_drawing;
@@ -199,18 +199,23 @@ impl CellRect {
     }
 }
 
-/// Part of the grid to paint, shifted down by `offset_y` from where the
-/// grid would put it. Panes are shifted to make room for their titles.
+/// Part of the grid to paint, shifted by `offset_x` and `offset_y` from
+/// where the grid would put it. Panes are shifted down to make room for
+/// their titles, and sideways while they slide in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Region {
     pub rect: CellRect,
+    pub offset_x: Pixels,
     pub offset_y: Pixels,
+    /// Only paint inside these bounds, relative to the grid's origin: the
+    /// pane's box while it's sliding.
+    pub clip: Option<Bounds<Pixels>>,
 }
 
 impl Region {
     /// Window-space top-left of a cell in this region.
     pub fn cell_origin(&self, origin: Point<Pixels>, cw: Pixels, lh: Pixels, col: usize, row: usize) -> Point<Pixels> {
-        point(origin.x + cw * col as f32, origin.y + lh * row as f32 + self.offset_y)
+        point(origin.x + cw * col as f32 + self.offset_x, origin.y + lh * row as f32 + self.offset_y)
     }
 
     /// Window-space bounds of the whole region.
@@ -342,7 +347,12 @@ pub fn terminal_element(
         move |bounds, (snap, cw, lh): (Snapshot, Pixels, Pixels), window, cx| {
             let origin = bounds.origin;
             let visible_rows = snap.rows.saturating_sub(hidden_rows).min(bar_row.unwrap_or(usize::MAX));
-            let whole = Region { rect: CellRect { x: 0, y: 0, cols: snap.cols, rows: visible_rows }, offset_y: px(0.0) };
+            let whole = Region {
+                rect: CellRect { x: 0, y: 0, cols: snap.cols, rows: visible_rows },
+                offset_x: px(0.0),
+                offset_y: px(0.0),
+                clip: None,
+            };
             let regions = match regions.filter(|rs| {
                 rs.iter().all(|r| r.rect.x + r.rect.cols <= snap.cols && r.rect.y + r.rect.rows <= visible_rows)
             }) {
@@ -353,13 +363,26 @@ pub fn terminal_element(
                 }
             };
 
-            for region in &regions {
-                window.paint_quad(fill(region.bounds(origin, cw, lh), color(snap.default_bg)));
-                let r = region.rect;
-                for row in r.y..r.y + r.rows {
-                    let y = region.cell_origin(origin, cw, lh, 0, row).y;
-                    paint_row(&snap, row, r.x..r.x + r.cols, origin.x, y, cw, lh, window, cx);
+            let clipped = |region: &Region, window: &mut Window, paint: &mut dyn FnMut(&mut Window)| {
+                match region.clip {
+                    Some(clip) => {
+                        let mask = ContentMask { bounds: Bounds::new(origin + clip.origin, clip.size) };
+                        window.with_content_mask(Some(mask), |window| paint(window));
+                    }
+                    None => paint(window),
                 }
+            };
+
+            for region in &regions {
+                clipped(region, window, &mut |window| {
+                    window.paint_quad(fill(region.bounds(origin, cw, lh), color(snap.default_bg)));
+                    let r = region.rect;
+                    let x = origin.x + region.offset_x;
+                    for row in r.y..r.y + r.rows {
+                        let y = region.cell_origin(origin, cw, lh, 0, row).y;
+                        paint_row(&snap, row, r.x..r.x + r.cols, x, y, cw, lh, window, cx);
+                    }
+                });
             }
 
             if let Some(cursor) = snap.cursor
@@ -367,8 +390,10 @@ pub fn terminal_element(
                 && cursor.col < snap.cols
                 && let Some(region) = regions.iter().find(|r| r.rect.contains(cursor.col, cursor.row))
             {
-                let shifted = point(origin.x, origin.y + region.offset_y);
-                paint_cursor(&snap, cursor, focused, shifted, cw, lh, window, cx);
+                let shifted = point(origin.x + region.offset_x, origin.y + region.offset_y);
+                clipped(region, window, &mut |window| {
+                    paint_cursor(&snap, cursor, focused, shifted, cw, lh, window, cx);
+                });
             }
         },
     )

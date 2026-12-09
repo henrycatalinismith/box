@@ -19,7 +19,7 @@ use futures::StreamExt;
 use gpui::{
     App, Application, Bounds, ClipboardEntry, ClipboardItem, ElementInputHandler, EntityInputHandler, UTF16Selection, Context, KeyBinding, Menu, MenuItem, SystemMenuType, actions, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, linear_gradient, linear_color_stop, Rgba,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, rgb, size, linear_gradient, linear_color_stop, Rgba,
 };
 use commands::CommandId;
 use context_menu::{ContextMenu, MenuAction};
@@ -34,11 +34,27 @@ actions!(app, [Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, Paste, OpenComma
 const SYMBOLS_FONT: &[u8] = include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf");
 
 const SIDEBAR_WIDTH: f32 = 240.0;
+const SIDEBAR_SLIDE: Duration = Duration::from_millis(100);
+/// How long pane boxes take to slide into place after a pane is created
+/// or closed.
+const PANE_SLIDE: Duration = Duration::from_millis(100);
 const SIDEBAR_MIN_WIDTH: f32 = 160.0;
 const SIDEBAR_MAX_WIDTH: f32 = 480.0;
 /// Horizontal padding inside tab rows. Session rows use it as their left
 /// padding so session names line up with the tab icons below them.
 const TAB_PADDING_X: f32 = 10.0;
+/// Where the traffic lights sit, from the window's top-left corner.
+const TRAFFIC_LIGHTS_INSET: f32 = 8.0 + TAB_PADDING_X;
+/// The sidebar toggle, just right of the traffic lights and level with
+/// them.
+const SIDEBAR_TOGGLE_X: f32 = 96.0;
+const SIDEBAR_TOGGLE_Y: f32 = 14.0;
+const SIDEBAR_TOGGLE_SIZE: f32 = 22.0;
+/// The sidebar header, whose buttons line up with the traffic lights.
+const SIDEBAR_HEADER_HEIGHT: f32 = 38.0;
+/// With the sidebar hidden, the top-left pane title starts this far from
+/// the window's left edge, clear of the traffic lights and the toggle.
+const TITLE_START_WITHOUT_SIDEBAR: f32 = SIDEBAR_TOGGLE_X + SIDEBAR_TOGGLE_SIZE + 8.0;
 /// Behind the sidebar and around the pane.
 const WINDOW_BG: u32 = 0x111113;
 /// Background of the selected tab row.
@@ -74,6 +90,91 @@ const PANE_TITLE_HEIGHT: f32 = 28.0;
 /// Between a pane's title and its content: half a terminal line.
 const PANE_TITLE_GAP: f32 = 8.0;
 
+/// Where each pane's box goes in the active tab, and the slide towards
+/// those places after a pane is created or closed.
+#[derive(Default)]
+struct PaneBoxes {
+    /// The session and tab these boxes are for. Switching tabs doesn't slide.
+    tab: Option<(String, u64)>,
+    /// Each pane's box, relative to the terminal grid's origin.
+    targets: HashMap<u64, Bounds<Pixels>>,
+    /// When the slide started, and where each box started from.
+    slide: Option<(Instant, HashMap<u64, Bounds<Pixels>>)>,
+}
+
+impl PaneBoxes {
+    fn progress(&self) -> Option<f32> {
+        let (start, _) = self.slide.as_ref()?;
+        let t = start.elapsed().as_secs_f32() / PANE_SLIDE.as_secs_f32();
+        (t < 1.0).then(|| ease_out(t))
+    }
+
+    /// Where a pane's box is drawn now.
+    fn current(&self, id: u64) -> Option<Bounds<Pixels>> {
+        let target = *self.targets.get(&id)?;
+        match (self.progress(), self.slide.as_ref().and_then(|(_, from)| from.get(&id))) {
+            (Some(t), Some(from)) => Some(lerp_bounds(*from, target, t)),
+            _ => Some(target),
+        }
+    }
+
+    /// Take the boxes for a new layout. If panes were created or closed,
+    /// slide every box from where it is now. A new pane slides in from its
+    /// far edge, away from the pane it was split from.
+    fn update(&mut self, tab: (String, u64), targets: HashMap<u64, Bounds<Pixels>>) {
+        let same_panes = targets.len() == self.targets.len() && targets.keys().all(|id| self.targets.contains_key(id));
+        if self.tab.as_ref() != Some(&tab) || self.targets.is_empty() {
+            *self = Self { tab: Some(tab), targets, slide: None };
+            return;
+        }
+        if same_panes {
+            if self.progress().is_none() {
+                self.slide = None;
+            }
+            self.targets = targets;
+            return;
+        }
+        let from = targets
+            .iter()
+            .map(|(&id, &target)| {
+                let start = self.current(id).unwrap_or_else(|| {
+                    let old = self.targets.values().find(|b| b.intersects(&target));
+                    collapse_away_from(target, old)
+                });
+                (id, start)
+            })
+            .collect();
+        self.targets = targets;
+        self.slide = Some((Instant::now(), from));
+    }
+}
+
+/// `target` shrunk to nothing against the edge furthest from `neighbour`.
+fn collapse_away_from(target: Bounds<Pixels>, neighbour: Option<&Bounds<Pixels>>) -> Bounds<Pixels> {
+    let (x, y) = (target.origin.x, target.origin.y);
+    let (right, bottom) = (x + target.size.width, y + target.size.height);
+    let flat = |x, y, w, h| Bounds::new(point(x, y), size(w, h));
+    match neighbour {
+        Some(n) if n.origin.y < y => flat(x, bottom, target.size.width, px(0.0)),
+        Some(n) if n.origin.x + n.size.width > right && n.origin.x >= x => flat(x, y, px(0.0), target.size.height),
+        Some(n) if n.origin.y + n.size.height > bottom && n.origin.y >= y => flat(x, y, target.size.width, px(0.0)),
+        _ => flat(right, y, px(0.0), target.size.height),
+    }
+}
+
+fn lerp_bounds(a: Bounds<Pixels>, b: Bounds<Pixels>, t: f32) -> Bounds<Pixels> {
+    let lerp = |a: Pixels, b: Pixels| a + (b - a) * t;
+    Bounds::new(
+        point(lerp(a.origin.x, b.origin.x), lerp(a.origin.y, b.origin.y)),
+        size(lerp(a.size.width, b.size.width), lerp(a.size.height, b.size.height)),
+    )
+}
+
+/// Fast at first, settling gently.
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
 struct Workspace {
     focus: FocusHandle,
     /// Given to every terminal so it can wake the update loop.
@@ -86,6 +187,11 @@ struct Workspace {
     terminals: HashMap<String, Arc<Terminal>>,
     error: Option<String>,
     sidebar_width: f32,
+    sidebar_visible: bool,
+    /// When the sidebar last started sliding in or out, and how open it
+    /// was then (0 hidden, 1 shown).
+    sidebar_slide: Option<(Instant, f32)>,
+    pane_boxes: PaneBoxes,
     /// Whether the sidebar edge is being dragged.
     resizing_sidebar: bool,
     /// Left button went down on a top-edge pane title; dragging moves the window.
@@ -195,6 +301,9 @@ impl Workspace {
             terminals: HashMap::new(),
             error: None,
             sidebar_width: SIDEBAR_WIDTH,
+            sidebar_visible: true,
+            sidebar_slide: None,
+            pane_boxes: PaneBoxes::default(),
             resizing_sidebar: false,
             dragging_title: false,
             hovered_tab: None,
@@ -431,10 +540,71 @@ impl Workspace {
                         cols: p.pane_content_columns,
                         rows: p.pane_content_rows,
                     },
+                    offset_x: px(0.0),
                     offset_y: extra * (level + 1) as f32,
+                    clip: None,
                 })
                 .collect(),
         )
+    }
+
+    /// Each framed pane's box, relative to the grid's origin. Boxes reach
+    /// halfway into the divider zellij puts between panes (or the window
+    /// padding at the grid's edges), short of a small gap.
+    fn pane_box_targets(&self, cw: Pixels, lh: Pixels) -> HashMap<u64, Bounds<Pixels>> {
+        let extra = self.title_extra();
+        let grid_rows = self.term_geometry.get().map_or(0, |g| g.rows);
+        let grid_bottom = lh * grid_rows as f32 + self.reserved_height();
+        let margin_x = cw / 2.0 - px(PANE_GAP / 2.0);
+        let margin_y = lh / 2.0 - px(PANE_GAP / 2.0);
+        self.pane_levels()
+            .into_iter()
+            .filter(|(p, _)| p.has_frame())
+            .map(|(pane, level)| {
+                let left = cw * pane.pane_content_x as f32 - margin_x;
+                let right = cw * (pane.pane_content_x + pane.pane_content_columns) as f32 + margin_x;
+                let top = lh * pane.pane_y as f32 + extra * level as f32;
+                // Panes along the bottom stretch to it: columns with fewer
+                // titles stacked in them leave spare height there.
+                let bottom = if pane.pane_y + pane.pane_rows >= grid_rows {
+                    grid_bottom + margin_y
+                } else {
+                    lh * (pane.pane_content_y + pane.pane_content_rows) as f32 + extra * (level + 1) as f32 + margin_y
+                };
+                (pane.id, Bounds::new(point(left, top), size(right - left, bottom - top)))
+            })
+            .collect()
+    }
+
+    /// Take the active tab's pane boxes, starting a slide if panes were
+    /// created or closed.
+    fn update_pane_boxes(&mut self, window: &mut Window) {
+        let Some(tab) = self.active_tab().map(|(s, t)| (s.to_string(), t.id)) else { return };
+        let (cw, lh) = terminal_view::cell_size(window);
+        let targets = self.pane_box_targets(cw, lh);
+        self.pane_boxes.update(tab, targets);
+        if self.pane_boxes.progress().is_some() {
+            window.request_animation_frame();
+        }
+    }
+
+    /// `pane_regions`, moved along with their boxes while they slide and
+    /// clipped to them.
+    fn painted_regions(&self) -> Option<Vec<terminal_view::Region>> {
+        let mut regions = self.pane_regions()?;
+        if self.pane_boxes.progress().is_none() {
+            return Some(regions);
+        }
+        let ids = self.pane_levels().into_iter().map(|(p, _)| p.id);
+        for (region, id) in regions.iter_mut().zip(ids) {
+            let (Some(now), Some(target)) = (self.pane_boxes.current(id), self.pane_boxes.targets.get(&id)) else {
+                continue;
+            };
+            region.offset_x += now.origin.x - target.origin.x;
+            region.offset_y += now.origin.y - target.origin.y;
+            region.clip = Some(now);
+        }
+        Some(regions)
     }
 
     /// The grid cell under a window position, following pane offsets.
@@ -824,13 +994,28 @@ impl Workspace {
                 }
             }
             CommandId::RenamePane => self.run_menu_action(MenuAction::RenamePane, cx),
+            CommandId::ToggleSidebar => {
+                self.sidebar_slide = Some((Instant::now(), self.sidebar_openness()));
+                self.sidebar_visible = !self.sidebar_visible;
+                self.resizing_sidebar = false;
+                cx.notify();
+            }
         }
+    }
+
+    /// How far open the sidebar is, from 0 (hidden) to 1 (shown), partway
+    /// through a slide.
+    fn sidebar_openness(&self) -> f32 {
+        let target = if self.sidebar_visible { 1.0 } else { 0.0 };
+        let Some((start, from)) = self.sidebar_slide else { return target };
+        let t = (start.elapsed().as_secs_f32() / SIDEBAR_SLIDE.as_secs_f32()).min(1.0);
+        from + (target - from) * ease_out(t)
     }
 
     fn toggle_palette(&mut self, cx: &mut Context<Self>) {
         self.palette = match self.palette {
             Some(_) => None,
-            None => Some(Palette::default()),
+            None => Some(Palette { sidebar_visible: self.sidebar_visible, ..Palette::default() }),
         };
         cx.notify();
     }
@@ -1129,8 +1314,12 @@ impl Workspace {
             list = list.child(div().p_2().text_xs().text_color(rgb(0xf87171)).child(err.clone()));
         }
 
+        // Top padding moves the centre of the rest of the header down to the
+        // traffic lights' centre.
+        let traffic_lights_centre = SIDEBAR_TOGGLE_Y + SIDEBAR_TOGGLE_SIZE / 2.0;
         let header = div()
-            .h(px(38.0))
+            .h(px(SIDEBAR_HEADER_HEIGHT))
+            .pt(px(2.0 * traffic_lights_centre - SIDEBAR_HEADER_HEIGHT))
             .flex_none()
             .flex()
             .items_center()
@@ -1263,6 +1452,38 @@ fn icon_button(id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
         .child(label)
 }
 
+/// The button that hides and shows the sidebar, next to the traffic
+/// lights: a window outline with a strip down its left side.
+fn sidebar_toggle_button() -> gpui::Stateful<gpui::Div> {
+    let (idle, hover) = (rgb(0x8b8b94), rgb(0xf4f4f5));
+    div()
+        .id("sidebar-toggle")
+        .group("sidebar-toggle")
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(SIDEBAR_TOGGLE_SIZE))
+        .rounded(px(5.0))
+        .hover(|d| d.bg(rgb(0x3f3f46)))
+        .child(
+            div()
+                .w(px(15.0))
+                .h(px(12.0))
+                .rounded(px(2.5))
+                .border_1()
+                .border_color(idle)
+                .group_hover("sidebar-toggle", |d| d.border_color(hover))
+                .child(
+                    div()
+                        .w(px(4.5))
+                        .h_full()
+                        .border_r_1()
+                        .border_color(idle)
+                        .group_hover("sidebar-toggle", |d| d.border_color(hover)),
+                ),
+        )
+}
+
 impl Workspace {
     /// The active tab's icon and name, shown in the strip above the terminal.
     /// `at_window_top` makes the strip act as the window's titlebar: drag to
@@ -1278,6 +1499,9 @@ impl Workspace {
             .justify_between()
             .pl_2()
             .pr_1()
+            .when(at_window_top && !self.sidebar_visible, |d| {
+                d.pl(px(TITLE_START_WITHOUT_SIDEBAR - PANE_INSET))
+            })
             .text_xs()
             .text_color(rgb(TAB_TEXT))
             .when(at_window_top, |d| {
@@ -1331,20 +1555,19 @@ impl Workspace {
     /// neighbouring panes, owned by one of them, so boxes are placed from
     /// the content areas and split each divider evenly.
     /// Titles of panes on the top edge act as the window's titlebar.
-    fn render_pane_chrome(&self, window: &Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        let (cw, lh) = terminal_view::cell_size(window);
-        let extra = self.title_extra();
-        let grid_rows = self.term_geometry.get().map_or(0, |g| g.rows);
-        let grid_bottom = lh * grid_rows as f32 + self.reserved_height();
+    fn render_pane_chrome(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         self.pane_levels()
             .into_iter()
             .filter(|(p, _)| p.has_frame())
-            .map(|(pane, level)| {
+            .filter_map(|(pane, _)| Some((pane, self.pane_boxes.current(pane.id)?)))
+            .map(|(pane, bounds)| {
                 let pane_id = pane.id;
                 let qualified = pane.qualified_id();
                 let at_window_top = pane.pane_y == 0;
                 let look = pane_presentation(pane);
                 let title_height = px(PANE_TITLE_HEIGHT);
+                let left = self.pane_boxes.targets.get(&pane.id).map_or(bounds.origin.x, |b| b.origin.x);
+                let under_controls = at_window_top && pane.pane_x == 0 && !self.sidebar_visible;
                 let title = div()
                     .id(SharedString::from(format!("pane-title-{pane_id}")))
                     .h(title_height)
@@ -1354,6 +1577,7 @@ impl Workspace {
                     .justify_between()
                     .pl_2()
                     .pr_0p5()
+                    .when(under_controls, |d| d.pl(px(TITLE_START_WITHOUT_SIDEBAR - PANE_INSET) - left))
                     .text_xs()
                     .text_color(rgb(if pane.is_focused { TAB_TEXT_BRIGHT } else { TAB_TEXT }))
                     .overflow_hidden()
@@ -1412,26 +1636,13 @@ impl Workspace {
                                 this.close_pane(Some(qualified.clone()), cx);
                             })),
                     );
-                // Reach halfway into the divider (or the window padding at
-                // the grid's edges), short of a small gap.
-                let margin_x = cw / 2.0 - px(PANE_GAP / 2.0);
-                let margin_y = lh / 2.0 - px(PANE_GAP / 2.0);
-                let left = cw * pane.pane_content_x as f32 - margin_x;
-                let right = cw * (pane.pane_content_x + pane.pane_content_columns) as f32 + margin_x;
-                let top = lh * pane.pane_y as f32 + extra * level as f32;
-                // Panes along the bottom stretch to it: columns with fewer
-                // titles stacked in them leave spare height there.
-                let bottom = if pane.pane_y + pane.pane_rows >= grid_rows {
-                    grid_bottom + margin_y
-                } else {
-                    lh * (pane.pane_content_y + pane.pane_content_rows) as f32 + extra * (level + 1) as f32 + margin_y
-                };
                 div()
                     .absolute()
-                    .left(left)
-                    .top(top)
-                    .w(right - left)
-                    .h(bottom - top)
+                    .left(bounds.origin.x)
+                    .top(bounds.origin.y)
+                    .w(bounds.size.width)
+                    .h(bounds.size.height)
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .bg(rgb(PANE_BG))
@@ -1611,7 +1822,21 @@ impl Render for Workspace {
         };
         window.set_window_title(&title);
         self.refresh_after_resize(cx);
-        let regions = self.pane_regions();
+        let openness = self.sidebar_openness();
+        let sliding = match self.sidebar_slide {
+            Some((start, _)) if start.elapsed() < SIDEBAR_SLIDE => {
+                window.request_animation_frame();
+                true
+            }
+            _ => {
+                self.sidebar_slide = None;
+                false
+            }
+        };
+        if self.pane_regions().is_some() {
+            self.update_pane_boxes(window);
+        }
+        let regions = self.painted_regions();
         let chrome = self.has_pane_frames();
         // Keep the grid's size while a layout change is pending.
         if regions.is_some() {
@@ -1640,7 +1865,7 @@ impl Render for Workspace {
                 .on_mouse_move(cx.listener(Self::on_terminal_mouse_move))
                 .on_scroll_wheel(cx.listener(Self::on_terminal_scroll))
                 .relative()
-                .children(if regions.is_some() { self.render_pane_chrome(window, cx) } else { vec![] })
+                .children(if regions.is_some() { self.render_pane_chrome(cx) } else { vec![] })
                 .child(terminal_view::terminal_element(
                     term.clone(),
                     focused,
@@ -1686,6 +1911,7 @@ impl Render for Workspace {
             .bg(rgb(WINDOW_BG))
             .font_family(".SystemUIFont")
             .relative()
+            .overflow_hidden()
             .when(self.resizing_sidebar, |el| el.cursor_col_resize())
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if this.resizing_sidebar {
@@ -1703,24 +1929,67 @@ impl Render for Workspace {
                     }
                 }),
             )
-            .child(self.render_sidebar(cx))
-            .child(
-                div().flex_1().h_full().py(px(PANE_INSET)).pr(px(PANE_INSET)).child(if chrome {
-                    // Each pane draws its own box.
-                    div().size_full().child(main)
+            .when(openness > 0.0, |d| {
+                let sidebar = self.render_sidebar(cx);
+                if sliding {
+                    // Slide the sidebar out past the window edge rather than
+                    // squashing it.
+                    let shown = self.sidebar_width * openness;
+                    d.child(
+                        div()
+                            .w(px(shown))
+                            .h_full()
+                            .flex_none()
+                            .overflow_hidden()
+                            .child(div().h_full().ml(px(shown - self.sidebar_width)).child(sidebar)),
+                    )
                 } else {
-                    div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .bg(rgb(PANE_BG))
-                        .rounded(px(PANE_RADIUS))
-                        .border_1()
-                        .border_color(rgb(PANE_BORDER))
-                        .overflow_hidden()
-                        .child(self.render_pane_title(true, cx))
-                        .child(div().flex_1().min_h_0().child(main))
-                }),
+                    d.child(sidebar)
+                }
+            })
+            .child(
+                div()
+                    // While sliding, the panes keep the size they'll end up
+                    // at and move along beside the sidebar, so the terminal
+                    // resizes once instead of on every frame.
+                    .map(|d| {
+                        if sliding {
+                            let sidebar = if self.sidebar_visible { self.sidebar_width } else { 0.0 };
+                            d.flex_none().w(window.viewport_size().width - px(sidebar))
+                        } else {
+                            d.flex_1()
+                        }
+                    })
+                    .h_full()
+                    .py(px(PANE_INSET))
+                    .pr(px(PANE_INSET))
+                    .when(!self.sidebar_visible, |d| d.pl(px(PANE_INSET)))
+                    .child(if chrome {
+                        // Each pane draws its own box.
+                        div().size_full().child(main)
+                    } else {
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .bg(rgb(PANE_BG))
+                            .rounded(px(PANE_RADIUS))
+                            .border_1()
+                            .border_color(rgb(PANE_BORDER))
+                            .overflow_hidden()
+                            .child(self.render_pane_title(true, cx))
+                            .child(div().flex_1().min_h_0().child(main))
+                    }),
+            )
+            .child(
+                sidebar_toggle_button()
+                    .absolute()
+                    .left(px(SIDEBAR_TOGGLE_X))
+                    .top(px(SIDEBAR_TOGGLE_Y))
+                    // Over a pane title when the sidebar is hidden, which
+                    // would otherwise start a window drag.
+                    .occlude()
+                    .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::ToggleSidebar, cx))),
             )
             .children(self.render_marked_text())
             .children(self.render_palette(cx))
@@ -1801,7 +2070,7 @@ fn main() {
                     titlebar: Some(TitlebarOptions {
                         title: Some("box".into()),
                         appears_transparent: true,
-                        traffic_light_position: Some(gpui::point(px(8.0 + TAB_PADDING_X), px(8.0 + TAB_PADDING_X))),
+                        traffic_light_position: Some(gpui::point(px(TRAFFIC_LIGHTS_INSET), px(TRAFFIC_LIGHTS_INSET))),
                     }),
                     ..Default::default()
                 },
