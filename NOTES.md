@@ -6,7 +6,6 @@
 - Box-drawing joins (e.g. `╭─`) are slightly misaligned. Draw box-drawing/block glyphs procedurally like other terminals do.
 - Sessions with their own layouts keep zellij's tab/status bars and the user's sidebar plugin. Needs our own layout or `zellij action hide-bars`.
 
-- Long tab names in the sidebar are clipped without an ellipsis.
 
 ## Process detection
 

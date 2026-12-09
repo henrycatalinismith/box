@@ -18,7 +18,7 @@ use futures::StreamExt;
 use gpui::{
     App, Application, Bounds, ClipboardItem, ElementInputHandler, EntityInputHandler, UTF16Selection, Context, KeyBinding, Menu, MenuItem, SystemMenuType, actions, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, linear_gradient, linear_color_stop, Rgba,
 };
 use commands::CommandId;
 use palette::Palette;
@@ -39,6 +39,12 @@ const SIDEBAR_MAX_WIDTH: f32 = 480.0;
 const TAB_PADDING_X: f32 = 10.0;
 /// Behind the sidebar and around the pane.
 const WINDOW_BG: u32 = 0x111113;
+/// Background of the selected tab row.
+const SELECTED_TAB_BG: u32 = 0x27272a;
+/// Width of the fade over the end of long tab titles.
+const TAB_FADE_WIDTH: f32 = 12.0;
+/// Space kept clear for a tab's close button while the row is hovered.
+const CLOSE_BUTTON_ROOM: f32 = 24.0;
 /// The pane box. Matches the terminal's default background.
 const PANE_BG: u32 = 0x18181b;
 /// Gap between the pane box and the window edges.
@@ -636,6 +642,7 @@ impl Workspace {
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("tab-{}-{tab_id}", session.name)))
+                        .relative()
                         .flex()
                         .items_center()
                         .gap_2()
@@ -644,7 +651,7 @@ impl Workspace {
                         .rounded_full()
                         .text_sm()
                         .text_color(rgb(if selected || hovered { TAB_TEXT_BRIGHT } else { TAB_TEXT }))
-                        .when(selected, |d| d.bg(rgb(0x27272a)))
+                        .when(selected, |d| d.bg(rgb(SELECTED_TAB_BG)))
                         .on_hover({
                             let key = (session.name.clone(), tab_id);
                             cx.listener(move |this, hovered: &bool, _, cx| {
@@ -669,8 +676,8 @@ impl Workspace {
                         .child(
                             div()
                                 .flex_1()
+                                .relative()
                                 .overflow_hidden()
-                                .text_ellipsis()
                                 .whitespace_nowrap()
                                 .flex()
                                 .items_baseline()
@@ -678,20 +685,50 @@ impl Workspace {
                                 .child(look.name)
                                 .children(
                                     look.detail.map(|d| div().text_xs().text_color(rgb(MUTED_TEXT)).child(d)),
-                                ),
+                                )
+                                .child({
+                                    let bg: Rgba = rgb(if selected { SELECTED_TAB_BG } else { WINDOW_BG });
+                                    let group = SharedString::from(format!("tab-row-{}-{tab_id}", session.name));
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .right_0()
+                                        .flex()
+                                        .child(div().w(px(TAB_FADE_WIDTH)).h_full().bg(linear_gradient(
+                                            90.,
+                                            linear_color_stop(Rgba { a: 0.0, ..bg }, 0.),
+                                            linear_color_stop(bg, 1.),
+                                        )))
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .bg(bg)
+                                                .w_0()
+                                                .group_hover(group, |s| s.w(px(CLOSE_BUTTON_ROOM))),
+                                        )
+                                }),
                         )
                         .child({
                             let name = session.name.clone();
-                            icon_button(format!("close-{}-{tab_id}", session.name), "×")
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right(px(TAB_PADDING_X))
+                                .flex()
+                                .items_center()
                                 .invisible()
                                 .group_hover(
                                     SharedString::from(format!("tab-row-{}-{tab_id}", session.name)),
                                     |s| s.visible(),
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.close_tab(&name, tab_id, cx);
-                                }))
+                                .child(icon_button(format!("close-{}-{tab_id}", session.name), "×").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_tab(&name, tab_id, cx);
+                                    }),
+                                ))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| this.select_tab(&name, tab_id, cx))),
                 );
