@@ -1,0 +1,57 @@
+#!/bin/sh
+# Build box.app in target/release.
+#
+# Usage: scripts/bundle.sh [--install]
+#   --install  also copy the bundle to ~/Applications
+set -eu
+
+cd "$(dirname "$0")/.."
+cargo build --release -p box
+
+app=target/release/box.app
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -n 1)
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp target/release/box "$app/Contents/MacOS/box"
+
+cat > "$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>box</string>
+    <key>CFBundleDisplayName</key>
+    <string>box</string>
+    <key>CFBundleIdentifier</key>
+    <string>se.catalinismith.box</string>
+    <key>CFBundleExecutable</key>
+    <string>box</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$version</string>
+    <key>CFBundleVersion</key>
+    <string>$version</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.developer-tools</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+EOF
+
+# Ad-hoc signature so Gatekeeper treats it as a coherent bundle locally.
+codesign --force --sign - "$app" >/dev/null 2>&1 || true
+
+echo "Built $app"
+
+if [ "${1:-}" = "--install" ]; then
+    mkdir -p "$HOME/Applications"
+    rm -rf "$HOME/Applications/box.app"
+    cp -R "$app" "$HOME/Applications/"
+    echo "Installed to ~/Applications/box.app"
+fi
