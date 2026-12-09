@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
@@ -179,7 +180,9 @@ pub struct Snapshot {
 pub struct Terminal {
     term: Arc<Mutex<Term<Listener>>>,
     writer: Writer,
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    /// Sends PTY sizes to the resizer thread, which applies them once
+    /// they settle.
+    resizer: mpsc::Sender<PtySize>,
     size: Arc<Mutex<Size>>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
@@ -245,7 +248,7 @@ impl Terminal {
         Ok(Self {
             term,
             writer,
-            master: Mutex::new(pair.master),
+            resizer: spawn_resizer(pair.master),
             size: shared_size,
             dirty,
             exited,
@@ -267,7 +270,7 @@ impl Terminal {
         }
         *size = new;
         lock(&self.term).resize(new);
-        let _ = lock(&self.master).resize(pty_size(new));
+        let _ = self.resizer.send(pty_size(new));
         self.dirty.store(true, Ordering::Release);
     }
 
@@ -433,6 +436,35 @@ fn spawn_writer(mut pty: Box<dyn Write + Send>) -> Writer {
     tx
 }
 
+/// How long a size must stay the same before the PTY is resized.
+const RESIZE_SETTLE: Duration = Duration::from_millis(50);
+
+/// Resize the PTY on a dedicated thread, once sizes stop changing.
+///
+/// Each PTY resize sends SIGWINCH, and zellij answers with a full
+/// redraw. Dragging a window edge changes the size every frame, so
+/// resizing immediately would send a storm of redraws. The local grid is
+/// still resized immediately (in Terminal::resize); only the PTY waits.
+fn spawn_resizer(master: Box<dyn MasterPty + Send>) -> mpsc::Sender<PtySize> {
+    let (tx, rx) = mpsc::channel::<PtySize>();
+    thread::spawn(move || {
+        while let Ok(mut size) = rx.recv() {
+            loop {
+                match rx.recv_timeout(RESIZE_SETTLE) {
+                    Ok(newer) => size = newer,
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let _ = master.resize(size);
+                        return;
+                    }
+                }
+            }
+            let _ = master.resize(size);
+        }
+    });
+    tx
+}
+
 /// Bytes to send for a paste.
 ///
 /// Bracketed: the text between ESC [ 200 ~ and ESC [ 201 ~, with ESC
@@ -535,6 +567,21 @@ mod tests {
         assert_eq!(replies.recv().unwrap(), b"\x1b[4;816;1280t");
         let pty = pty_size(size);
         assert_eq!((pty.pixel_width, pty.pixel_height), (1280, 816));
+    }
+
+    #[test]
+    fn resize_bursts_settle_on_the_last_size() {
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", "sleep 0.5; stty size"]);
+        let term = Terminal::spawn(cmd, 80, 24).unwrap();
+        // Like dragging a window edge: a new size every few milliseconds.
+        for i in 0..30 {
+            term.resize(81 + i, 25 + i / 2, 16, 34);
+            thread::sleep(Duration::from_millis(2));
+        }
+        wait_for_exit(&term);
+        // stty size prints "rows cols".
+        assert!(screen_text(&term).contains("39 110"), "{}", screen_text(&term));
     }
 
     #[test]

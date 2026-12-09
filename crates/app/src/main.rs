@@ -339,7 +339,10 @@ impl Workspace {
             if let Some(home) = std::env::var_os("HOME") {
                 cmd.cwd(home);
             }
-            match Terminal::spawn_with_wake(cmd, 80, 24, self.wake.clone()) {
+            // Start at the size the grid is shown at, so zellij's first
+            // frame isn't drawn for 80×24 and then redrawn.
+            let (cols, rows) = self.term_geometry.get().map_or((80, 24), |g| (g.cols, g.rows));
+            match Terminal::spawn_with_wake(cmd, cols, rows, self.wake.clone()) {
                 Ok(t) => {
                     self.terminals.insert(name.to_string(), Arc::new(t));
                 }
