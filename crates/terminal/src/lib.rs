@@ -2,7 +2,7 @@ mod palette;
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -15,7 +15,8 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 pub use portable_pty::CommandBuilder as Command;
 
-type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
+/// Sends bytes to the PTY writer thread. Never blocks.
+type Writer = mpsc::Sender<Vec<u8>>;
 
 /// Something the program in the terminal asked the app to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +46,7 @@ impl EventListener for Listener {
             }
             _ => return,
         };
-        let _ = self.writer.lock().unwrap().write_all(reply.as_bytes());
+        let _ = self.writer.send(reply.into_bytes());
     }
 }
 
@@ -144,7 +145,7 @@ impl Terminal {
         let mut child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
 
-        let writer: Writer = Arc::new(Mutex::new(pair.master.take_writer()?));
+        let writer = spawn_writer(pair.master.take_writer()?);
         let mut reader = pair.master.try_clone_reader()?;
         let ui_events = Arc::new(Mutex::new(Vec::new()));
         let listener = Listener { writer: writer.clone(), ui_events: ui_events.clone() };
@@ -186,7 +187,7 @@ impl Terminal {
     }
 
     pub fn write(&self, bytes: &[u8]) {
-        let _ = self.writer.lock().unwrap().write_all(bytes);
+        let _ = self.writer.send(bytes.to_vec());
     }
 
     pub fn resize(&self, cols: usize, rows: usize) {
@@ -311,6 +312,24 @@ impl Terminal {
     }
 }
 
+/// Write to the PTY on a dedicated thread.
+///
+/// A PTY write blocks when the program isn't reading its input and the
+/// kernel buffer is full. Writes come from the UI thread (keys, pastes)
+/// and from the reader thread while it holds the terminal lock (replies
+/// to terminal queries), so blocking there would freeze the app.
+fn spawn_writer(mut pty: Box<dyn Write + Send>) -> Writer {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        for bytes in rx {
+            if pty.write_all(&bytes).and_then(|()| pty.flush()).is_err() {
+                break;
+            }
+        }
+    });
+    tx
+}
+
 /// Bytes to send for a paste.
 ///
 /// Bracketed: the text between ESC [ 200 ~ and ESC [ 201 ~, with ESC
@@ -343,6 +362,45 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         term
+    }
+
+    fn screen_text(term: &Terminal) -> String {
+        term.snapshot()
+            .cells
+            .iter()
+            .map(|row| row.iter().map(|c| c.as_ref().map_or(' ', |c| c.ch)).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn wait_for_exit(term: &Terminal) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !term.has_exited() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn writes_reach_the_program() {
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", "read x; printf 'got:%s' \"$x\""]);
+        let term = Terminal::spawn(cmd, 80, 24).unwrap();
+        term.write(b"hi\r");
+        wait_for_exit(&term);
+        assert!(screen_text(&term).contains("got:hi"));
+    }
+
+    #[test]
+    fn writes_never_block() {
+        // `sleep` never reads its input, so the PTY buffer fills up.
+        let mut cmd = CommandBuilder::new("sleep");
+        cmd.arg("2");
+        let term = Terminal::spawn(cmd, 80, 24).unwrap();
+        let started = Instant::now();
+        for _ in 0..64 {
+            term.write(&[b'x'; 16 * 1024]);
+        }
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
