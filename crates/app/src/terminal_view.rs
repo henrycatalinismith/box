@@ -6,6 +6,7 @@ use gpui::{
     App, Bounds, Font, FontFallbacks, Point, FontStyle, FontWeight, Hsla, IntoElement, Pixels, Rgba, SharedString,
     Styled, TextRun, UnderlineStyle, Window, canvas, fill, font, point, px, size,
 };
+use crate::box_drawing;
 use terminal::{Rgb8, Snapshot, Style, Terminal};
 
 pub const FONT_FAMILY: &str = "Menlo";
@@ -102,6 +103,16 @@ pub fn terminal_element(
                         col += 1;
                         continue;
                     };
+                    let x = origin.x + cw * col as f32;
+                    if box_drawing::is_drawn(first.ch) {
+                        let cell = Bounds::new(point(x, y), size(cw, lh));
+                        if first.style.bg != snap.default_bg {
+                            window.paint_quad(fill(cell, color(first.style.bg)));
+                        }
+                        box_drawing::paint(first.ch, cell, color(first.style.fg), window);
+                        col += 1;
+                        continue;
+                    }
                     // Group a run of same-styled, single-width cells.
                     let start = col;
                     let style = first.style;
@@ -109,7 +120,11 @@ pub fn terminal_element(
                     let mut width = 0;
                     while col < cells.len() {
                         match &cells[col] {
-                            Some(c) if c.style == style && (!c.wide || col == start) => {
+                            Some(c)
+                                if c.style == style
+                                    && (!c.wide || col == start)
+                                    && !box_drawing::is_drawn(c.ch) =>
+                            {
                                 text.push(c.ch);
                                 width += if c.wide { 2 } else { 1 };
                                 col += if c.wide { 2 } else { 1 };
@@ -120,7 +135,6 @@ pub fn terminal_element(
                             _ => break,
                         }
                     }
-                    let x = origin.x + cw * start as f32;
 
                     if style.bg != snap.default_bg {
                         window.paint_quad(fill(

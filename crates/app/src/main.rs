@@ -1,3 +1,4 @@
+mod box_drawing;
 mod commands;
 mod env;
 mod fonts;
