@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use gpui::{
     App, Bounds, Font, FontFallbacks, Point, FontStyle, FontWeight, Hsla, IntoElement, Pixels, Rgba, SharedString,
-    Styled, TextRun, UnderlineStyle, Window, canvas, fill, font, point, px, size,
+    StrikethroughStyle, Styled, TextRun, UnderlineStyle, Window, canvas, fill, font, point, px, size,
 };
 use crate::box_drawing;
-use terminal::{CursorStyle, Rgb8, Snapshot, Style, Terminal};
+use terminal::{CursorStyle, Underline, Rgb8, Snapshot, Style, Terminal};
 
 pub const FONT_FAMILY: &str = "Menlo";
 pub const FONT_SIZE: f32 = 13.0;
@@ -80,16 +80,48 @@ fn paint_text(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let line_color = style.underline_color.map(color).unwrap_or(fg);
+    let cells = text.chars().count();
     let run = TextRun {
         len: text.len(),
         font: run_font(style),
         color: fg,
         background_color: None,
-        underline: style.underline.then(|| UnderlineStyle { thickness: px(1.0), color: Some(fg), wavy: false }),
-        strikethrough: None,
+        // gpui draws single and wavy underlines; the others are drawn below.
+        underline: match style.underline {
+            Underline::Single => Some(UnderlineStyle { thickness: px(1.0), color: Some(line_color), wavy: false }),
+            Underline::Curly => Some(UnderlineStyle { thickness: px(1.0), color: Some(line_color), wavy: true }),
+            _ => None,
+        },
+        strikethrough: style.strikeout.then(|| StrikethroughStyle { thickness: px(1.0), color: Some(fg) }),
     };
     let line = window.text_system().shape_line(SharedString::from(text), px(FONT_SIZE), &[run], Some(cw));
     let _ = line.paint(at, lh, window, cx);
+    paint_underline(style.underline, line_color, at, cw * cells as f32, lh, window);
+}
+
+/// Underline styles gpui can't draw: double, dotted and dashed.
+fn paint_underline(kind: Underline, line_color: Hsla, at: Point<Pixels>, width: Pixels, lh: Pixels, window: &mut Window) {
+    let thickness = px(1.0);
+    let y = at.y + lh - px(3.0);
+    let mut segment = |x: Pixels, w: Pixels, y: Pixels| {
+        window.paint_quad(fill(Bounds::new(point(x, y), size(w, thickness)), line_color));
+    };
+    match kind {
+        Underline::Double => {
+            segment(at.x, width, y - px(2.0));
+            segment(at.x, width, y);
+        }
+        Underline::Dotted | Underline::Dashed => {
+            let (on, off) = if kind == Underline::Dotted { (px(1.0), px(1.0)) } else { (px(3.0), px(2.0)) };
+            let mut x = at.x;
+            while x < at.x + width {
+                segment(x, on.min(at.x + width - x), y);
+                x += on + off;
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Default cursor colour when the program hasn't set one.

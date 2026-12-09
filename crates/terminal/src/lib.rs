@@ -88,8 +88,22 @@ pub struct Style {
     pub bg: Rgb8,
     pub bold: bool,
     pub italic: bool,
-    pub underline: bool,
+    pub underline: Underline,
+    /// Underline colour set with SGR 58, if different from the text.
+    pub underline_color: Option<Rgb8>,
     pub strikeout: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Underline {
+    #[default]
+    None,
+    Single,
+    Double,
+    /// A wavy underline, e.g. helix's diagnostics (SGR 4:3).
+    Curly,
+    Dotted,
+    Dashed,
 }
 
 #[derive(Clone, Debug)]
@@ -333,7 +347,20 @@ impl Terminal {
                     bg,
                     bold: cell.flags.contains(Flags::BOLD),
                     italic: cell.flags.contains(Flags::ITALIC),
-                    underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+                    underline: if cell.flags.contains(Flags::UNDERCURL) {
+                        Underline::Curly
+                    } else if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
+                        Underline::Double
+                    } else if cell.flags.contains(Flags::DOTTED_UNDERLINE) {
+                        Underline::Dotted
+                    } else if cell.flags.contains(Flags::DASHED_UNDERLINE) {
+                        Underline::Dashed
+                    } else if cell.flags.contains(Flags::UNDERLINE) {
+                        Underline::Single
+                    } else {
+                        Underline::None
+                    },
+                    underline_color: cell.underline_color().map(resolve),
                     strikeout: cell.flags.contains(Flags::STRIKEOUT),
                 },
             });
