@@ -1,4 +1,6 @@
+mod commands;
 mod keys;
+mod palette;
 mod terminal_view;
 
 use std::collections::{HashMap, HashSet};
@@ -6,9 +8,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, SharedString,
+    App, Application, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
+use commands::CommandId;
+use palette::Palette;
 use terminal::{Command, Terminal};
 use zellij::Session;
 
@@ -33,6 +37,7 @@ struct Workspace {
     /// Tab under the mouse. Tracked here because gpui's hover styles don't
     /// change text colour: text is laid out before hover state is known.
     hovered_tab: Option<(String, u64)>,
+    palette: Option<Palette>,
     started: Instant,
     spinner_frame: usize,
 }
@@ -81,6 +86,7 @@ impl Workspace {
             terminals: HashMap::new(),
             error: None,
             hovered_tab: None,
+            palette: None,
             started: Instant::now(),
             spinner_frame: 0,
         }
@@ -323,35 +329,58 @@ impl Workspace {
         order.iter().position(|(s, _)| later.contains(s.as_str()))
     }
 
+    fn run_command(&mut self, id: CommandId, cx: &mut Context<Self>) {
+        let active = self.active.clone();
+        match id {
+            CommandId::NewTab => {
+                if let Some(session) = active {
+                    self.new_tab(&session, cx);
+                }
+            }
+            CommandId::CloseTab => self.close_focused_pane(cx),
+            CommandId::SplitRight => self.split("right", cx),
+            CommandId::SplitLeft => self.split("left", cx),
+            CommandId::SplitDown => self.split("down", cx),
+            CommandId::SplitUp => self.split("up", cx),
+            CommandId::NextTab => self.cycle_tab(true, cx),
+            CommandId::PreviousTab => self.cycle_tab(false, cx),
+            CommandId::CommandPalette => self.toggle_palette(cx),
+        }
+    }
+
+    fn toggle_palette(&mut self, cx: &mut Context<Self>) {
+        self.palette = match self.palette {
+            Some(_) => None,
+            None => Some(Palette::default()),
+        };
+        cx.notify();
+    }
+
+    fn run_palette_item(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette.take() else { return };
+        cx.notify();
+        if let Some(command) = palette.results().get(index) {
+            self.run_command(command.id, cx);
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let ks = &event.keystroke;
-        if ks.key == "tab" && ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
-            self.cycle_tab(!ks.modifiers.shift, cx);
-            cx.stop_propagation();
+        cx.stop_propagation();
+        if let Some(palette) = &mut self.palette {
+            match palette.on_key_down(event) {
+                palette::Outcome::Handled => {}
+                palette::Outcome::Close => self.palette = None,
+                palette::Outcome::Run(id) => {
+                    self.palette = None;
+                    self.run_command(id, cx);
+                }
+            }
+            cx.notify();
             return;
         }
-        if ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt {
-            let handled = match (ks.key.as_str(), ks.modifiers.shift) {
-                ("t", false) => {
-                    if let Some(session) = self.active.clone() {
-                        self.new_tab(&session, cx);
-                    }
-                    true
-                }
-                ("w", false) => {
-                    self.close_focused_pane(cx);
-                    true
-                }
-                ("left" | "right" | "up" | "down", true) => {
-                    self.split(&ks.key.clone(), cx);
-                    true
-                }
-                _ => false,
-            };
-            if handled {
-                cx.stop_propagation();
-                return;
-            }
+        if let Some(id) = commands::for_keystroke(&event.keystroke) {
+            self.run_command(id, cx);
+            return;
         }
         let Some(term) = self.active_terminal() else { return };
         if let Some(bytes) = keys::to_bytes(&event.keystroke, term.app_cursor()) {
@@ -498,12 +527,14 @@ impl Workspace {
             .items_center()
             .justify_end()
             .px_2()
+            .gap_1()
             .child(
-                icon_button("sidebar-new-tab".into(), "+").on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(session) = this.active.clone() {
-                        this.new_tab(&session, cx);
-                    }
-                })),
+                icon_button("sidebar-palette".into(), "⌘")
+                    .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::CommandPalette, cx))),
+            )
+            .child(
+                icon_button("sidebar-new-tab".into(), "+")
+                    .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::NewTab, cx))),
             );
 
         div()
@@ -544,6 +575,49 @@ fn icon_button(id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
         .child(label)
 }
 
+impl Workspace {
+    /// The open palette over a full-window backdrop that closes it on click.
+    fn render_palette(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let palette = self.palette.as_ref()?;
+        let (hover_this, click_this) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let panel = palette::render(
+            palette,
+            move |i, _, cx| {
+                let _ = hover_this.update(cx, |this, cx| {
+                    if let Some(p) = &mut this.palette
+                        && p.selected != i
+                    {
+                        p.selected = i;
+                        cx.notify();
+                    }
+                });
+            },
+            move |i, _, cx| {
+                let _ = click_this.update(cx, |this, cx| this.run_palette_item(i, cx));
+            },
+        );
+        Some(
+            div()
+                .id("palette-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(80.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.palette = None;
+                        cx.notify();
+                    }),
+                )
+                .child(panel),
+        )
+    }
+}
+
 impl Focusable for Workspace {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -577,8 +651,10 @@ impl Render for Workspace {
             .size_full()
             .bg(rgb(0x18181b))
             .font_family(".SystemUIFont")
+            .relative()
             .child(self.render_sidebar(cx))
             .child(div().flex_1().h_full().pt(px(28.0)).child(main))
+            .children(self.render_palette(cx))
     }
 }
 

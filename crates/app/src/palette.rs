@@ -1,0 +1,163 @@
+//! Command palette state, keyboard handling and rendering.
+
+use gpui::{Div, KeyDownEvent, MouseButton, SharedString, div, prelude::*, px, rgb};
+
+use crate::commands::{self, Command, CommandId};
+
+const PANEL_BG: u32 = 0x1c1c20;
+const PANEL_BORDER: u32 = 0x34343a;
+const SELECTED_BG: u32 = 0x2563eb;
+const TEXT: u32 = 0xe6e8eb;
+const MUTED: u32 = 0x71717a;
+const SELECTED_MUTED: u32 = 0xdbeafe;
+
+#[derive(Default)]
+pub struct Palette {
+    pub query: String,
+    pub selected: usize,
+}
+
+pub enum Outcome {
+    /// The key was used by the palette.
+    Handled,
+    Close,
+    Run(CommandId),
+}
+
+impl Palette {
+    pub fn results(&self) -> Vec<&'static Command> {
+        commands::filter(&self.query)
+    }
+
+    pub fn on_key_down(&mut self, event: &KeyDownEvent) -> Outcome {
+        let ks = &event.keystroke;
+        let m = &ks.modifiers;
+        let results = self.results();
+        match ks.key.as_str() {
+            "escape" => return Outcome::Close,
+            "enter" => {
+                return match results.get(self.selected) {
+                    Some(c) => Outcome::Run(c.id),
+                    None => Outcome::Handled,
+                };
+            }
+            "up" if !results.is_empty() => {
+                self.selected = (self.selected + results.len() - 1) % results.len();
+            }
+            "down" if !results.is_empty() => {
+                self.selected = (self.selected + 1) % results.len();
+            }
+            "backspace" if m.platform => self.set_query(String::new()),
+            "backspace" => {
+                let mut q = self.query.clone();
+                q.pop();
+                self.set_query(q);
+            }
+            _ if m.platform || m.control => {
+                if commands::for_keystroke(ks) == Some(CommandId::CommandPalette) {
+                    return Outcome::Close;
+                }
+            }
+            _ => {
+                if let Some(text) = &ks.key_char
+                    && !text.chars().any(char::is_control)
+                {
+                    let q = format!("{}{text}", self.query);
+                    self.set_query(q);
+                }
+            }
+        }
+        Outcome::Handled
+    }
+
+    fn set_query(&mut self, query: String) {
+        self.query = query;
+        self.selected = 0;
+    }
+}
+
+/// The palette panel. `on_hover` and `on_click` receive a result index.
+pub fn render(
+    palette: &Palette,
+    on_hover: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_click: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Div {
+    let on_hover = std::rc::Rc::new(on_hover);
+    let on_click = std::rc::Rc::new(on_click);
+
+    let input = div()
+        .flex()
+        .items_center()
+        .px_4()
+        .py_3()
+        .text_sm()
+        .border_b_1()
+        .border_color(rgb(PANEL_BORDER))
+        .when(palette.query.is_empty(), |d| {
+            d.child(caret()).child(div().text_color(rgb(MUTED)).child("Search commands"))
+        })
+        .when(!palette.query.is_empty(), |d| {
+            d.child(div().text_color(rgb(TEXT)).child(palette.query.clone())).child(caret())
+        });
+
+    let results = palette.results();
+    let mut list = div()
+        .id("palette-results")
+        .max_h(px(320.0))
+        .overflow_y_scroll()
+        .p_1p5()
+        .flex()
+        .flex_col()
+        .gap_0p5();
+    if results.is_empty() {
+        list = list.child(div().px_3().py_2().text_sm().text_color(rgb(MUTED)).child("No matching commands"));
+    }
+    for (i, command) in results.iter().enumerate() {
+        let selected = i == palette.selected;
+        let (hover, click) = (on_hover.clone(), on_click.clone());
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("palette-{i}")))
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_1p5()
+                .rounded_lg()
+                .text_sm()
+                .text_color(rgb(TEXT))
+                .when(selected, |d| d.bg(rgb(SELECTED_BG)))
+                .child(command.name)
+                .children(command.shortcut.map(|s| {
+                    div()
+                        .text_xs()
+                        .text_color(rgb(if selected { SELECTED_MUTED } else { MUTED }))
+                        .child(s.label())
+                }))
+                .on_hover(move |hovered, window, cx| {
+                    if *hovered {
+                        hover(i, window, cx);
+                    }
+                })
+                .on_click(move |_, window, cx| click(i, window, cx)),
+        );
+    }
+
+    div()
+        .w(px(500.0))
+        .flex()
+        .flex_col()
+        .bg(rgb(PANEL_BG))
+        .border_1()
+        .border_color(rgb(PANEL_BORDER))
+        .rounded_xl()
+        .shadow_lg()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(input)
+        .child(list)
+}
+
+fn caret() -> Div {
+    div().w(px(1.5)).h(px(16.0)).bg(rgb(SELECTED_BG))
+}

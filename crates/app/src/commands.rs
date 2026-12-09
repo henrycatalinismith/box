@@ -1,0 +1,180 @@
+//! The app's commands, their keyboard shortcuts and fuzzy matching for the
+//! command palette.
+
+use gpui::Keystroke;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandId {
+    NewTab,
+    CloseTab,
+    SplitRight,
+    SplitLeft,
+    SplitDown,
+    SplitUp,
+    NextTab,
+    PreviousTab,
+    CommandPalette,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Shortcut {
+    pub key: &'static str,
+    pub cmd: bool,
+    pub shift: bool,
+    pub ctrl: bool,
+}
+
+const fn cmd(key: &'static str) -> Shortcut {
+    Shortcut { key, cmd: true, shift: false, ctrl: false }
+}
+
+const fn cmd_shift(key: &'static str) -> Shortcut {
+    Shortcut { key, cmd: true, shift: true, ctrl: false }
+}
+
+const fn ctrl(key: &'static str) -> Shortcut {
+    Shortcut { key, cmd: false, shift: false, ctrl: true }
+}
+
+const fn ctrl_shift(key: &'static str) -> Shortcut {
+    Shortcut { key, cmd: false, shift: true, ctrl: true }
+}
+
+impl Shortcut {
+    pub fn matches(&self, ks: &Keystroke) -> bool {
+        let m = &ks.modifiers;
+        ks.key.eq_ignore_ascii_case(self.key)
+            && m.platform == self.cmd
+            && m.shift == self.shift
+            && m.control == self.ctrl
+            && !m.alt
+    }
+
+    /// macOS-style label, e.g. "⌃⇧⇥" or "⌘⇧→".
+    pub fn label(&self) -> String {
+        let mut s = String::new();
+        if self.ctrl {
+            s.push('⌃');
+        }
+        if self.shift {
+            s.push('⇧');
+        }
+        if self.cmd {
+            s.push('⌘');
+        }
+        match self.key {
+            "tab" => s.push('⇥'),
+            "left" => s.push('←'),
+            "right" => s.push('→'),
+            "up" => s.push('↑'),
+            "down" => s.push('↓'),
+            k => s.push_str(&k.to_uppercase()),
+        }
+        s
+    }
+}
+
+pub struct Command {
+    pub id: CommandId,
+    pub name: &'static str,
+    pub shortcut: Option<Shortcut>,
+}
+
+pub const COMMANDS: &[Command] = &[
+    Command { id: CommandId::NewTab, name: "New Tab", shortcut: Some(cmd("t")) },
+    // Closes the focused pane, and the tab with it if that was its last pane.
+    Command { id: CommandId::CloseTab, name: "Close Tab", shortcut: Some(cmd("w")) },
+    Command { id: CommandId::SplitRight, name: "Split Pane Right", shortcut: Some(cmd_shift("right")) },
+    Command { id: CommandId::SplitLeft, name: "Split Pane Left", shortcut: Some(cmd_shift("left")) },
+    Command { id: CommandId::SplitDown, name: "Split Pane Down", shortcut: Some(cmd_shift("down")) },
+    Command { id: CommandId::SplitUp, name: "Split Pane Up", shortcut: Some(cmd_shift("up")) },
+    Command { id: CommandId::NextTab, name: "Next Tab", shortcut: Some(ctrl("tab")) },
+    Command { id: CommandId::PreviousTab, name: "Previous Tab", shortcut: Some(ctrl_shift("tab")) },
+    Command { id: CommandId::CommandPalette, name: "Command Palette", shortcut: Some(cmd_shift("p")) },
+];
+
+pub fn for_keystroke(ks: &Keystroke) -> Option<CommandId> {
+    COMMANDS
+        .iter()
+        .find(|c| c.shortcut.is_some_and(|s| s.matches(ks)))
+        .map(|c| c.id)
+}
+
+/// Score `name` against `query`: every query character must appear in
+/// order (ignoring case). Matches at word starts and runs of consecutive
+/// matches score higher; gaps between matches score lower.
+pub fn score(query: &str, name: &str) -> Option<i32> {
+    let query: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+    if query.is_empty() {
+        return Some(0);
+    }
+    let name: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+    let mut score = 0;
+    let mut qi = 0;
+    let mut last: Option<usize> = None;
+    for (i, &c) in name.iter().enumerate() {
+        if qi == query.len() {
+            break;
+        }
+        if c != query[qi] {
+            continue;
+        }
+        let word_start = i == 0 || !name[i - 1].is_alphanumeric();
+        score += if word_start { 10 } else { 1 };
+        match last {
+            Some(l) if l + 1 == i => score += 5,
+            Some(l) => score -= (i - l - 1).min(5) as i32,
+            None => {}
+        }
+        last = Some(i);
+        qi += 1;
+    }
+    (qi == query.len()).then_some(score)
+}
+
+/// Palette commands matching `query`, best first. Ties keep table order.
+pub fn filter(query: &str) -> Vec<&'static Command> {
+    let mut matches: Vec<(i32, &Command)> = COMMANDS
+        .iter()
+        .filter(|c| c.id != CommandId::CommandPalette)
+        .filter_map(|c| Some((score(query, c.name)?, c)))
+        .collect();
+    matches.sort_by_key(|(s, _)| -s);
+    matches.into_iter().map(|(_, c)| c).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(query: &str) -> Vec<&'static str> {
+        filter(query).iter().map(|c| c.name).collect()
+    }
+
+    #[test]
+    fn empty_query_lists_everything_but_the_palette() {
+        assert_eq!(names("").len(), COMMANDS.len() - 1);
+        assert_eq!(names("")[0], "New Tab");
+    }
+
+    #[test]
+    fn subsequence_matching() {
+        assert!(names("sr").contains(&"Split Pane Right"));
+        assert!(names("xyz").is_empty());
+        assert_eq!(names("close tab"), vec!["Close Tab"]);
+    }
+
+    #[test]
+    fn word_starts_rank_first() {
+        assert_eq!(names("spr")[0], "Split Pane Right");
+        assert_eq!(names("nt")[0], "New Tab");
+        assert_eq!(names("pt")[0], "Previous Tab");
+    }
+
+    #[test]
+    fn labels() {
+        assert_eq!(cmd("t").label(), "⌘T");
+        assert_eq!(cmd_shift("right").label(), "⇧⌘→");
+        assert_eq!(ctrl_shift("tab").label(), "⌃⇧⇥");
+    }
+}
