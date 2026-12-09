@@ -1,0 +1,135 @@
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub name: String,
+    pub exited: bool,
+    pub tabs: Vec<Tab>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Tab {
+    #[serde(rename = "tab_id")]
+    pub id: u64,
+    pub position: usize,
+    pub name: String,
+    pub active: bool,
+    #[serde(skip)]
+    pub panes: Vec<Pane>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Pane {
+    pub id: u64,
+    pub tab_id: u64,
+    pub title: String,
+    pub is_plugin: bool,
+    pub is_focused: bool,
+    pub is_floating: bool,
+    pub is_suppressed: bool,
+    /// The command zellij reports for the pane's process.
+    pub pane_command: Option<String>,
+    pub pane_cwd: Option<String>,
+    #[serde(default)]
+    pub attention: Attention,
+    #[serde(default)]
+    pub program_status: Vec<ProgramStatus>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Attention {
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ProgramStatus {
+    pub state: String,
+}
+
+fn is_busy_state(state: &str) -> bool {
+    matches!(state, "Working" | "Busy")
+}
+
+impl Pane {
+    /// Whether a program in this pane (e.g. an agent) reports that it's working.
+    pub fn is_busy(&self) -> bool {
+        is_busy_state(&self.attention.status)
+            || self.program_status.iter().any(|p| is_busy_state(&p.state))
+    }
+}
+
+impl Tab {
+    pub fn is_busy(&self) -> bool {
+        self.panes.iter().any(|p| !p.is_plugin && p.is_busy())
+    }
+
+    /// The pane the user is looking at in this tab.
+    pub fn focused_pane(&self) -> Option<&Pane> {
+        let visible = || self.panes.iter().filter(|p| !p.is_plugin && !p.is_suppressed);
+        visible().find(|p| p.is_focused && !p.is_floating).or_else(|| visible().next())
+    }
+}
+
+fn zellij() -> Command {
+    let mut cmd = Command::new("zellij");
+    // Allow driving zellij from inside a zellij pane.
+    cmd.env_remove("ZELLIJ").env_remove("ZELLIJ_SESSION_NAME");
+    cmd
+}
+
+fn run(cmd: &mut Command) -> Result<String> {
+    let out = cmd.output().context("failed to run zellij")?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn list_sessions() -> Result<Vec<Session>> {
+    let out = match run(zellij().args(["list-sessions", "--no-formatting"])) {
+        Ok(out) => out,
+        Err(e) if e.to_string().contains("No active zellij sessions") => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
+    Ok(out
+        .lines()
+        .filter_map(|line| {
+            let name = line.split_whitespace().next()?.to_string();
+            let exited = line.contains("EXITED");
+            let tabs = if exited { vec![] } else { list_tabs(&name).unwrap_or_default() };
+            Some(Session { name, exited, tabs })
+        })
+        .collect())
+}
+
+pub fn list_tabs(session: &str) -> Result<Vec<Tab>> {
+    let out = run(zellij().args(["--session", session, "action", "list-tabs", "--json", "--state"]))?;
+    let mut tabs: Vec<Tab> = serde_json::from_str(&out)?;
+    tabs.sort_by_key(|t| t.position);
+    let panes = list_panes(session).unwrap_or_default();
+    for tab in &mut tabs {
+        tab.panes = panes.iter().filter(|p| p.tab_id == tab.id).cloned().collect();
+    }
+    Ok(tabs)
+}
+
+pub fn list_panes(session: &str) -> Result<Vec<Pane>> {
+    let out = run(zellij().args(["--session", session, "action", "list-panes", "--json", "--all"]))?;
+    Ok(serde_json::from_str(&out)?)
+}
+
+pub fn action(session: &str, args: &[&str]) -> Result<()> {
+    run(zellij().args(["--session", session, "action"]).args(args)).map(|_| ())
+}
+
+pub fn go_to_tab(session: &str, tab_id: u64) -> Result<()> {
+    action(session, &["go-to-tab-by-id", &tab_id.to_string()])
+}
+
+/// Command that attaches a client to `session` (creating it if needed).
+pub fn attach_command(session: &str) -> Vec<String> {
+    vec!["zellij".into(), "attach".into(), "--create".into(), session.into()]
+}

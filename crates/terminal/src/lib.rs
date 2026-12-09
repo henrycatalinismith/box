@@ -1,0 +1,238 @@
+mod palette;
+
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
+use anyhow::Result;
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+pub use portable_pty::CommandBuilder as Command;
+
+type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
+
+#[derive(Clone)]
+struct Listener {
+    writer: Writer,
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        let reply = match event {
+            Event::PtyWrite(s) => s,
+            Event::ColorRequest(index, format) => format(palette::default_color(index)),
+            _ => return,
+        };
+        let _ = self.writer.lock().unwrap().write_all(reply.as_bytes());
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Size {
+    cols: usize,
+    rows: usize,
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Rgb8 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl From<Rgb> for Rgb8 {
+    fn from(c: Rgb) -> Self {
+        Self { r: c.r, g: c.g, b: c.b }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Style {
+    pub fg: Rgb8,
+    pub bg: Rgb8,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikeout: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Cell {
+    pub ch: char,
+    pub style: Style,
+    pub wide: bool,
+}
+
+pub struct Snapshot {
+    pub cols: usize,
+    pub rows: usize,
+    /// `rows` rows of `cols` cells. Wide-char spacer cells are `None`.
+    pub cells: Vec<Vec<Option<Cell>>>,
+    pub cursor: Option<(usize, usize)>,
+    pub default_bg: Rgb8,
+}
+
+pub struct Terminal {
+    term: Arc<Mutex<Term<Listener>>>,
+    writer: Writer,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    size: Mutex<Size>,
+    dirty: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+}
+
+impl Terminal {
+    pub fn spawn(cmd: CommandBuilder, cols: usize, rows: usize) -> Result<Self> {
+        let size = Size { cols: cols.max(2), rows: rows.max(2) };
+        let pair = native_pty_system().openpty(pty_size(size))?;
+        let mut child = pair.slave.spawn_command(cmd)?;
+        drop(pair.slave);
+
+        let writer: Writer = Arc::new(Mutex::new(pair.master.take_writer()?));
+        let mut reader = pair.master.try_clone_reader()?;
+        let listener = Listener { writer: writer.clone() };
+        let term = Arc::new(Mutex::new(Term::new(Config::default(), &size, listener)));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let exited = Arc::new(AtomicBool::new(false));
+
+        {
+            let term = term.clone();
+            let dirty = dirty.clone();
+            let exited = exited.clone();
+            thread::spawn(move || {
+                let mut parser: Processor = Processor::new();
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            parser.advance(&mut *term.lock().unwrap(), &buf[..n]);
+                            dirty.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                let _ = child.wait();
+                exited.store(true, Ordering::Release);
+                dirty.store(true, Ordering::Release);
+            });
+        }
+
+        Ok(Self {
+            term,
+            writer,
+            master: Mutex::new(pair.master),
+            size: Mutex::new(size),
+            dirty,
+            exited,
+        })
+    }
+
+    pub fn write(&self, bytes: &[u8]) {
+        let _ = self.writer.lock().unwrap().write_all(bytes);
+    }
+
+    pub fn resize(&self, cols: usize, rows: usize) {
+        let new = Size { cols: cols.max(2), rows: rows.max(2) };
+        let mut size = self.size.lock().unwrap();
+        if size.cols == new.cols && size.rows == new.rows {
+            return;
+        }
+        *size = new;
+        self.term.lock().unwrap().resize(new);
+        let _ = self.master.lock().unwrap().resize(pty_size(new));
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
+    pub fn app_cursor(&self) -> bool {
+        self.term.lock().unwrap().mode().contains(TermMode::APP_CURSOR)
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let term = self.term.lock().unwrap();
+        let cols = term.columns();
+        let rows = term.screen_lines();
+        let content = term.renderable_content();
+        let colors = content.colors;
+        let resolve = |c: Color| -> Rgb8 {
+            match c {
+                Color::Spec(rgb) => rgb.into(),
+                Color::Named(n) => colors[n].unwrap_or_else(|| palette::default_color(n as usize)).into(),
+                Color::Indexed(i) => colors[i as usize]
+                    .unwrap_or_else(|| palette::default_color(i as usize))
+                    .into(),
+            }
+        };
+        let default_bg = resolve(Color::Named(NamedColor::Background));
+
+        let mut cells = vec![vec![None; cols]; rows];
+        let offset = content.display_offset as i32;
+        for indexed in content.display_iter {
+            let row = indexed.point.line.0 + offset;
+            let col = indexed.point.column.0;
+            if row < 0 || row as usize >= rows || col >= cols {
+                continue;
+            }
+            let cell = indexed.cell;
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let (mut fg, mut bg) = (resolve(cell.fg), resolve(cell.bg));
+            if cell.flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if cell.flags.contains(Flags::DIM) {
+                fg = Rgb8 { r: fg.r / 3 * 2, g: fg.g / 3 * 2, b: fg.b / 3 * 2 };
+            }
+            let ch = if cell.flags.contains(Flags::HIDDEN) { ' ' } else { cell.c };
+            cells[row as usize][col] = Some(Cell {
+                ch,
+                wide: cell.flags.contains(Flags::WIDE_CHAR),
+                style: Style {
+                    fg,
+                    bg,
+                    bold: cell.flags.contains(Flags::BOLD),
+                    italic: cell.flags.contains(Flags::ITALIC),
+                    underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+                    strikeout: cell.flags.contains(Flags::STRIKEOUT),
+                },
+            });
+        }
+
+        let cursor = (content.cursor.shape != CursorShape::Hidden).then(|| {
+            let p = content.cursor.point;
+            ((p.line.0 + offset).max(0) as usize, p.column.0)
+        });
+
+        Snapshot { cols, rows, cells, cursor, default_bg }
+    }
+}
+
+fn pty_size(s: Size) -> PtySize {
+    PtySize { rows: s.rows as u16, cols: s.cols as u16, pixel_width: 0, pixel_height: 0 }
+}

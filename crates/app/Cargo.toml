@@ -1,0 +1,11 @@
+[package]
+name = "box"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+procinfo = { version = "0.1.0", path = "../procinfo" }
+terminal = { version = "0.1.0", path = "../terminal" }
+zellij = { version = "0.1.0", path = "../zellij" }
