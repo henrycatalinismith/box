@@ -120,6 +120,29 @@ pub fn list_sessions() -> Result<Vec<Session>> {
     }))
 }
 
+/// Names of every session, including exited ones that can be resurrected.
+pub fn session_names() -> Result<Vec<String>> {
+    let out = match run(zellij().args(["list-sessions", "--no-formatting"])) {
+        Ok(out) => out,
+        Err(e) if e.to_string().contains("No active zellij sessions") => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
+    Ok(out.lines().filter_map(|line| line.split_whitespace().next().map(str::to_string)).collect())
+}
+
+/// Rename a session. zellij only logs a failed rename, so check that the
+/// new name took effect.
+pub fn rename_session(session: &str, name: &str) -> Result<()> {
+    if session_names()?.iter().any(|n| n == name) {
+        bail!("a session named {name} already exists");
+    }
+    action(session, &["rename-session", name])?;
+    if !session_names()?.iter().any(|n| n == name) {
+        bail!("zellij couldn't rename {session} to {name}");
+    }
+    Ok(())
+}
+
 pub fn list_tabs(session: &str) -> Result<Vec<Tab>> {
     let (tabs, panes) = std::thread::scope(|scope| {
         let panes = scope.spawn(|| list_panes(session).unwrap_or_default());

@@ -510,28 +510,50 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The attached client follows a renamed session, so move our state over
+    /// to the new name rather than reattaching.
+    fn move_session_state(&mut self, from: &str, to: &str) {
+        if let Some(term) = self.terminals.remove(from) {
+            self.terminals.insert(to.to_string(), term);
+        }
+        if self.collapsed.remove(from) {
+            self.collapsed.insert(to.to_string());
+        }
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.name == from) {
+            s.name = to.to_string();
+        }
+        if self.active.as_deref() == Some(from) {
+            self.active = Some(to.to_string());
+        }
+    }
+
     fn rename(&mut self, target: RenameTarget, name: String, cx: &mut Context<Self>) {
         match target {
             RenameTarget::Session(old) => {
                 if old == name {
                     return;
                 }
-                // The attached client follows the session, so move our
-                // state over to the new name rather than reattaching.
-                if let Some(term) = self.terminals.remove(&old) {
-                    self.terminals.insert(name.clone(), term);
-                }
-                if self.collapsed.remove(&old) {
-                    self.collapsed.insert(name.clone());
-                }
-                if let Some(s) = self.sessions.iter_mut().find(|s| s.name == old) {
-                    s.name = name.clone();
-                }
-                if self.active.as_deref() == Some(&old) {
-                    self.active = Some(name.clone());
-                }
+                self.move_session_state(&old, &name);
                 cx.notify();
-                self.run_action(&old, vec!["rename-session".into(), name], cx);
+                cx.spawn(async move |this, cx| {
+                    let (renamed, sessions) = cx
+                        .background_executor()
+                        .spawn({
+                            let (old, name) = (old.clone(), name.clone());
+                            async move { (zellij::rename_session(&old, &name), zellij::list_sessions()) }
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if renamed.is_err() {
+                            this.move_session_state(&name, &old);
+                        }
+                        this.apply_sessions(sessions, cx);
+                        if let Err(e) = renamed {
+                            this.error = Some(e.to_string());
+                        }
+                    });
+                })
+                .detach();
             }
             RenameTarget::Tab { session, tab_id } => {
                 if let Some(tab) = self
