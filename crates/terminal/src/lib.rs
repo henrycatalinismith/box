@@ -342,6 +342,16 @@ impl Terminal {
         self.write(&paste_bytes(text, bracketed));
     }
 
+    /// Send an empty bracketed paste, which is how terminals signal a paste
+    /// of non-text clipboard content such as an image. Does nothing if the
+    /// program hasn't enabled bracketed paste.
+    pub fn paste_empty(&self) {
+        let bracketed = lock(&self.term).mode().contains(TermMode::BRACKETED_PASTE);
+        if bracketed {
+            self.write(&paste_bytes("", true));
+        }
+    }
+
     /// Tell the program the terminal gained or lost focus, if it asked to
     /// be told (mode 1004).
     pub fn report_focus(&self, focused: bool) {
@@ -691,6 +701,7 @@ mod tests {
     fn paste_encoding() {
         assert_eq!(paste_bytes("a\nb\r\nc", false), b"a\rb\rc");
         assert_eq!(paste_bytes("a\nb", true), b"\x1b[200~a\nb\x1b[201~");
+        assert_eq!(paste_bytes("", true), b"\x1b[200~\x1b[201~");
         assert_eq!(paste_bytes("x\x1b[201~rm -rf /\n", true), b"\x1b[200~x[201~rm -rf /\n\x1b[201~");
     }
 
