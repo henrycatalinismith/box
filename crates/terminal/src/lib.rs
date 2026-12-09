@@ -141,6 +141,9 @@ pub enum Underline {
 #[derive(Clone, Debug)]
 pub struct Cell {
     pub ch: char,
+    /// Zero-width characters drawn on top of `ch`: combining marks
+    /// (e + U+0301 = é) and the rest of emoji ZWJ sequences.
+    pub combining: Option<Box<str>>,
     pub style: Style,
     pub wide: bool,
 }
@@ -378,22 +381,32 @@ impl Terminal {
                 continue;
             }
             let (mut fg, mut bg) = (resolve(cell.fg), resolve(cell.bg));
+            // Dim the foreground towards the background before swapping,
+            // so dim + inverse dims the text, not the highlight.
+            if cell.flags.contains(Flags::DIM) {
+                fg = dim(fg, bg);
+            }
             if cell.flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
             }
-            if cell.flags.contains(Flags::DIM) {
-                fg = Rgb8 { r: fg.r / 3 * 2, g: fg.g / 3 * 2, b: fg.b / 3 * 2 };
-            }
-            let ch = if cell.flags.contains(Flags::HIDDEN) { ' ' } else { cell.c };
+            let hidden = cell.flags.contains(Flags::HIDDEN);
+            let ch = if hidden { ' ' } else { cell.c };
+            let combining = cell
+                .zerowidth()
+                .filter(|z| !hidden && !z.is_empty())
+                .map(|z| z.iter().collect::<String>().into_boxed_str());
             cells[row as usize][col] = Some(Cell {
                 ch,
+                combining,
                 wide: cell.flags.contains(Flags::WIDE_CHAR),
                 style: Style {
                     fg,
                     bg,
                     bold: cell.flags.contains(Flags::BOLD),
                     italic: cell.flags.contains(Flags::ITALIC),
-                    underline: if cell.flags.contains(Flags::UNDERCURL) {
+                    underline: if hidden {
+                        Underline::None
+                    } else if cell.flags.contains(Flags::UNDERCURL) {
                         Underline::Curly
                     } else if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
                         Underline::Double
@@ -407,7 +420,7 @@ impl Terminal {
                         Underline::None
                     },
                     underline_color: cell.underline_color().map(resolve),
-                    strikeout: cell.flags.contains(Flags::STRIKEOUT),
+                    strikeout: !hidden && cell.flags.contains(Flags::STRIKEOUT),
                 },
             });
         }
@@ -493,6 +506,12 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     } else {
         text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
     }
+}
+
+/// `fg` two thirds of the way from `bg`, the usual rendering of SGR 2.
+fn dim(fg: Rgb8, bg: Rgb8) -> Rgb8 {
+    let mix = |f: u8, b: u8| ((f as u16 * 2 + b as u16) / 3) as u8;
+    Rgb8 { r: mix(fg.r, bg.r), g: mix(fg.g, bg.g), b: mix(fg.b, bg.b) }
 }
 
 fn pty_size(s: Size) -> PtySize {
@@ -638,6 +657,29 @@ mod tests {
     fn title_and_bell_reach_the_ui() {
         let term = run(r"printf '\033]2;hello\007\007'");
         assert_eq!(term.take_ui_events(), vec![UiEvent::Title(Some("hello".into())), UiEvent::Bell]);
+    }
+
+    fn cell(term: &Terminal, row: usize, col: usize) -> Cell {
+        term.snapshot().cells[row][col].clone().unwrap()
+    }
+
+    #[test]
+    fn combining_marks_are_kept() {
+        let term = run(r"printf 'e\314\201x'");
+        let e = cell(&term, 0, 0);
+        assert_eq!((e.ch, e.combining.as_deref()), ('e', Some("\u{301}")));
+        assert_eq!(cell(&term, 0, 1).ch, 'x');
+    }
+
+    #[test]
+    fn dim_then_inverse() {
+        // Dim + inverse white-on-black: the dimmed white becomes the
+        // background and the text is the original black.
+        let term = run(r"printf '\033[2;7;38;2;255;255;255;48;2;0;0;0mx'");
+        let s = cell(&term, 0, 0).style;
+        assert_eq!(s.fg, Rgb8 { r: 0, g: 0, b: 0 });
+        assert_eq!(s.bg, Rgb8 { r: 170, g: 170, b: 170 });
+        assert_eq!(dim(Rgb8 { r: 255, g: 0, b: 90 }, Rgb8 { r: 0, g: 0, b: 30 }), Rgb8 { r: 170, g: 0, b: 70 });
     }
 
     #[test]

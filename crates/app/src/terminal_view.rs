@@ -72,6 +72,7 @@ impl Geometry {
 #[allow(clippy::too_many_arguments)]
 fn paint_text(
     text: String,
+    cells: usize,
     style: &Style,
     fg: Hsla,
     at: Point<Pixels>,
@@ -81,7 +82,6 @@ fn paint_text(
     cx: &mut App,
 ) {
     let line_color = style.underline_color.map(color).unwrap_or(fg);
-    let cells = text.chars().count();
     let run = TextRun {
         len: text.len(),
         font: run_font(style),
@@ -95,7 +95,12 @@ fn paint_text(
         },
         strikethrough: style.strikeout.then(|| StrikethroughStyle { thickness: px(1.0), color: Some(fg) }),
     };
-    let line = window.text_system().shape_line(SharedString::from(text), px(FONT_SIZE), &[run], Some(cw));
+    // Forcing the cell width puts glyph i at i × cw, which is right for
+    // runs of one glyph per cell but would push combining marks into the
+    // next cell. Text with more characters than cells is a single cell with
+    // combining marks (see the grid painter), so let it shape naturally.
+    let force = (text.chars().count() <= cells).then_some(cw);
+    let line = window.text_system().shape_line(SharedString::from(text), px(FONT_SIZE), &[run], force);
     let _ = line.paint(at, lh, window, cx);
     paint_underline(style.underline, line_color, at, cw * cells as f32, lh, window);
 }
@@ -159,7 +164,11 @@ fn paint_cursor(
                 if box_drawing::is_drawn(c.ch) {
                     box_drawing::paint(c.ch, Bounds::new(pos, size(cw, lh)), color(behind), window);
                 } else {
-                    paint_text(c.ch.to_string(), &c.style, color(behind), pos, cw, lh, window, cx);
+                    let mut text = c.ch.to_string();
+                    if let Some(marks) = &c.combining {
+                        text.push_str(marks);
+                    }
+                    paint_text(text, if wide { 2 } else { 1 }, &c.style, color(behind), pos, cw, lh, window, cx);
                 }
             }
         }
@@ -228,15 +237,20 @@ pub fn terminal_element(
                     let mut width = 0;
                     while col < cells.len() {
                         match &cells[col] {
+                            // Wide cells and cells with combining marks are
+                            // shaped on their own (see paint_text).
                             Some(c)
                                 if c.style == style
-                                    && (!c.wide || col == start)
+                                    && ((!c.wide && c.combining.is_none()) || col == start)
                                     && !box_drawing::is_drawn(c.ch) =>
                             {
                                 text.push(c.ch);
+                                if let Some(marks) = &c.combining {
+                                    text.push_str(marks);
+                                }
                                 width += if c.wide { 2 } else { 1 };
                                 col += if c.wide { 2 } else { 1 };
-                                if c.wide {
+                                if c.wide || c.combining.is_some() {
                                     break;
                                 }
                             }
@@ -253,7 +267,7 @@ pub fn terminal_element(
                     if text.trim().is_empty() {
                         continue;
                     }
-                    paint_text(text, &style, color(style.fg), point(x, y), cw, lh, window, cx);
+                    paint_text(text, width, &style, color(style.fg), point(x, y), cw, lh, window, cx);
                 }
             }
 
