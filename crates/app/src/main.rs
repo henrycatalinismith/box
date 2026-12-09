@@ -358,7 +358,13 @@ impl Workspace {
     fn activate(&mut self, name: &str, cx: &mut Context<Self>) {
         let dead = self.terminals.get(name).is_some_and(|t| t.has_exited());
         if dead || !self.terminals.contains_key(name) {
-            let argv = zellij::attach_command(name);
+            let argv = match zellij::attach_command(name) {
+                Ok(argv) => argv,
+                Err(e) => {
+                    self.error = Some(format!("attach {name}: {e}"));
+                    return;
+                }
+            };
             let mut cmd = Command::new(&argv[0]);
             cmd.args(&argv[1..]);
             cmd.env("TERM", "xterm-256color");

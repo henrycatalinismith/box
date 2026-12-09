@@ -4,7 +4,7 @@
 
 - Nerd Font icons render as `?` boxes: Menlo lacks them. Use a Nerd Font or a fallback font chain.
 - Box-drawing joins (e.g. `╭─`) are slightly misaligned. Draw box-drawing/block glyphs procedurally like other terminals do.
-- Sessions with their own layouts keep zellij's tab/status bars and the user's sidebar plugin. Needs our own layout or `zellij action hide-bars`.
+- Box attaches with its own zellij config (`~/Library/Application Support/box/zellij/`), replacing the user's: a layout without tab/status bars, no pane frames, locked mode. It only applies to sessions box creates; pre-existing sessions keep their own layouts and bars.
 
 
 ## Process detection

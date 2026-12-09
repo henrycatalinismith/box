@@ -152,7 +152,51 @@ pub fn delete_session(session: &str) -> Result<()> {
     run(zellij().args(["delete-session", "--force", session])).map(|_| ())
 }
 
+const LAYOUT: &str = "layout {
+    default_tab_template {
+        children
+    }
+    tab {
+        pane
+    }
+}
+";
+
+/// Write box's own zellij config, which has no tab or status bars, no pane
+/// frames and starts locked so the native UI owns all the chrome and keys.
+/// It replaces the user's zellij config rather than merging with it.
+fn write_config() -> Result<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME isn't set")?;
+    let dir = std::path::Path::new(&home).join("Library/Application Support/box/zellij");
+    std::fs::create_dir_all(&dir)?;
+    let layout = dir.join("layout.kdl");
+    std::fs::write(&layout, LAYOUT)?;
+    let config = dir.join("config.kdl");
+    std::fs::write(
+        &config,
+        format!(
+            "default_layout {:?}\n\
+             default_mode \"locked\"\n\
+             pane_frames false\n\
+             simplified_ui true\n\
+             show_startup_tips false\n\
+             show_release_notes false\n",
+            layout.to_string_lossy()
+        ),
+    )?;
+    Ok(config)
+}
+
 /// Command that attaches a client to `session` (creating it if needed).
-pub fn attach_command(session: &str) -> Vec<String> {
-    vec!["zellij".into(), "attach".into(), "--create".into(), session.into()]
+/// The layout only takes effect for new sessions; existing ones keep theirs.
+pub fn attach_command(session: &str) -> Result<Vec<String>> {
+    let config = write_config()?;
+    Ok(vec![
+        "zellij".into(),
+        "--config".into(),
+        config.to_string_lossy().into_owned(),
+        "attach".into(),
+        "--create".into(),
+        session.into(),
+    ])
 }
