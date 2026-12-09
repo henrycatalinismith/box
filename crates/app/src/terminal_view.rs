@@ -187,7 +187,9 @@ pub fn terminal_element(
             let (cw, lh) = cell_size(window);
             let cols = (bounds.size.width / cw).floor() as usize;
             let rows = (bounds.size.height / lh).floor() as usize;
-            term.resize(cols, rows);
+            let scale = window.scale_factor();
+            let device = |v: Pixels| (f32::from(v) * scale).round() as u16;
+            term.resize(cols, rows, device(cw), device(lh));
             geometry.set(Some(Geometry {
                 origin: bounds.origin,
                 cell_width: cw,

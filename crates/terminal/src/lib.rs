@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 
-use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
@@ -32,6 +32,7 @@ struct Listener {
     writer: Writer,
     /// Events for the UI thread. The listener runs on the PTY reader thread.
     ui_events: Arc<Mutex<Vec<UiEvent>>>,
+    size: Arc<Mutex<Size>>,
 }
 
 impl EventListener for Listener {
@@ -39,6 +40,17 @@ impl EventListener for Listener {
         let reply = match event {
             Event::PtyWrite(s) => s,
             Event::ColorRequest(index, format) => format(palette::default_color(index)),
+            // CSI 14 t / 16 t / 18 t: text area size in pixels, cell size or
+            // characters.
+            Event::TextAreaSizeRequest(format) => {
+                let size = *lock(&self.size);
+                format(WindowSize {
+                    num_lines: size.rows as u16,
+                    num_cols: size.cols as u16,
+                    cell_width: size.cell_width,
+                    cell_height: size.cell_height,
+                })
+            }
             // Only OSC 52 copy is enabled (alacritty's default), so programs
             // can write the clipboard but never read it.
             Event::ClipboardStore(_, text) => {
@@ -51,10 +63,13 @@ impl EventListener for Listener {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Size {
     cols: usize,
     rows: usize,
+    /// Cell size in device pixels; 0 until the UI first lays the grid out.
+    cell_width: u16,
+    cell_height: u16,
 }
 
 impl Dimensions for Size {
@@ -165,7 +180,7 @@ pub struct Terminal {
     term: Arc<Mutex<Term<Listener>>>,
     writer: Writer,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    size: Mutex<Size>,
+    size: Arc<Mutex<Size>>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     ui_events: Arc<Mutex<Vec<UiEvent>>>,
@@ -181,7 +196,7 @@ impl Terminal {
     }
 
     pub fn spawn_with_wake(cmd: CommandBuilder, cols: usize, rows: usize, wake: Wake) -> Result<Self> {
-        let size = Size { cols: cols.max(2), rows: rows.max(2) };
+        let size = Size { cols: cols.max(2), rows: rows.max(2), cell_width: 0, cell_height: 0 };
         let pair = native_pty_system().openpty(pty_size(size))?;
         let mut child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
@@ -189,7 +204,9 @@ impl Terminal {
         let writer = spawn_writer(pair.master.take_writer()?);
         let mut reader = pair.master.try_clone_reader()?;
         let ui_events = Arc::new(Mutex::new(Vec::new()));
-        let listener = Listener { writer: writer.clone(), ui_events: ui_events.clone() };
+        let shared_size = Arc::new(Mutex::new(size));
+        let listener =
+            Listener { writer: writer.clone(), ui_events: ui_events.clone(), size: shared_size.clone() };
         let term = Arc::new(Mutex::new(Term::new(Config::default(), &size, listener)));
         let dirty = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
@@ -229,7 +246,7 @@ impl Terminal {
             term,
             writer,
             master: Mutex::new(pair.master),
-            size: Mutex::new(size),
+            size: shared_size,
             dirty,
             exited,
             ui_events,
@@ -240,10 +257,12 @@ impl Terminal {
         let _ = self.writer.send(bytes.to_vec());
     }
 
-    pub fn resize(&self, cols: usize, rows: usize) {
-        let new = Size { cols: cols.max(2), rows: rows.max(2) };
+    /// Resize to `cols` × `rows` cells of `cell_width` × `cell_height`
+    /// device pixels.
+    pub fn resize(&self, cols: usize, rows: usize, cell_width: u16, cell_height: u16) {
+        let new = Size { cols: cols.max(2), rows: rows.max(2), cell_width, cell_height };
         let mut size = lock(&self.size);
-        if size.cols == new.cols && size.rows == new.rows {
+        if *size == new {
             return;
         }
         *size = new;
@@ -429,7 +448,12 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 }
 
 fn pty_size(s: Size) -> PtySize {
-    PtySize { rows: s.rows as u16, cols: s.cols as u16, pixel_width: 0, pixel_height: 0 }
+    PtySize {
+        rows: s.rows as u16,
+        cols: s.cols as u16,
+        pixel_width: (s.cols as u16).saturating_mul(s.cell_width),
+        pixel_height: (s.rows as u16).saturating_mul(s.cell_height),
+    }
 }
 
 #[cfg(test)]
@@ -492,6 +516,25 @@ mod tests {
             assert!(screen.contains("got:"), "{screen:?}");
             assert_eq!(screen.contains("got:E[I"), reported, "{enable:?}: {screen:?}");
         }
+    }
+
+    #[test]
+    fn answers_text_area_size_requests() {
+        let (writer, replies) = mpsc::channel();
+        let size = Size { cols: 80, rows: 24, cell_width: 16, cell_height: 34 };
+        let listener =
+            Listener { writer, ui_events: Default::default(), size: Arc::new(Mutex::new(size)) };
+        // The same formatting alacritty uses for CSI 14 t.
+        listener.send_event(Event::TextAreaSizeRequest(Arc::new(|ws: WindowSize| {
+            format!(
+                "\x1b[4;{};{}t",
+                ws.num_lines * ws.cell_height,
+                ws.num_cols * ws.cell_width
+            )
+        })));
+        assert_eq!(replies.recv().unwrap(), b"\x1b[4;816;1280t");
+        let pty = pty_size(size);
+        assert_eq!((pty.pixel_width, pty.pixel_height), (1280, 816));
     }
 
     #[test]
