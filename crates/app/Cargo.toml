@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+futures = "0.3"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 procinfo = { version = "0.1.0", path = "../procinfo" }
 terminal = { version = "0.1.0", path = "../terminal" }

@@ -138,8 +138,16 @@ pub struct Terminal {
     ui_events: Arc<Mutex<Vec<UiEvent>>>,
 }
 
+/// Called from the reader thread whenever the terminal has news for the
+/// UI: new output, events from the program, or the program exiting.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
 impl Terminal {
     pub fn spawn(cmd: CommandBuilder, cols: usize, rows: usize) -> Result<Self> {
+        Self::spawn_with_wake(cmd, cols, rows, Arc::new(|| {}))
+    }
+
+    pub fn spawn_with_wake(cmd: CommandBuilder, cols: usize, rows: usize, wake: Wake) -> Result<Self> {
         let size = Size { cols: cols.max(2), rows: rows.max(2) };
         let pair = native_pty_system().openpty(pty_size(size))?;
         let mut child = pair.slave.spawn_command(cmd)?;
@@ -166,12 +174,14 @@ impl Terminal {
                         Ok(n) => {
                             parser.advance(&mut *term.lock().unwrap(), &buf[..n]);
                             dirty.store(true, Ordering::Release);
+                            wake();
                         }
                     }
                 }
                 let _ = child.wait();
                 exited.store(true, Ordering::Release);
                 dirty.store(true, Ordering::Release);
+                wake();
             });
         }
 

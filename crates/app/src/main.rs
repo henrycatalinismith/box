@@ -11,6 +11,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
+
 use gpui::{
     App, Application, Bounds, ClipboardItem, ElementInputHandler, EntityInputHandler, UTF16Selection, Context, KeyBinding, Menu, MenuItem, SystemMenuType, actions, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
@@ -44,6 +46,8 @@ const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
 
 struct Workspace {
     focus: FocusHandle,
+    /// Given to every terminal so it can wake the update loop.
+    wake: terminal::Wake,
     sessions: Vec<Session>,
     active: Option<String>,
     collapsed: HashSet<String>,
@@ -68,10 +72,23 @@ struct Workspace {
 
 impl Workspace {
     fn new(cx: &mut Context<Self>) -> Self {
-        // Repaint when the visible terminal has new output.
+        // Wake when any terminal has news, instead of polling. Each read
+        // from a PTY sends a wake; they're drained in a batch per update.
+        let (wake_tx, mut wake_rx) = futures::channel::mpsc::unbounded::<()>();
+        let wake: terminal::Wake = Arc::new(move || {
+            let _ = wake_tx.unbounded_send(());
+        });
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let Ok(busy) = this.read_with(cx, |this, _| this.any_visible_busy()) else { break };
+                if busy {
+                    // Animate spinners while waiting.
+                    let timer = cx.background_executor().timer(SPINNER_INTERVAL);
+                    futures::future::select(wake_rx.next(), timer).await;
+                } else if wake_rx.next().await.is_none() {
+                    break;
+                }
+                while wake_rx.try_recv().is_ok() {}
                 let Ok(()) = this.update(cx, |this, cx| {
                     this.handle_exited_client(cx);
                     this.handle_ui_events(cx);
@@ -105,6 +122,7 @@ impl Workspace {
 
         Self {
             focus: cx.focus_handle(),
+            wake,
             sessions: vec![],
             active: None,
             collapsed: HashSet::new(),
@@ -139,6 +157,9 @@ impl Workspace {
             }
             Err(e) => self.error = Some(e.to_string()),
         }
+        // A tab may have become busy; the update loop needs to start
+        // animating its spinner.
+        (self.wake)();
         cx.notify();
     }
 
@@ -291,7 +312,7 @@ impl Workspace {
             if let Some(home) = std::env::var_os("HOME") {
                 cmd.cwd(home);
             }
-            match Terminal::spawn(cmd, 80, 24) {
+            match Terminal::spawn_with_wake(cmd, 80, 24, self.wake.clone()) {
                 Ok(t) => {
                     self.terminals.insert(name.to_string(), Arc::new(t));
                 }
