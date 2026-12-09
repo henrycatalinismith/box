@@ -38,13 +38,23 @@ struct Listener {
     /// Events for the UI thread. The listener runs on the PTY reader thread.
     ui_events: Arc<Mutex<Vec<UiEvent>>>,
     size: Arc<Mutex<Size>>,
+    color_requests: Arc<Mutex<Vec<ColorRequest>>>,
 }
+
+/// An OSC 4/10/11/12 colour query: the colour index and how to format
+/// the reply.
+type ColorRequest = (usize, Arc<dyn Fn(Rgb) -> String + Send + Sync>);
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         let reply = match event {
             Event::PtyWrite(s) => s,
-            Event::ColorRequest(index, format) => format(palette::default_color(index)),
+            // Answered after parsing, when the colours can be read (the
+            // listener runs while the terminal is locked).
+            Event::ColorRequest(index, format) => {
+                lock(&self.color_requests).push((index, format));
+                return;
+            }
             // CSI 14 t / 16 t / 18 t: text area size in pixels, cell size or
             // characters.
             Event::TextAreaSizeRequest(format) => {
@@ -227,14 +237,21 @@ impl Terminal {
         let mut reader = pair.master.try_clone_reader()?;
         let ui_events = Arc::new(Mutex::new(Vec::new()));
         let shared_size = Arc::new(Mutex::new(size));
-        let listener =
-            Listener { writer: writer.clone(), ui_events: ui_events.clone(), size: shared_size.clone() };
+        let color_requests: Arc<Mutex<Vec<ColorRequest>>> = Default::default();
+        let listener = Listener {
+            writer: writer.clone(),
+            ui_events: ui_events.clone(),
+            size: shared_size.clone(),
+            color_requests: color_requests.clone(),
+        };
         let term = Arc::new(Mutex::new(Term::new(Config::default(), &size, listener)));
         let dirty = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
 
         {
             let term = term.clone();
+            let replies = writer.clone();
+            let color_requests = color_requests.clone();
             let dirty = dirty.clone();
             let exited = exited.clone();
             thread::spawn(move || {
@@ -252,6 +269,7 @@ impl Terminal {
                             if parsed.is_err() {
                                 break;
                             }
+                            answer_color_requests(&term, &color_requests, &replies);
                             dirty.store(true, Ordering::Release);
                             wake();
                         }
@@ -508,6 +526,24 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
+/// Reply to queued colour queries with the terminal's current colours,
+/// including any the program changed with OSC 4/10/11/12.
+fn answer_color_requests(
+    term: &Mutex<Term<Listener>>,
+    requests: &Mutex<Vec<ColorRequest>>,
+    writer: &Writer,
+) {
+    let pending = std::mem::take(&mut *lock(requests));
+    if pending.is_empty() {
+        return;
+    }
+    let term = lock(term);
+    for (index, format) in pending {
+        let rgb = term.colors()[index].unwrap_or_else(|| palette::default_color(index));
+        let _ = writer.send(format(rgb).into_bytes());
+    }
+}
+
 /// `fg` two thirds of the way from `bg`, the usual rendering of SGR 2.
 fn dim(fg: Rgb8, bg: Rgb8) -> Rgb8 {
     let mix = |f: u8, b: u8| ((f as u16 * 2 + b as u16) / 3) as u8;
@@ -590,7 +626,12 @@ mod tests {
         let (writer, replies) = mpsc::channel();
         let size = Size { cols: 80, rows: 24, cell_width: 16, cell_height: 34 };
         let listener =
-            Listener { writer, ui_events: Default::default(), size: Arc::new(Mutex::new(size)) };
+            Listener {
+                writer,
+                ui_events: Default::default(),
+                size: Arc::new(Mutex::new(size)),
+                color_requests: Default::default(),
+            };
         // The same formatting alacritty uses for CSI 14 t.
         listener.send_event(Event::TextAreaSizeRequest(Arc::new(|ws: WindowSize| {
             format!(
@@ -680,6 +721,21 @@ mod tests {
         assert_eq!(s.fg, Rgb8 { r: 0, g: 0, b: 0 });
         assert_eq!(s.bg, Rgb8 { r: 170, g: 170, b: 170 });
         assert_eq!(dim(Rgb8 { r: 255, g: 0, b: 90 }, Rgb8 { r: 0, g: 0, b: 30 }), Rgb8 { r: 170, g: 0, b: 70 });
+    }
+
+    #[test]
+    fn colour_queries_see_changed_colours() {
+        // Set the background to #123456, query it, and show the reply.
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args([
+            "-c",
+            "stty raw -echo; printf '\\033]11;#123456\\007\\033]11;?\\007'; \
+             dd bs=1 count=24 2>/dev/null | tr '\\033\\007' EB; stty sane",
+        ]);
+        let term = Terminal::spawn(cmd, 80, 24).unwrap();
+        wait_for_exit(&term);
+        let screen = screen_text(&term);
+        assert!(screen.contains("E]11;rgb:1212/3434/5656"), "{screen:?}");
     }
 
     #[test]
