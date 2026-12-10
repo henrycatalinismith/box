@@ -2102,7 +2102,7 @@ impl Workspace {
                         SharedString::from(format!("tab-row-{}-{tab_id}", session.name)),
                         |s| s.visible(),
                     )
-                    .child(icon_button(format!("close-{}-{tab_id}", session.name), "×").on_click(
+                    .child(icon_button(format!("close-{}-{tab_id}", session.name), "×", "Close Tab", None).on_click(
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.close_tab(&name, tab_id, cx);
@@ -2170,7 +2170,7 @@ impl Workspace {
                                 .invisible()
                                 .group_hover(group, |s| s.visible())
                                 .child(
-                                    icon_button(format!("new-tab-{name}"), "+")
+                                    icon_button(format!("new-tab-{name}"), "+", "New Tab", None)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.new_tab(&new_tab_name, cx);
@@ -2180,6 +2180,8 @@ impl Workspace {
                                     icon_button(
                                         format!("collapse-{name}"),
                                         if collapsed { "›" } else { "⌄" },
+                                        if collapsed { "Expand" } else { "Collapse" },
+                                        None,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
@@ -2287,15 +2289,15 @@ impl Workspace {
             .pr_3()
             .gap_1p5()
             .child(
-                sidebar_header_button("sidebar-activity", eye_icon, self.activity_view, 15.0)
+                sidebar_header_button("sidebar-activity", eye_icon, if self.activity_view { "Hide Activity" } else { "Show Activity" }, CommandId::ToggleActivity, self.activity_view, 15.0)
                     .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::ToggleActivity, cx))),
             )
             .child(
-                sidebar_header_button("sidebar-palette", COMMAND_ICON, false, 12.0)
+                sidebar_header_button("sidebar-palette", COMMAND_ICON, "Command Palette", CommandId::CommandPalette, false, 12.0)
                     .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::CommandPalette, cx))),
             )
             .child(
-                sidebar_header_button("sidebar-new-tab", PLUS_ICON, false, 12.0)
+                sidebar_header_button("sidebar-new-tab", PLUS_ICON, "New Tab", CommandId::NewTab, false, 12.0)
                     .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::NewTab, cx))),
             );
 
@@ -2454,9 +2456,92 @@ fn nerd_badge(icon: &'static str, badge: procinfo::Badge) -> gpui::Div {
         .child(nerd_icon(icon))
 }
 
-fn icon_button(id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
+/// The hover label on icon buttons, with the command's keyboard shortcut.
+struct Tooltip {
+    label: SharedString,
+    shortcut: Option<String>,
+    /// From where gpui puts the tooltip (just below and right of the
+    /// mouse) to the point centred under the button.
+    offset: Point<Pixels>,
+}
+
+impl Render for Tooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = crate::config::theme();
+        // gpui places the tooltip's top-left corner at the mouse. This
+        // zero-width strip is moved to the button's bottom centre and the
+        // tooltip centred on it.
+        div().child(
+            div()
+                .absolute()
+                .left(self.offset.x)
+                .top(self.offset.y)
+                .w(px(0.0))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pl_2p5()
+                        .pr_1()
+                        .py_1()
+                        .rounded(px(8.0))
+                        .bg(rgb(theme.panel_bg))
+                        .border_1()
+                        .border_color(rgb(theme.panel_border))
+                        .text_color(rgb(theme.tab_text))
+                        .text_size(px(12.0))
+                        .when(self.shortcut.is_none(), |d| d.pr_2p5())
+                        .child(self.label.clone())
+                        .children(self.shortcut.clone().map(|s| {
+                            div()
+                                .px_1()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(rgb(theme.panel_border))
+                                .text_color(rgb(theme.muted_text))
+                                .text_size(px(11.0))
+                                .child(s)
+                        })),
+                ),
+        )
+    }
+}
+
+trait WithTooltip {
+    fn with_tooltip(self, label: impl Into<SharedString>, command: Option<CommandId>) -> Self;
+}
+
+impl WithTooltip for gpui::Stateful<gpui::Div> {
+    fn with_tooltip(self, label: impl Into<SharedString>, command: Option<CommandId>) -> Self {
+        let label = label.into();
+        let shortcut = command.and_then(|id| commands::COMMANDS.iter().find(|c| c.id == id)?.shortcut.map(|s| s.label()));
+        let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+        let measured = bounds.clone();
+        self.relative()
+            .child(
+                gpui::canvas(move |b, _, _| measured.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .tooltip(move |window, cx| {
+                let b = bounds.get();
+                let mouse = window.mouse_position();
+                let anchor = point(b.center().x, b.bottom() + px(6.0));
+                let offset = anchor - mouse - point(px(1.0), px(1.0));
+                let (label, shortcut) = (label.clone(), shortcut.clone());
+                cx.new(|_| Tooltip { label, shortcut, offset }).into()
+            })
+    }
+}
+
+fn icon_button(id: String, label: &'static str, tooltip: impl Into<SharedString>, command: Option<CommandId>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))
+        .with_tooltip(tooltip, command)
         .flex()
         .items_center()
         .justify_center()
@@ -2472,9 +2557,10 @@ const SPLIT_DOWN_ICON: &str = "\u{eb57}";
 const CLOSE_ICON: &str = "\u{ea76}";
 
 /// An `icon_button` showing a Nerd Font glyph.
-fn nerd_icon_button(id: String, icon: &'static str) -> gpui::Stateful<gpui::Div> {
+fn nerd_icon_button(id: String, icon: &'static str, tooltip: &'static str, command: Option<CommandId>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))
+        .with_tooltip(tooltip, command)
         .flex()
         .items_center()
         .justify_center()
@@ -2493,10 +2579,11 @@ const SIDEBAR_BUTTON_SIZE: f32 = 22.0;
 
 /// A button in the sidebar header. The line height matches the glyph size
 /// so the glyph sits at the button's true centre.
-fn sidebar_header_button(id: &'static str, icon: &'static str, active: bool, icon_size: f32) -> gpui::Stateful<gpui::Div> {
+fn sidebar_header_button(id: &'static str, icon: &'static str, tooltip: impl Into<SharedString>, command: CommandId, active: bool, icon_size: f32) -> gpui::Stateful<gpui::Div> {
     let theme = crate::config::theme();
     div()
         .id(id)
+        .with_tooltip(tooltip, Some(command))
         .flex()
         .items_center()
         .justify_center()
@@ -2512,10 +2599,11 @@ fn sidebar_header_button(id: &'static str, icon: &'static str, active: bool, ico
 
 /// The button that hides and shows the sidebar, next to the traffic
 /// lights: a window outline with a strip down its left side.
-fn sidebar_toggle_button() -> gpui::Stateful<gpui::Div> {
+fn sidebar_toggle_button(sidebar_visible: bool) -> gpui::Stateful<gpui::Div> {
     let (idle, hover) = (rgb(crate::config::theme().icon), rgb(crate::config::theme().icon_hover));
     div()
         .id("sidebar-toggle")
+        .with_tooltip(if sidebar_visible { "Hide Sidebar" } else { "Show Sidebar" }, Some(CommandId::ToggleSidebar))
         .group("sidebar-toggle")
         .flex()
         .items_center()
@@ -2604,17 +2692,17 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .child(
-                            nerd_icon_button("pane-split-right".into(), SPLIT_RIGHT_ICON)
+                            nerd_icon_button("pane-split-right".into(), SPLIT_RIGHT_ICON, "Split Right", Some(CommandId::SplitRight))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::SplitRight, cx))),
                         )
                         .child(
-                            nerd_icon_button("pane-split-down".into(), SPLIT_DOWN_ICON)
+                            nerd_icon_button("pane-split-down".into(), SPLIT_DOWN_ICON, "Split Down", Some(CommandId::SplitDown))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::SplitDown, cx))),
                         )
                         .child(
-                            nerd_icon_button("pane-close".into(), CLOSE_ICON)
+                            nerd_icon_button("pane-close".into(), CLOSE_ICON, "Close Pane", Some(CommandId::CloseTab))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::CloseTab, cx))),
                         ),
@@ -2751,7 +2839,7 @@ impl Workspace {
                                 d.invisible().group_hover(SharedString::from(format!("pane-box-{pane_id}")), |s| s.visible())
                             })
                             .child(
-                                nerd_icon_button(format!("pane-split-right-{pane_id}"), SPLIT_RIGHT_ICON)
+                                nerd_icon_button(format!("pane-split-right-{pane_id}"), SPLIT_RIGHT_ICON, "Split Right", pane.is_focused.then_some(CommandId::SplitRight))
                                     .flex_none()
                                     .size(title_height.min(px(20.0)))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2761,7 +2849,7 @@ impl Workspace {
                                     })),
                             )
                             .child(
-                                nerd_icon_button(format!("pane-split-down-{pane_id}"), SPLIT_DOWN_ICON)
+                                nerd_icon_button(format!("pane-split-down-{pane_id}"), SPLIT_DOWN_ICON, "Split Down", pane.is_focused.then_some(CommandId::SplitDown))
                                     .flex_none()
                                     .size(title_height.min(px(20.0)))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2771,7 +2859,7 @@ impl Workspace {
                                     })),
                             )
                             .child(
-                                nerd_icon_button(format!("pane-close-{pane_id}"), CLOSE_ICON)
+                                nerd_icon_button(format!("pane-close-{pane_id}"), CLOSE_ICON, "Close Pane", pane.is_focused.then_some(CommandId::CloseTab))
                                     .flex_none()
                                     .size(title_height.min(px(20.0)))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3199,7 +3287,7 @@ impl Render for Workspace {
                     }),
             )
             .child(
-                sidebar_toggle_button()
+                sidebar_toggle_button(self.sidebar_visible)
                     .absolute()
                     .left(px(SIDEBAR_TOGGLE_X))
                     .top(px(SIDEBAR_TOGGLE_Y))
