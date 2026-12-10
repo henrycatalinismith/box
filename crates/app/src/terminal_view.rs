@@ -300,7 +300,8 @@ fn paint_row(
         if style.bg != snap.default_bg {
             window.paint_quad(fill(Bounds::new(point(x, y), size(cw * width as f32, lh)), color(style.bg)));
         }
-        if text.trim().is_empty() {
+        // Blank text only needs painting for its underline or strikethrough.
+        if text.trim().is_empty() && style.underline == Underline::None && !style.strikeout {
             continue;
         }
         paint_text(text, width, &style, color(style.fg), point(x, y), cw, lh, window, cx);
