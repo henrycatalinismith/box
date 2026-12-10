@@ -399,11 +399,11 @@ fn write_config() -> Result<std::path::PathBuf> {
     let dir = std::path::Path::new(&home).join("Library/Application Support/box/zellij");
     std::fs::create_dir_all(&dir)?;
     let layout = dir.join("layout.kdl");
-    std::fs::write(&layout, LAYOUT)?;
+    write_if_changed(&layout, LAYOUT)?;
     let config = dir.join("config.kdl");
-    std::fs::write(
+    write_if_changed(
         &config,
-        format!(
+        &format!(
             "default_layout {:?}\n\
              default_mode \"locked\"\n\
              pane_frames true\n\
@@ -417,6 +417,19 @@ fn write_config() -> Result<std::path::PathBuf> {
         ),
     )?;
     Ok(config)
+}
+
+/// Running sessions reload their config when it changes, so leave the file
+/// alone when it's already right, and otherwise replace it in one step so
+/// it's never read half-written.
+fn write_if_changed(path: &std::path::Path, contents: &str) -> Result<()> {
+    if std::fs::read(path).is_ok_and(|old| old == contents.as_bytes()) {
+        return Ok(());
+    }
+    let tmp = path.with_extension("kdl.tmp");
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// Command that attaches a client to `session` (creating it if needed).

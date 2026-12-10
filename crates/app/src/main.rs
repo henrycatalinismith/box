@@ -285,14 +285,24 @@ impl Workspace {
         .detach();
 
         // Apply changes to the config file without a restart.
+        // The file is read on a background thread so a slow disk can't
+        // stall the UI.
         cx.spawn(async move |this, cx| {
-            let mut last = config::modified();
+            let mut last = cx.background_executor().spawn(async { config::modified() }).await;
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
-                let modified = config::modified();
-                if modified != last {
-                    last = modified;
-                    config::load();
+                let changed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let modified = config::modified();
+                        if modified != last {
+                            config::load();
+                        }
+                        modified
+                    })
+                    .await;
+                if changed != last {
+                    last = changed;
                     let Ok(()) = this.update(cx, |_, cx| cx.notify()) else { break };
                 }
             }
