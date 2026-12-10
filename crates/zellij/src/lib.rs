@@ -193,7 +193,10 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<String> {
 
 /// Run zellij, killing it if it hasn't finished within `timeout`.
 fn output(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output> {
-    let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+    use std::os::unix::process::CommandExt;
+    // In its own process group, so anything it starts is killed with it
+    // and can't keep the pipes (and the threads reading them) open.
+    let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             bail!("zellij isn't installed, or isn't on PATH")
@@ -220,7 +223,8 @@ fn output(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output> 
             break status;
         }
         if waited.is_err() || Instant::now() >= deadline {
-            let _ = child.kill();
+            // SAFETY: kill(2) with the child's process group id.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             let _ = child.wait();
             waited.context("failed to wait for zellij")?;
             bail!("zellij didn't respond within {}s", timeout.as_secs());

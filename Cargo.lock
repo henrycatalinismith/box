@@ -689,6 +689,7 @@ dependencies = [
  "futures",
  "gpui",
  "kdl",
+ "libc",
  "procinfo",
  "terminal",
  "zellij",
@@ -7254,6 +7255,7 @@ name = "zellij"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "serde",
  "serde_json",
 ]

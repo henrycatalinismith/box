@@ -64,7 +64,11 @@ fn between_markers(out: &str) -> Option<&str> {
 /// Stdout of `cmd`, or None if it fails or takes longer than `timeout`
 /// (a broken shell config shouldn't stop the app from starting).
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<String> {
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    use std::os::unix::process::CommandExt;
+    // In its own process group, so a timeout kills anything the shell
+    // started too, rather than leaving it running.
+    let mut child =
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn().ok()?;
     // Read while the shell runs, so a noisy profile can't fill the pipe
     // and block it.
     let mut stdout = child.stdout.take()?;
@@ -79,10 +83,9 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<String> {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() <= deadline => std::thread::sleep(Duration::from_millis(10)),
             _ => {
-                let _ = child.kill();
+                // SAFETY: kill(2) with the child's process group id.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 let _ = child.wait();
-                // The reader is left to finish on its own: something the
-                // shell started may still hold the pipe open.
                 return None;
             }
         }
