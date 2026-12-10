@@ -19,6 +19,7 @@ pub enum CommandId {
     RenameTab,
     RenamePane,
     ToggleSidebar,
+    ToggleActivity,
     CommandPalette,
     Settings,
 }
@@ -104,6 +105,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::RenamePane, name: "Rename Pane", shortcut: None },
     // Named for what it does now; see Command::name_when.
     Command { id: CommandId::ToggleSidebar, name: "Hide Sidebar", shortcut: Some(cmd("/")) },
+    Command { id: CommandId::ToggleActivity, name: "Toggle Activity View", shortcut: Some(cmd(".")) },
     Command { id: CommandId::CommandPalette, name: "Command Palette", shortcut: Some(cmd_shift("p")) },
     Command { id: CommandId::Settings, name: "Settings", shortcut: Some(cmd(",")) },
 ];
@@ -212,5 +214,6 @@ mod tests {
         assert_eq!(cmd_shift("right").label(), "⇧⌘→");
         assert_eq!(ctrl_shift("tab").label(), "⌃⇧⇥");
         assert_eq!(cmd("/").label(), "⌘/");
+        assert_eq!(cmd(".").label(), "⌘.");
     }
 }

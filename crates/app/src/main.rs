@@ -190,6 +190,8 @@ struct Workspace {
     /// Tab under the mouse. Tracked here because gpui's hover styles don't
     /// change text colour: text is laid out before hover state is known.
     hovered_tab: Option<(String, u64)>,
+    /// The sidebar lists agent tabs by activity instead of by session.
+    activity_view: bool,
     palette: Option<Palette>,
     settings: Option<settings::Settings>,
     context_menu: Option<ContextMenu>,
@@ -314,6 +316,7 @@ impl Workspace {
             resizing_sidebar: false,
             dragging_title: false,
             hovered_tab: None,
+            activity_view: false,
             palette: None,
             settings: None,
             context_menu: None,
@@ -990,6 +993,10 @@ impl Workspace {
             CommandId::NextTab => self.cycle_tab(true, cx),
             CommandId::PreviousTab => self.cycle_tab(false, cx),
             CommandId::CommandPalette => self.toggle_palette(cx),
+            CommandId::ToggleActivity => {
+                self.activity_view = !self.activity_view;
+                cx.notify();
+            }
             CommandId::Settings => self.toggle_settings(cx),
             CommandId::RenameSession => {
                 if let Some(session) = active {
@@ -1155,10 +1162,143 @@ impl Workspace {
         }
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tab_row(&self, session: &zellij::Session, tab: &zellij::Tab, show_session: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let name = session.name.clone();
+        let tab_id = tab.id;
+        let selected = self.active.as_deref() == Some(&session.name) && tab.active;
+        let look = tab_presentation(tab);
+        let hovered = self.hovered_tab.as_ref().is_some_and(|(s, id)| *s == session.name && *id == tab_id);
+        let busy = tab.is_busy();
+        div()
+            .id(SharedString::from(format!("tab-{}-{tab_id}", session.name)))
+            .relative()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(TAB_PADDING_X))
+            .py_1()
+            .map(|d| if show_session { d.py_1p5().rounded_xl() } else { d.rounded_full() })
+            .text_sm()
+            .text_color(rgb(if selected || hovered { crate::config::theme().tab_text_bright } else { crate::config::theme().tab_text }))
+            .when(selected, |d| d.bg(rgb(crate::config::theme().selected_tab_bg)))
+            .on_hover({
+                let key = (session.name.clone(), tab_id);
+                cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.hovered_tab = Some(key.clone());
+                    } else if this.hovered_tab.as_ref() == Some(&key) {
+                        this.hovered_tab = None;
+                    }
+                    cx.notify();
+                })
+            })
+            .group(SharedString::from(format!("tab-row-{}-{tab_id}", session.name)))
+            .child(div().flex_none().w(px(20.0)).child(look.icon))
+            .child(
+                div()
+                    .flex_1()
+                    .relative()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_1()
+                            .text_size(px(13.0))
+                            .child(look.name)
+                            .children(
+                                look.detail
+                                    .map(|d| div().text_xs().text_color(rgb(crate::config::theme().muted_text)).child(d)),
+                            ),
+                    )
+                    .when(show_session, |d| {
+                        d.child(
+                            div().text_xs().text_color(rgb(crate::config::theme().muted_text)).child(session.name.clone()),
+                        )
+                    })
+                    .child({
+                        let bg: Rgba = rgb(if selected { crate::config::theme().selected_tab_bg } else { crate::config::theme().window_bg });
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .flex()
+                            .child(div().w(px(TAB_FADE_WIDTH)).h_full().bg(linear_gradient(
+                                90.,
+                                linear_color_stop(Rgba { a: 0.0, ..bg }, 0.),
+                                linear_color_stop(bg, 1.),
+                            )))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .bg(bg)
+                                    .when(hovered || busy, |d| d.w(px(CLOSE_BUTTON_ROOM))),
+                            )
+                    }),
+            )
+            .when(busy && !hovered, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(px(TAB_PADDING_X))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(20.0))
+                                .text_color(rgb(crate::config::theme().accent))
+                                .child(SPINNER[self.spinner_frame % SPINNER.len()]),
+                        ),
+                )
+            })
+            .child({
+                let name = session.name.clone();
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(px(TAB_PADDING_X))
+                    .flex()
+                    .items_center()
+                    .invisible()
+                    .group_hover(
+                        SharedString::from(format!("tab-row-{}-{tab_id}", session.name)),
+                        |s| s.visible(),
+                    )
+                    .child(icon_button(format!("close-{}-{tab_id}", session.name), "×").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(&name, tab_id, cx);
+                        }),
+                    ))
+            })
+            .on_mouse_down(MouseButton::Right, {
+                let session = session.name.clone();
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.open_context_menu(
+                        e.position,
+                        vec![
+                            ("Rename Tab", MenuAction::RenameTab { session: session.clone(), tab_id }),
+                            ("Close Tab", MenuAction::CloseTab { session: session.clone(), tab_id }),
+                        ],
+                        cx,
+                    )
+                })
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.select_tab(&name, tab_id, cx)))
+    }
+    fn render_session_list(&self, cx: &mut Context<Self>) -> gpui::Div {
         let mut list = div().flex().flex_col().gap_0p5().p_2();
         for (i, session) in self.sessions.iter().enumerate() {
-            let is_active = self.active.as_deref() == Some(&session.name);
             let collapsed = self.collapsed.contains(&session.name);
             let name = session.name.clone();
             let toggle_name = session.name.clone();
@@ -1227,131 +1367,60 @@ impl Workspace {
                 continue;
             }
             for tab in &session.tabs {
-                let name = session.name.clone();
-                let tab_id = tab.id;
-                let selected = is_active && tab.active;
-                let look = tab_presentation(tab);
-                let hovered = self.hovered_tab.as_ref().is_some_and(|(s, id)| *s == session.name && *id == tab_id);
-                let busy = tab.is_busy();
-                list = list.child(
-                    div()
-                        .id(SharedString::from(format!("tab-{}-{tab_id}", session.name)))
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px(px(TAB_PADDING_X))
-                        .py_1()
-                        .rounded_full()
-                        .text_sm()
-                        .text_color(rgb(if selected || hovered { crate::config::theme().tab_text_bright } else { crate::config::theme().tab_text }))
-                        .when(selected, |d| d.bg(rgb(crate::config::theme().selected_tab_bg)))
-                        .on_hover({
-                            let key = (session.name.clone(), tab_id);
-                            cx.listener(move |this, hovered: &bool, _, cx| {
-                                if *hovered {
-                                    this.hovered_tab = Some(key.clone());
-                                } else if this.hovered_tab.as_ref() == Some(&key) {
-                                    this.hovered_tab = None;
-                                }
-                                cx.notify();
-                            })
-                        })
-                        .group(SharedString::from(format!("tab-row-{}-{tab_id}", session.name)))
-                        .child(div().flex_none().w(px(20.0)).child(look.icon))
-                        .child(
-                            div()
-                                .flex_1()
-                                .relative()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .flex()
-                                .items_baseline()
-                                .gap_1()
-                                .text_size(px(13.0))
-                                .child(look.name)
-                                .children(
-                                    look.detail.map(|d| div().text_xs().text_color(rgb(crate::config::theme().muted_text)).child(d)),
-                                )
-                                .child({
-                                    let bg: Rgba = rgb(if selected { crate::config::theme().selected_tab_bg } else { crate::config::theme().window_bg });
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .bottom_0()
-                                        .right_0()
-                                        .flex()
-                                        .child(div().w(px(TAB_FADE_WIDTH)).h_full().bg(linear_gradient(
-                                            90.,
-                                            linear_color_stop(Rgba { a: 0.0, ..bg }, 0.),
-                                            linear_color_stop(bg, 1.),
-                                        )))
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .bg(bg)
-                                                .when(hovered || busy, |d| d.w(px(CLOSE_BUTTON_ROOM))),
-                                        )
-                                }),
-                        )
-                        .when(busy && !hovered, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .right(px(TAB_PADDING_X))
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .size(px(20.0))
-                                            .text_color(rgb(crate::config::theme().accent))
-                                            .child(SPINNER[self.spinner_frame % SPINNER.len()]),
-                                    ),
-                            )
-                        })
-                        .child({
-                            let name = session.name.clone();
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right(px(TAB_PADDING_X))
-                                .flex()
-                                .items_center()
-                                .invisible()
-                                .group_hover(
-                                    SharedString::from(format!("tab-row-{}-{tab_id}", session.name)),
-                                    |s| s.visible(),
-                                )
-                                .child(icon_button(format!("close-{}-{tab_id}", session.name), "×").on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close_tab(&name, tab_id, cx);
-                                    }),
-                                ))
-                        })
-                        .on_mouse_down(MouseButton::Right, {
-                            let session = session.name.clone();
-                            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                this.open_context_menu(
-                                    e.position,
-                                    vec![
-                                        ("Rename Tab", MenuAction::RenameTab { session: session.clone(), tab_id }),
-                                        ("Close Tab", MenuAction::CloseTab { session: session.clone(), tab_id }),
-                                    ],
-                                    cx,
-                                )
-                            })
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| this.select_tab(&name, tab_id, cx))),
-                );
+                list = list.child(self.render_tab_row(session, tab, false, cx));
             }
         }
+        list
+    }
+
+    fn render_activity_list(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut list = div().flex().flex_col().gap_0p5().p_2();
+        let mut tabs: Vec<_> =
+            self.sessions.iter().flat_map(|s| s.tabs.iter().filter_map(move |t| Some((t.activity()?, s, t)))).collect();
+        tabs.sort_by_key(|(a, _, _)| *a);
+        if tabs.is_empty() {
+            return list.child(
+                div()
+                    .px(px(TAB_PADDING_X))
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgb(crate::config::theme().muted_text))
+                    .child("No agent activity"),
+            );
+        }
+        let mut current = None;
+        for (activity, session, tab) in tabs {
+            if current != Some(activity) {
+                let label = match activity {
+                    zellij::Activity::Blocked => "Blocked",
+                    zellij::Activity::Working => "Working",
+                    zellij::Activity::Done => "Done",
+                };
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(current.is_some(), |d| d.mt_2())
+                        .pl(px(TAB_PADDING_X))
+                        .py_1()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(crate::config::theme().muted_text))
+                        .child(label)
+                        .when(activity == zellij::Activity::Blocked, |d| {
+                            d.child(div().size(px(5.0)).rounded_full().bg(rgb(crate::config::theme().error)))
+                        }),
+                );
+                current = Some(activity);
+            }
+            list = list.child(self.render_tab_row(session, tab, true, cx));
+        }
+        list
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = if self.activity_view { self.render_activity_list(cx) } else { self.render_session_list(cx) };
         if let Some(err) = &self.error {
             list = list.child(div().p_2().text_xs().text_color(rgb(crate::config::theme().error)).child(err.clone()));
         }
@@ -1368,6 +1437,10 @@ impl Workspace {
             .justify_end()
             .px_2()
             .gap_1()
+            .child(
+                eye_button(self.activity_view)
+                    .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::ToggleActivity, cx))),
+            )
             .child(
                 icon_button("sidebar-palette".into(), "⌘")
                     .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::CommandPalette, cx))),
@@ -1492,6 +1565,42 @@ fn icon_button(id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
         .text_color(rgb(crate::config::theme().icon))
         .hover(|d| d.bg(rgb(crate::config::theme().button_hover_bg)).text_color(rgb(crate::config::theme().icon_hover)))
         .child(label)
+}
+
+/// The button that toggles the sidebar's activity view: an eye drawn as a
+/// lens outline around a pupil.
+fn eye_button(active: bool) -> gpui::Stateful<gpui::Div> {
+    let theme = crate::config::theme();
+    let (idle, hover) = (rgb(if active { theme.icon_hover } else { theme.icon }), rgb(theme.icon_hover));
+    div()
+        .id("sidebar-activity")
+        .group("sidebar-activity")
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(20.0))
+        .rounded_full()
+        .when(active, |d| d.bg(rgb(theme.button_hover_bg)))
+        .hover(|d| d.bg(rgb(theme.button_hover_bg)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(14.0))
+                .h(px(9.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(idle)
+                .group_hover("sidebar-activity", |d| d.border_color(hover))
+                .child(
+                    div()
+                        .size(px(4.0))
+                        .rounded_full()
+                        .bg(idle)
+                        .group_hover("sidebar-activity", |d| d.bg(hover)),
+                ),
+        )
 }
 
 /// The button that hides and shows the sidebar, next to the traffic

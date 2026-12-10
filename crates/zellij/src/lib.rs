@@ -75,7 +75,31 @@ fn is_busy_state(state: &str) -> bool {
     matches!(state, "Working" | "Busy")
 }
 
+fn is_blocked_state(state: &str) -> bool {
+    let state: String = state.chars().filter(|c| *c != '_').collect();
+    ["needsyou", "failed"].iter().any(|s| state.eq_ignore_ascii_case(s))
+}
+
+/// Where an agent tab stands, for the sidebar's activity view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Activity {
+    Blocked,
+    Working,
+    Done,
+}
+
 impl Pane {
+    /// Whether a program in this pane, such as an agent, reports its status.
+    pub fn is_agent(&self) -> bool {
+        !self.is_plugin && !self.program_status.is_empty()
+    }
+
+    /// Whether a program in this pane is waiting on the user, e.g. an
+    /// agent asking a question or one that failed.
+    pub fn is_blocked(&self) -> bool {
+        is_blocked_state(&self.attention.status) || self.program_status.iter().any(|p| is_blocked_state(&p.state))
+    }
+
     /// Whether a program in this pane (e.g. an agent) reports that it's working.
     pub fn is_busy(&self) -> bool {
         is_busy_state(&self.attention.status)
@@ -97,6 +121,24 @@ impl Pane {
 impl Tab {
     pub fn is_busy(&self) -> bool {
         self.panes.iter().any(|p| !p.is_plugin && p.is_busy())
+    }
+
+    /// The most urgent state of the tab's agent panes, or `None` when no
+    /// pane runs a program that reports its status.
+    pub fn activity(&self) -> Option<Activity> {
+        self.panes
+            .iter()
+            .filter(|p| p.is_agent())
+            .map(|p| {
+                if p.is_blocked() {
+                    Activity::Blocked
+                } else if p.is_busy() {
+                    Activity::Working
+                } else {
+                    Activity::Done
+                }
+            })
+            .min()
     }
 
     /// The compact bar along the bottom of the tab, from box's layout.
@@ -375,5 +417,23 @@ mod tests {
         // A user's own layout with its tab bar at the top is left alone.
         let top = tab(vec![pane(2, Some("compact-bar"), 0, 1), pane(0, None, 1, 49)]);
         assert_eq!(top.bottom_bar(), None);
+    }
+
+    fn agent(attention: &str, states: &[&str]) -> Pane {
+        let mut p = pane(0, None, 0, 50);
+        p.attention.status = attention.into();
+        p.program_status = states.iter().map(|s| ProgramStatus { state: (*s).into() }).collect();
+        p
+    }
+
+    #[test]
+    fn activity_ranks_agent_panes() {
+        assert_eq!(tab(vec![agent("NewOutput", &[])]).activity(), None);
+        assert_eq!(tab(vec![agent("Idle", &["Idle"])]).activity(), Some(Activity::Done));
+        assert_eq!(tab(vec![agent("Working", &["Working"])]).activity(), Some(Activity::Working));
+        assert_eq!(tab(vec![agent("NeedsYou", &["Idle"])]).activity(), Some(Activity::Blocked));
+        assert_eq!(tab(vec![agent("Idle", &["needs_you"])]).activity(), Some(Activity::Blocked));
+        let mixed = tab(vec![agent("Idle", &["Idle"]), agent("Working", &["Working"]), agent("Idle", &[])]);
+        assert_eq!(mixed.activity(), Some(Activity::Working));
     }
 }
