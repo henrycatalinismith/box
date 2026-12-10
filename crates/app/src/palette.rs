@@ -19,6 +19,8 @@ pub struct Palette {
     /// When set, the palette asks whether to close a session whose tabs
     /// still need attention.
     pub close_confirm: Option<CloseConfirm>,
+    /// Whether the whole query is selected, so typing replaces it.
+    pub all_selected: bool,
 }
 
 pub struct CloseConfirm {
@@ -58,7 +60,8 @@ pub enum Outcome {
 impl Palette {
     /// A rename prompt, starting with the current name.
     pub fn rename(target: RenameTarget, current: String) -> Self {
-        Self { query: current, rename: Some(target), sidebar_visible: true, ..Default::default() }
+        let all_selected = !current.is_empty();
+        Self { query: current, rename: Some(target), sidebar_visible: true, all_selected, ..Default::default() }
     }
 
     /// Asks before closing `session`, listing the tabs that need attention.
@@ -100,8 +103,11 @@ impl Palette {
     pub fn on_key_down(&mut self, event: &KeyDownEvent) -> Outcome {
         let ks = &event.keystroke;
         let m = &ks.modifiers;
+        let all_selected = std::mem::take(&mut self.all_selected);
         let results = self.results();
         match ks.key.as_str() {
+            "a" if m.platform && !m.control && !m.alt && !m.shift => self.all_selected = !self.query.is_empty(),
+            "backspace" if all_selected => self.set_query(String::new()),
             "escape" => return Outcome::Close,
             "enter" if self.rename.is_some() => {
                 let name = self.query.trim();
@@ -141,7 +147,7 @@ impl Palette {
                 if let Some(text) = &ks.key_char
                     && !text.chars().any(char::is_control)
                 {
-                    let q = format!("{}{text}", self.query);
+                    let q = if all_selected { text.clone() } else { format!("{}{text}", self.query) };
                     self.set_query(q);
                 }
             }
@@ -184,7 +190,12 @@ pub fn render(
             d.child(caret()).child(div().text_color(rgb(crate::config::theme().muted_text)).child(placeholder))
         })
         .when(!palette.query.is_empty(), |d| {
-            d.child(div().text_color(rgb(crate::config::theme().tab_text_bright)).child(palette.query.clone())).child(caret())
+            let text = div().text_color(rgb(crate::config::theme().tab_text_bright)).child(palette.query.clone());
+            if palette.all_selected {
+                d.child(text.bg(rgb(crate::config::theme().panel_selected_bg)))
+            } else {
+                d.child(text).child(caret())
+            }
         });
 
     let results = palette.results();
