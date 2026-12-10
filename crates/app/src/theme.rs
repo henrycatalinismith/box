@@ -35,6 +35,34 @@ pub struct Theme {
     pub panel_border: u32,
     pub panel_selected_bg: u32,
     pub panel_selected_muted: u32,
+    /// Coloured blobs behind sidebar tab icons.
+    pub badge_bg_red: u32,
+    pub badge_bg_orange: u32,
+    pub badge_bg_yellow: u32,
+    pub badge_bg_green: u32,
+    pub badge_bg_teal: u32,
+    pub badge_bg_blue: u32,
+    pub badge_bg_purple: u32,
+    pub badge_bg_pink: u32,
+    pub badge_bg_gray: u32,
+    pub badge_fg: u32,
+}
+
+impl Theme {
+    pub fn badge_bg(&self, badge: procinfo::Badge) -> u32 {
+        use procinfo::Badge::*;
+        match badge {
+            Red => self.badge_bg_red,
+            Orange => self.badge_bg_orange,
+            Yellow => self.badge_bg_yellow,
+            Green => self.badge_bg_green,
+            Teal => self.badge_bg_teal,
+            Blue => self.badge_bg_blue,
+            Purple => self.badge_bg_purple,
+            Pink => self.badge_bg_pink,
+            Gray => self.badge_bg_gray,
+        }
+    }
 }
 
 pub const BLACK: Theme = Theme {
@@ -66,6 +94,16 @@ pub const BLACK: Theme = Theme {
     panel_border: 0x34343a,
     panel_selected_bg: 0x2563eb,
     panel_selected_muted: 0xdbeafe,
+    badge_bg_red: 0xb04848,
+    badge_bg_orange: 0xb8662e,
+    badge_bg_yellow: 0xa88a2a,
+    badge_bg_green: 0x4f9a4f,
+    badge_bg_teal: 0x2f8f86,
+    badge_bg_blue: 0x3f6fb8,
+    badge_bg_purple: 0x7a58b0,
+    badge_bg_pink: 0xb0507e,
+    badge_bg_gray: 0x45454c,
+    badge_fg: 0xf4f4f5,
 };
 
 pub const DARKSTAR: Theme = Theme {
@@ -97,6 +135,16 @@ pub const DARKSTAR: Theme = Theme {
     panel_border: 0x204a56,
     panel_selected_bg: 0x163f4b,
     panel_selected_muted: 0xa9babf,
+    badge_bg_red: 0xb83a34,
+    badge_bg_orange: 0xb5602a,
+    badge_bg_yellow: 0x9f7903,
+    badge_bg_green: 0x5f7a0a,
+    badge_bg_teal: 0x088e85,
+    badge_bg_blue: 0x0d6fa8,
+    badge_bg_purple: 0x6f4fa8,
+    badge_bg_pink: 0xb03474,
+    badge_bg_gray: 0x2a434a,
+    badge_fg: 0xe8f4f7,
 };
 
 pub const THEMES: [&Theme; 2] = [&BLACK, &DARKSTAR];

@@ -62,6 +62,7 @@ const TITLE_START_WITHOUT_SIDEBAR: f32 = SIDEBAR_TOGGLE_X + SIDEBAR_TOGGLE_SIZE 
 const TAB_FADE_WIDTH: f32 = 12.0;
 /// Space kept clear for a tab's close button while the row is hovered.
 const CLOSE_BUTTON_ROOM: f32 = 24.0;
+const DIFF_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Gap between the pane box and the window edges.
 const PANE_INSET: f32 = 10.0;
 const PANE_RADIUS: f32 = 8.0;
@@ -304,6 +305,8 @@ struct Workspace {
     tab_drag: Option<TabDrag>,
     /// Tab rows sliding vertically: `(from, to, start)` offsets in pixels.
     tab_shifts: HashMap<(String, u64), (f32, f32, Instant)>,
+    /// Unstaged `(added, removed)` line counts for lazygit tabs, by cwd.
+    diff_stats: HashMap<String, (usize, usize)>,
 }
 
 /// Which way a divider between panes runs.
@@ -359,6 +362,7 @@ struct DraggedTab {
     session: String,
     tab_id: u64,
     icon: &'static str,
+    badge: procinfo::Badge,
     name: String,
     width: f32,
 }
@@ -379,7 +383,7 @@ impl Render for DraggedTab {
             .text_color(rgb(crate::config::theme().tab_text_bright))
             .overflow_hidden()
             .whitespace_nowrap()
-            .child(nerd_icon(self.icon).w(px(20.0)))
+            .child(nerd_badge(self.icon, self.badge))
             .child(self.name.clone())
     }
 }
@@ -461,6 +465,27 @@ impl Workspace {
         })
         .detach();
 
+        // Count unstaged changes in the repos lazygit tabs are open in.
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(dirs) = this.read_with(cx, |this, _| this.lazygit_dirs()) else { break };
+                let stats = cx
+                    .background_executor()
+                    .spawn(async move { dirs.into_iter().filter_map(|d| diff_stat(&d).map(|s| (d, s))).collect() })
+                    .await;
+                let Ok(()) = this.update(cx, |this, cx| {
+                    if this.diff_stats != stats {
+                        this.diff_stats = stats;
+                        cx.notify();
+                    }
+                }) else {
+                    break;
+                };
+                cx.background_executor().timer(DIFF_POLL_INTERVAL).await;
+            }
+        })
+        .detach();
+
         // Apply changes to the config file without a restart.
         // The file is read on a background thread so a slow disk can't
         // stall the UI.
@@ -534,6 +559,7 @@ impl Workspace {
             last_unfreeze: None,
             tab_drag: None,
             tab_shifts: HashMap::new(),
+            diff_stats: HashMap::new(),
         }
     }
 
@@ -605,6 +631,15 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Directories of every tab running lazygit, without duplicates.
+    fn lazygit_dirs(&self) -> Vec<String> {
+        let mut dirs: Vec<String> =
+            self.sessions.iter().flat_map(|s| &s.tabs).filter_map(lazygit_dir).map(str::to_string).collect();
+        dirs.sort();
+        dirs.dedup();
+        dirs
     }
 
     /// Working directory of the focused pane in a session's active tab. New
@@ -1875,6 +1910,10 @@ impl Workspace {
         let look = tab_presentation(tab);
         let hovered = self.hovered_tab.as_ref().is_some_and(|(s, id)| *s == session.name && *id == tab_id);
         let busy = tab.is_busy();
+        let diff = lazygit_dir(tab).and_then(|d| self.diff_stats.get(d).copied()).filter(|&(a, r)| a + r > 0);
+        // Rough width of "+123 -45" at 11px, so the name fades out before it.
+        let diff_room = diff.map(|(a, r)| 6.5 * (format!("+{a} -{r}").len() as f32) + 4.0);
+        let trailing_room = if hovered || busy { CLOSE_BUTTON_ROOM } else { 0.0 }.max(if hovered { 0.0 } else { diff_room.unwrap_or(0.0) });
         let shift = if show_session { 0.0 } else { self.tab_shift(&(session.name.clone(), tab_id)) };
         let lifted = !show_session
             && self.tab_drag.as_ref().is_some_and(|d| d.session == session.name && d.tab_id == tab_id);
@@ -1882,6 +1921,7 @@ impl Workspace {
             session: session.name.clone(),
             tab_id,
             icon: look.icon,
+            badge: look.badge,
             name: look.name.to_string(),
             width: self.sidebar_width - 16.0,
         });
@@ -1911,7 +1951,7 @@ impl Workspace {
                 })
             })
             .group(SharedString::from(format!("tab-row-{}-{tab_id}", session.name)))
-            .child(nerd_icon(look.icon).w(px(20.0)))
+            .child(nerd_badge(look.icon, look.badge))
             .child(
                 div()
                     .flex_1()
@@ -1954,11 +1994,11 @@ impl Workspace {
                                 div()
                                     .h_full()
                                     .bg(bg)
-                                    .when(hovered || busy, |d| d.w(px(CLOSE_BUTTON_ROOM))),
+                                    .when(trailing_room > 0.0, |d| d.w(px(trailing_room))),
                             )
                     }),
             )
-            .when(busy && !hovered, |d| {
+            .when(busy && !hovered && diff.is_none(), |d| {
                 d.child(
                     div()
                         .absolute()
@@ -1976,6 +2016,22 @@ impl Workspace {
                                 .text_color(rgb(crate::config::theme().accent))
                                 .child(SPINNER[self.spinner_frame % SPINNER.len()]),
                         ),
+                )
+            })
+            .when_some(diff.filter(|_| !hovered), |d, (added, removed)| {
+                let theme = crate::config::theme();
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(px(TAB_PADDING_X))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(11.0))
+                        .child(div().text_color(rgb(theme.terminal.ansi[10])).child(format!("+{added}")))
+                        .child(div().text_color(rgb(theme.terminal.ansi[9])).child(format!("-{removed}"))),
                 )
             })
             .child({
@@ -2279,10 +2335,38 @@ fn to_mouse_button(button: MouseButton) -> Option<mouse::Button> {
     }
 }
 
+/// The cwd of a tab whose focused pane is running lazygit.
+fn lazygit_dir(tab: &zellij::Tab) -> Option<&str> {
+    let pane = tab.focused_pane()?;
+    let program = procinfo::program(pane.pane_command.as_deref()?)?;
+    matches!(program.as_str(), "lazygit" | "lg").then_some(pane.pane_cwd.as_deref()?)
+}
+
+/// Unstaged `(added, removed)` lines in the repo at `dir`.
+fn diff_stat(dir: &str) -> Option<(usize, usize)> {
+    let out = std::process::Command::new("git").args(["-C", dir, "diff", "--numstat"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut total = (0, 0);
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut cols = line.split('\t');
+        // Binary files show "-" and are skipped.
+        total.0 += cols.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+        total.1 += cols.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+    }
+    Some(total)
+}
+
 fn tab_presentation(tab: &zellij::Tab) -> procinfo::Presentation {
     match tab.focused_pane() {
         Some(pane) => pane_presentation(pane),
-        None => procinfo::Presentation { icon: procinfo::DEFAULT_ICON, name: tab.name.clone(), detail: None },
+        None => procinfo::Presentation {
+            icon: procinfo::DEFAULT_ICON,
+            badge: procinfo::Badge::Gray,
+            name: tab.name.clone(),
+            detail: None,
+        },
     }
 }
 
@@ -2298,6 +2382,22 @@ fn pane_presentation(pane: &zellij::Pane) -> procinfo::Presentation {
 /// `m` glyph), so this uses the terminal font, which falls back to it.
 fn nerd_icon(icon: &'static str) -> gpui::Div {
     div().flex_none().font(terminal_view::terminal_font()).child(icon)
+}
+
+/// A Nerd Font glyph on a small rounded coloured square.
+fn nerd_badge(icon: &'static str, badge: procinfo::Badge) -> gpui::Div {
+    let theme = crate::config::theme();
+    div()
+        .flex_none()
+        .size(px(20.0))
+        .rounded(px(5.0))
+        .bg(rgb(theme.badge_bg(badge)))
+        .text_color(rgb(theme.badge_fg))
+        .text_size(px(12.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(nerd_icon(icon))
 }
 
 fn icon_button(id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
