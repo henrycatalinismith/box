@@ -18,7 +18,12 @@ const FALLBACK_FONTS: &[&str] = &["Symbols Nerd Font Mono", "Apple Color Emoji",
 /// The terminal's font, with its fallback chain.
 pub fn terminal_font() -> Font {
     let mut f = font(crate::config::get().font_family);
-    f.fallbacks = Some(FontFallbacks::from_fonts(FALLBACK_FONTS.iter().map(|s| s.to_string()).collect()));
+    static FALLBACKS: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
+    f.fallbacks = Some(
+        FALLBACKS
+            .get_or_init(|| FontFallbacks::from_fonts(FALLBACK_FONTS.iter().map(|s| s.to_string()).collect()))
+            .clone(),
+    );
     f
 }
 
@@ -37,15 +42,36 @@ pub fn cell_size(window: &Window) -> (Pixels, Pixels) {
     (width, px((size * LINE_HEIGHT).round()))
 }
 
-fn run_font(style: &Style) -> Font {
-    let mut f = terminal_font();
-    if style.bold {
-        f.weight = FontWeight::BOLD;
+/// The terminal's fonts and size, worked out once per frame rather than
+/// for every run of text.
+struct Fonts {
+    /// Indexed by `bold as usize * 2 + italic as usize`.
+    variants: [Font; 4],
+    size: Pixels,
+}
+
+impl Fonts {
+    fn current() -> Self {
+        let base = terminal_font();
+        let variant = |bold: bool, italic: bool| {
+            let mut f = base.clone();
+            if bold {
+                f.weight = FontWeight::BOLD;
+            }
+            if italic {
+                f.style = FontStyle::Italic;
+            }
+            f
+        };
+        Self {
+            variants: [variant(false, false), variant(false, true), variant(true, false), variant(true, true)],
+            size: px(crate::config::get().font_size),
+        }
     }
-    if style.italic {
-        f.style = FontStyle::Italic;
+
+    fn for_style(&self, style: &Style) -> Font {
+        self.variants[style.bold as usize * 2 + style.italic as usize].clone()
     }
-    f
 }
 
 /// Where the grid was last painted, for mapping mouse positions to cells.
@@ -77,13 +103,14 @@ fn paint_text(
     at: Point<Pixels>,
     cw: Pixels,
     lh: Pixels,
+    fonts: &Fonts,
     window: &mut Window,
     cx: &mut App,
 ) {
     let line_color = style.underline_color.map(color).unwrap_or(fg);
     let run = TextRun {
         len: text.len(),
-        font: run_font(style),
+        font: fonts.for_style(style),
         color: fg,
         background_color: None,
         // gpui draws single and wavy underlines; the others are drawn below.
@@ -99,7 +126,7 @@ fn paint_text(
     // next cell. Text with more characters than cells is a single cell with
     // combining marks (see the grid painter), so let it shape naturally.
     let force = (text.chars().count() <= cells).then_some(cw);
-    let line = window.text_system().shape_line(SharedString::from(text), px(crate::config::get().font_size), &[run], force);
+    let line = window.text_system().shape_line(SharedString::from(text), fonts.size, &[run], force);
     let _ = line.paint(at, lh, window, cx);
     paint_underline(style.underline, line_color, at, cw * cells as f32, lh, window);
 }
@@ -142,6 +169,7 @@ fn paint_cursor(
     origin: Point<Pixels>,
     cw: Pixels,
     lh: Pixels,
+    fonts: &Fonts,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -167,7 +195,7 @@ fn paint_cursor(
                     if let Some(marks) = &c.combining {
                         text.push_str(marks);
                     }
-                    paint_text(text, if wide { 2 } else { 1 }, &c.style, color(behind), pos, cw, lh, window, cx);
+                    paint_text(text, if wide { 2 } else { 1 }, &c.style, color(behind), pos, cw, lh, fonts, window, cx);
                 }
             }
         }
@@ -248,6 +276,7 @@ fn paint_row(
     y: Pixels,
     cw: Pixels,
     lh: Pixels,
+    fonts: &Fonts,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -304,7 +333,7 @@ fn paint_row(
         if text.trim().is_empty() && style.underline == Underline::None && !style.strikeout {
             continue;
         }
-        paint_text(text, width, &style, color(style.fg), point(x, y), cw, lh, window, cx);
+        paint_text(text, width, &style, color(style.fg), point(x, y), cw, lh, fonts, window, cx);
     }
 }
 
@@ -344,9 +373,9 @@ pub fn terminal_element(
                 cols: cols.max(2),
                 rows: rows.max(2),
             }));
-            (term.snapshot(), cw, lh)
+            (term.snapshot(), cw, lh, Fonts::current())
         },
-        move |bounds, (snap, cw, lh): (Snapshot, Pixels, Pixels), window, cx| {
+        move |bounds, (snap, cw, lh, fonts): (Snapshot, Pixels, Pixels, Fonts), window, cx| {
             let origin = bounds.origin;
             let visible_rows = snap.rows.saturating_sub(hidden_rows).min(bar_row.unwrap_or(usize::MAX));
             let whole = Region {
@@ -385,7 +414,7 @@ pub fn terminal_element(
                     let x = origin.x + region.offset_x;
                     for row in r.y..r.y + r.rows {
                         let y = region.cell_origin(origin, cw, lh, 0, row).y;
-                        paint_row(&snap, row, r.x..r.x + r.cols, x, y, cw, lh, window, cx);
+                        paint_row(&snap, row, r.x..r.x + r.cols, x, y, cw, lh, &fonts, window, cx);
                     }
                     if region.dim > 0.0 {
                         window.paint_quad(fill(region.bounds(origin, cw, lh), gpui::black().opacity(region.dim)));
@@ -400,7 +429,7 @@ pub fn terminal_element(
             {
                 let shifted = point(origin.x + region.offset_x, origin.y + region.offset_y);
                 clipped(region, window, &mut |window| {
-                    paint_cursor(&snap, cursor, focused, shifted, cw, lh, window, cx);
+                    paint_cursor(&snap, cursor, focused, shifted, cw, lh, &fonts, window, cx);
                 });
             }
         },
