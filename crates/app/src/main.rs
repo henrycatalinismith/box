@@ -174,6 +174,20 @@ fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
+/// How long tab rows take to slide aside during a drag.
+const TAB_SHIFT: Duration = Duration::from_millis(150);
+/// The space between tab rows, matching `gap_0p5`.
+const TAB_GAP: f32 = 2.0;
+
+/// Where the row at index `i` ends up when the tab at `from` moves to `to`.
+fn landing_index(i: usize, from: usize, to: usize) -> usize {
+    if i == from {
+        return to;
+    }
+    let j = if i < from { i } else { i - 1 };
+    if j < to { j } else { j + 1 }
+}
+
 struct Workspace {
     focus: FocusHandle,
     /// Given to every terminal so it can wake the update loop.
@@ -235,6 +249,50 @@ struct Workspace {
     freezes: u64,
     last_output: Instant,
     last_unfreeze: Option<Instant>,
+    /// The sidebar tab being dragged, if any.
+    tab_drag: Option<TabDrag>,
+    /// Tab rows sliding vertically: `(from, to, start)` offsets in pixels.
+    tab_shifts: HashMap<(String, u64), (f32, f32, Instant)>,
+}
+
+/// A sidebar tab drag in progress.
+struct TabDrag {
+    session: String,
+    tab_id: u64,
+    /// The index the tab would land at if dropped now.
+    target: usize,
+    /// Each row's unshifted top and height, as first seen during the drag.
+    rows: HashMap<u64, (f32, f32)>,
+}
+
+/// A sidebar tab being dragged to a new position.
+struct DraggedTab {
+    session: String,
+    tab_id: u64,
+    icon: &'static str,
+    name: String,
+    width: f32,
+}
+
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(self.width))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(TAB_PADDING_X))
+            .py_1()
+            .rounded_full()
+            .opacity(0.85)
+            .bg(rgb(crate::config::theme().selected_tab_bg))
+            .text_size(px(13.0))
+            .text_color(rgb(crate::config::theme().tab_text_bright))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(nerd_icon(self.icon).w(px(20.0)))
+            .child(self.name.clone())
+    }
 }
 
 /// A frame held on screen while zellij lays panes out again, so the
@@ -384,6 +442,8 @@ impl Workspace {
             freezes: 0,
             last_output: Instant::now(),
             last_unfreeze: None,
+            tab_drag: None,
+            tab_shifts: HashMap::new(),
         }
     }
 
@@ -936,6 +996,100 @@ impl Workspace {
             .detach();
     }
 
+    /// Move a tab from one index to another within its session.
+    fn move_tab(&mut self, session: &str, tab_id: u64, to: usize, cx: &mut Context<Self>) {
+        let Some(s) = self.sessions.iter_mut().find(|s| s.name == session) else { return };
+        let Some(from) = s.tabs.iter().position(|t| t.id == tab_id) else { return };
+        let to = to.min(s.tabs.len() - 1);
+        if from == to {
+            return;
+        }
+        self.edits += 1;
+        let tab = s.tabs.remove(from);
+        s.tabs.insert(to, tab);
+        cx.notify();
+        self.run_actions(session, zellij::move_tab_actions(tab_id, from, to), cx);
+    }
+
+    /// A tab row's current vertical offset, part way through any slide.
+    fn tab_shift(&self, key: &(String, u64)) -> f32 {
+        let Some(&(from, to, start)) = self.tab_shifts.get(key) else { return 0.0 };
+        let t = ease_out(start.elapsed().as_secs_f32() / TAB_SHIFT.as_secs_f32());
+        from + (to - from) * t
+    }
+
+    fn tab_shifting(&self) -> bool {
+        self.tab_shifts.values().any(|(_, _, start)| start.elapsed() < TAB_SHIFT)
+    }
+
+    /// Start a tab row sliding towards a new offset.
+    fn shift_tab(&mut self, key: (String, u64), to: f32) {
+        if self.tab_shifts.get(&key).map_or(0.0, |s| s.1) == to {
+            return;
+        }
+        let from = self.tab_shift(&key);
+        self.tab_shifts.insert(key, (from, to, Instant::now()));
+    }
+
+    /// Track the pointer over a session's tab rows while a tab is dragged,
+    /// sliding the other tabs aside to open a gap where it would land.
+    fn drag_tab_over(
+        &mut self,
+        dragged: (&str, u64),
+        row: u64,
+        bounds: Bounds<Pixels>,
+        y: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let (session, tab_id) = dragged;
+        if self.tab_drag.as_ref().is_none_or(|d| d.session != session || d.tab_id != tab_id) {
+            self.tab_drag =
+                Some(TabDrag { session: session.to_string(), tab_id, target: usize::MAX, rows: HashMap::new() });
+        }
+        let shift = self.tab_shift(&(session.to_string(), row));
+        let Some(drag) = self.tab_drag.as_mut() else { return };
+        let top = f32::from(bounds.origin.y) - shift;
+        drag.rows.entry(row).or_insert((top, f32::from(bounds.size.height)));
+        let y = f32::from(y);
+        let target = drag.rows.iter().filter(|(id, (top, h))| **id != drag.tab_id && top + h / 2.0 < y).count();
+        if target == drag.target {
+            return;
+        }
+        drag.target = target;
+        let Some(s) = self.sessions.iter().find(|s| s.name == session) else { return };
+        let Some(from) = s.tabs.iter().position(|t| t.id == drag.tab_id) else { return };
+        let pitch = drag.rows.get(&drag.tab_id).map_or(0.0, |r| r.1) + TAB_GAP;
+        let shifts: Vec<_> = s
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| ((session.to_string(), tab.id), (landing_index(i, from, target) as f32 - i as f32) * pitch))
+            .collect();
+        for (key, to) in shifts {
+            self.shift_tab(key, to);
+        }
+        cx.notify();
+    }
+
+    fn drop_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.tab_drag.take() else { return };
+        self.tab_shifts.retain(|(s, _), _| *s != drag.session);
+        if drag.target != usize::MAX {
+            self.move_tab(&drag.session, drag.tab_id, drag.target, cx);
+        }
+        cx.notify();
+    }
+
+    /// Slide everything back after a drag ends without a drop.
+    fn cancel_tab_drag(&mut self) {
+        let Some(drag) = self.tab_drag.take() else { return };
+        self.tab_shifts.remove(&(drag.session, drag.tab_id));
+        let keys: Vec<_> = self.tab_shifts.keys().cloned().collect();
+        for key in keys {
+            self.shift_tab(key, 0.0);
+        }
+    }
+
     fn toggle_collapsed(&mut self, session: &str, cx: &mut Context<Self>) {
         if !self.collapsed.remove(session) {
             self.collapsed.insert(session.to_string());
@@ -1336,9 +1490,21 @@ impl Workspace {
         let look = tab_presentation(tab);
         let hovered = self.hovered_tab.as_ref().is_some_and(|(s, id)| *s == session.name && *id == tab_id);
         let busy = tab.is_busy();
+        let shift = if show_session { 0.0 } else { self.tab_shift(&(session.name.clone(), tab_id)) };
+        let lifted = !show_session
+            && self.tab_drag.as_ref().is_some_and(|d| d.session == session.name && d.tab_id == tab_id);
+        let drag = (!show_session).then(|| DraggedTab {
+            session: session.name.clone(),
+            tab_id,
+            icon: look.icon,
+            name: look.name.to_string(),
+            width: self.sidebar_width - 16.0,
+        });
         div()
             .id(SharedString::from(format!("tab-{}-{tab_id}", session.name)))
             .relative()
+            .top(px(shift))
+            .when(lifted, |d| d.opacity(0.0))
             .flex()
             .items_center()
             .gap_2()
@@ -1460,6 +1626,19 @@ impl Workspace {
                         cx,
                     )
                 })
+            })
+            .when_some(drag, |row, drag| {
+                let session = session.name.clone();
+                row.on_drag(drag, |drag, _, _, cx| {
+                    cx.new(|_| DraggedTab { session: drag.session.clone(), name: drag.name.clone(), ..*drag })
+                })
+                .on_drag_move(cx.listener(move |this, e: &gpui::DragMoveEvent<DraggedTab>, _, cx| {
+                    let drag = e.drag(cx);
+                    if drag.session == session {
+                        let dragged = (drag.session.clone(), drag.tab_id);
+                        this.drag_tab_over((&dragged.0, dragged.1), tab_id, e.bounds, e.event.position.y, cx);
+                    }
+                }))
             })
             .on_click(cx.listener(move |this, _, _, cx| this.select_tab(&name, tab_id, cx)))
     }
@@ -1655,6 +1834,7 @@ impl Workspace {
                     .id("sidebar")
                     .flex_1()
                     .overflow_y_scroll()
+                    .on_drop(cx.listener(|this, _: &DraggedTab, _, cx| this.drop_tab(cx)))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, e: &MouseDownEvent, _, cx| {
@@ -2199,6 +2379,14 @@ impl Render for Workspace {
         window.set_window_title(&title);
         self.refresh_after_resize(cx);
         let openness = self.sidebar_openness();
+        if self.tab_drag.is_some() && !cx.has_active_drag() {
+            self.cancel_tab_drag();
+        }
+        if self.tab_shifting() {
+            window.request_animation_frame();
+        } else {
+            self.tab_shifts.retain(|_, (_, to, _)| *to != 0.0);
+        }
         let sliding = match self.sidebar_slide {
             Some((start, _)) if start.elapsed() < SIDEBAR_SLIDE => {
                 window.request_animation_frame();
@@ -2467,4 +2655,17 @@ fn main() {
         let _ = window;
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::landing_index;
+
+    #[test]
+    fn tabs_make_room_for_the_dragged_one() {
+        let order = |from, to| -> Vec<usize> { (0..4).map(|i| landing_index(i, from, to)).collect() };
+        assert_eq!(order(0, 2), vec![2, 0, 1, 3]);
+        assert_eq!(order(3, 1), vec![0, 2, 3, 1]);
+        assert_eq!(order(1, 1), vec![0, 1, 2, 3]);
+    }
 }

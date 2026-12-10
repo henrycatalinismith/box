@@ -371,6 +371,13 @@ pub fn go_to_tab(session: &str, tab_id: u64) -> Result<()> {
     action(session, &["go-to-tab-by-id", &tab_id.to_string()])
 }
 
+/// The `move-tab` actions that shift a tab `from` one index `to` another.
+pub fn move_tab_actions(tab_id: u64, from: usize, to: usize) -> Vec<Vec<String>> {
+    let direction = if to > from { "right" } else { "left" };
+    let step = vec!["move-tab".to_string(), "--tab-id".to_string(), tab_id.to_string(), direction.to_string()];
+    vec![step; from.abs_diff(to)]
+}
+
 /// Kill a session if it's running and delete it so it can't be resurrected.
 pub fn delete_session(session: &str) -> Result<()> {
     run_with_timeout(zellij().args(["delete-session", "--force", "--", session]), DELETE_TIMEOUT).map(|_| ())
@@ -469,6 +476,15 @@ pub fn attach_command(session: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_tab_steps_towards_target() {
+        let dirs = |from, to| -> Vec<String> { move_tab_actions(7, from, to).into_iter().map(|a| a[3].clone()).collect() };
+        assert_eq!(dirs(0, 2), vec!["right", "right"]);
+        assert_eq!(dirs(3, 1), vec!["left", "left"]);
+        assert!(dirs(1, 1).is_empty());
+        assert_eq!(move_tab_actions(7, 0, 1)[0], vec!["move-tab", "--tab-id", "7", "right"]);
+    }
 
     fn pane(id: u64, plugin: Option<&str>, y: usize, rows: usize) -> Pane {
         serde_json::from_value(serde_json::json!({
