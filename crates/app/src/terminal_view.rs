@@ -366,14 +366,16 @@ pub fn terminal_element(
                 }
             };
 
+            // Clip each region to its own bounds, so a wide character in a
+            // region's last column (or the cursor on one) can't spill over
+            // the pane's frame or into the next pane.
             let clipped = |region: &Region, window: &mut Window, paint: &mut dyn FnMut(&mut Window)| {
-                match region.clip {
-                    Some(clip) => {
-                        let mask = ContentMask { bounds: Bounds::new(origin + clip.origin, clip.size) };
-                        window.with_content_mask(Some(mask), |window| paint(window));
-                    }
-                    None => paint(window),
-                }
+                let own = region.bounds(origin, cw, lh);
+                let bounds = match region.clip {
+                    Some(clip) => own.intersect(&Bounds::new(origin + clip.origin, clip.size)),
+                    None => own,
+                };
+                window.with_content_mask(Some(ContentMask { bounds }), |window| paint(window));
             };
 
             for region in &regions {
