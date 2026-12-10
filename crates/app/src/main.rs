@@ -277,6 +277,9 @@ struct Workspace {
     /// Tabs whose current Done/Blocked state the user has looked at.
     /// Cleared when the tab goes back to working.
     seen: HashSet<(String, u64)>,
+    /// Agent tabs that worked and haven't been looked at since, so going
+    /// idle counts as done rather than just idle.
+    worked: HashSet<(String, u64)>,
     /// Window title set by the program in the visible terminal.
     title: Option<String>,
     /// Where the terminal grid was last painted.
@@ -546,6 +549,7 @@ impl Workspace {
             settings: None,
             context_menu: None,
             seen: HashSet::new(),
+            worked: HashSet::new(),
             title: None,
             term_geometry: Rc::new(Cell::new(None)),
             mouse_button: None,
@@ -665,10 +669,21 @@ impl Workspace {
         self.seen.retain(|(name, id)| {
             sessions.iter().filter(|s| &s.name == name).flat_map(|s| &s.tabs).any(|t| t.id == *id && finished(t))
         });
+        self.worked.retain(|(name, id)| {
+            sessions.iter().filter(|s| &s.name == name).flat_map(|s| &s.tabs).any(|t| t.id == *id)
+        });
+        for s in sessions {
+            for t in &s.tabs {
+                if t.activity() == Some(zellij::Activity::Working) {
+                    self.worked.insert((s.name.clone(), t.id));
+                }
+            }
+        }
         if let Some((session, tab)) = self.active_tab()
             && finished(tab)
         {
             let key = (session.to_string(), tab.id);
+            self.worked.remove(&key);
             self.seen.insert(key);
         }
     }
@@ -1964,10 +1979,28 @@ impl Workspace {
         let look = tab_presentation(tab);
         let hovered = self.hovered_tab.as_ref().is_some_and(|(s, id)| *s == session.name && *id == tab_id);
         let busy = tab.is_busy();
+        let theme = crate::config::theme();
+        let status: Option<(&'static str, u32)> = if busy {
+            Some((SPINNER[self.spinner_frame % SPINNER.len()], theme.accent))
+        } else {
+            match tab.activity() {
+                Some(zellij::Activity::Blocked) => Some(match tab.alert() {
+                    Some(zellij::Alert::Failed) => (FAILED_ICON, theme.error),
+                    Some(zellij::Alert::Permission) => (PERMISSION_ICON, theme.error),
+                    Some(zellij::Alert::Auth) => (AUTH_ICON, theme.error),
+                    Some(zellij::Alert::Question) => (QUESTION_ICON, theme.error),
+                    _ => (BLOCKED_ICON, theme.error),
+                }),
+                Some(zellij::Activity::Done) if self.worked.contains(&(session.name.clone(), tab_id)) => {
+                    Some((DONE_ICON, theme.terminal.ansi[10]))
+                }
+                _ => None,
+            }
+        };
         let diff = lazygit_dir(tab).and_then(|d| self.diff_stats.get(d).copied()).filter(|&(a, r)| a + r > 0);
         // Rough width of "+123 -45" at 11px, so the name fades out before it.
         let diff_room = diff.map(|(a, r)| 6.5 * (format!("+{a} -{r}").len() as f32) + 4.0);
-        let trailing_room = if hovered || busy { CLOSE_BUTTON_ROOM } else { 0.0 }.max(if hovered { 0.0 } else { diff_room.unwrap_or(0.0) });
+        let trailing_room = if hovered || status.is_some() { CLOSE_BUTTON_ROOM } else { 0.0 }.max(if hovered { 0.0 } else { diff_room.unwrap_or(0.0) });
         let shift = if show_session { 0.0 } else { self.tab_shift(&(session.name.clone(), tab_id)) };
         let lifted = !show_session
             && self.tab_drag.as_ref().is_some_and(|d| d.session == session.name && d.tab_id == tab_id);
@@ -2052,7 +2085,7 @@ impl Workspace {
                             )
                     }),
             )
-            .when(busy && !hovered && diff.is_none(), |d| {
+            .when_some(status.filter(|_| !hovered && diff.is_none()), |d, (glyph, color)| {
                 d.child(
                     div()
                         .absolute()
@@ -2067,8 +2100,8 @@ impl Workspace {
                                 .items_center()
                                 .justify_center()
                                 .size(px(20.0))
-                                .text_color(rgb(crate::config::theme().accent))
-                                .child(SPINNER[self.spinner_frame % SPINNER.len()]),
+                                .text_color(rgb(color))
+                                .map(|d| if SPINNER.contains(&glyph) { d.child(glyph) } else { d.child(nerd_icon(glyph)) }),
                         ),
                 )
             })
@@ -2571,6 +2604,12 @@ fn nerd_icon_button(id: String, icon: &'static str, tooltip: &'static str, comma
         .child(nerd_icon(icon))
 }
 
+const BLOCKED_ICON: &str = "\u{f46e}";
+const QUESTION_ICON: &str = "\u{eb32}";
+const FAILED_ICON: &str = "\u{e654}";
+const PERMISSION_ICON: &str = "\u{f49c}";
+const AUTH_ICON: &str = "\u{f088f}";
+const DONE_ICON: &str = "\u{f00c}";
 const EYE_ICON: &str = "\u{f0208}";
 const EYE_PLUS_ICON: &str = "\u{f086c}";
 const COMMAND_ICON: &str = "\u{f0633}";

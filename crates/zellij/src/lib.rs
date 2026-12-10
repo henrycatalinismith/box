@@ -72,6 +72,8 @@ pub struct Attention {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct ProgramStatus {
     pub state: String,
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 fn is_busy_state(state: &str) -> bool {
@@ -80,7 +82,21 @@ fn is_busy_state(state: &str) -> bool {
 
 fn is_blocked_state(state: &str) -> bool {
     let state: String = state.chars().filter(|c| *c != '_').collect();
-    ["needsyou", "failed"].iter().any(|s| state.eq_ignore_ascii_case(s))
+    ["needsyou", "blocked", "failed", "error"].iter().any(|s| state.eq_ignore_ascii_case(s))
+}
+
+fn is_failed_state(state: &str) -> bool {
+    ["failed", "error"].iter().any(|s| state.eq_ignore_ascii_case(s))
+}
+
+/// Why an agent is waiting on the user, most urgent first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Alert {
+    Failed,
+    Permission,
+    Auth,
+    Question,
+    Blocked,
 }
 
 /// Where an agent tab stands, for the sidebar's activity view.
@@ -101,6 +117,23 @@ impl Pane {
     /// agent asking a question or one that failed.
     pub fn is_blocked(&self) -> bool {
         is_blocked_state(&self.attention.status) || self.program_status.iter().any(|p| is_blocked_state(&p.state))
+    }
+
+    /// Why this pane is blocked, if it is.
+    pub fn alert(&self) -> Option<Alert> {
+        if !self.is_blocked() {
+            return None;
+        }
+        if is_failed_state(&self.attention.status) || self.program_status.iter().any(|p| is_failed_state(&p.state)) {
+            return Some(Alert::Failed);
+        }
+        let kind = self.program_status.iter().filter(|p| is_blocked_state(&p.state)).find_map(|p| p.kind.as_deref());
+        Some(match kind {
+            Some(k) if k.eq_ignore_ascii_case("permission") => Alert::Permission,
+            Some(k) if k.eq_ignore_ascii_case("auth") => Alert::Auth,
+            Some(k) if k.eq_ignore_ascii_case("question") => Alert::Question,
+            _ => Alert::Blocked,
+        })
     }
 
     /// Whether a program in this pane (e.g. an agent) reports that it's working.
@@ -142,6 +175,11 @@ impl Tab {
                 }
             })
             .min()
+    }
+
+    /// The most urgent reason one of the tab's agents is waiting on the user.
+    pub fn alert(&self) -> Option<Alert> {
+        self.panes.iter().filter(|p| p.is_agent()).filter_map(Pane::alert).min()
     }
 
     /// The compact bar along the bottom of the tab, from box's layout.
@@ -538,7 +576,7 @@ mod tests {
     fn agent(attention: &str, states: &[&str]) -> Pane {
         let mut p = pane(0, None, 0, 50);
         p.attention.status = attention.into();
-        p.program_status = states.iter().map(|s| ProgramStatus { state: (*s).into() }).collect();
+        p.program_status = states.iter().map(|s| ProgramStatus { state: (*s).into(), kind: None }).collect();
         p
     }
 
@@ -549,6 +587,11 @@ mod tests {
         assert_eq!(tab(vec![agent("Working", &["Working"])]).activity(), Some(Activity::Working));
         assert_eq!(tab(vec![agent("NeedsYou", &["Idle"])]).activity(), Some(Activity::Blocked));
         assert_eq!(tab(vec![agent("Idle", &["needs_you"])]).activity(), Some(Activity::Blocked));
+        assert_eq!(tab(vec![agent("Idle", &["Blocked"])]).activity(), Some(Activity::Blocked));
+        assert_eq!(tab(vec![agent("Idle", &["Error"])]).alert(), Some(Alert::Failed));
+        let mut question = agent("NeedsYou", &["Blocked"]);
+        question.program_status[0].kind = Some("Question".into());
+        assert_eq!(tab(vec![question]).alert(), Some(Alert::Question));
         let mixed = tab(vec![agent("Idle", &["Idle"]), agent("Working", &["Working"]), agent("Idle", &[])]);
         assert_eq!(mixed.activity(), Some(Activity::Working));
     }
