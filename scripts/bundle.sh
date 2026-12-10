@@ -15,6 +15,7 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -n 1)
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/box "$app/Contents/MacOS/box"
+cp assets/Box.icns "$app/Contents/Resources/Box.icns"
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -29,6 +30,8 @@ cat > "$app/Contents/Info.plist" <<EOF
     <string>se.catalinismith.box</string>
     <key>CFBundleExecutable</key>
     <string>box</string>
+    <key>CFBundleIconFile</key>
+    <string>Box</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
