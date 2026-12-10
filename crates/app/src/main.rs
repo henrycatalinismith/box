@@ -1002,10 +1002,10 @@ impl Workspace {
                 }
                 self.edits += 1;
                 cx.notify();
-                self.run_action(&session, vec!["rename-tab".into(), "--tab-id".into(), tab_id.to_string(), name], cx);
+                self.run_action(&session, vec!["rename-tab".into(), "--tab-id".into(), tab_id.to_string(), "--".into(), name], cx);
             }
             RenameTarget::Pane { session, pane_id } => {
-                self.run_action(&session, vec!["rename-pane".into(), "--pane-id".into(), pane_id, name], cx);
+                self.run_action(&session, vec!["rename-pane".into(), "--pane-id".into(), pane_id, "--".into(), name], cx);
             }
         }
     }

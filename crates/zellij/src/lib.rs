@@ -182,6 +182,12 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Killing a session can take a while.
 const DELETE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// `--session=<name>`, in one argument so a name starting with `-` isn't
+/// read as an option.
+fn session_flag(session: &str) -> String {
+    format!("--session={session}")
+}
+
 /// Like `output`, but fails unless zellij exits successfully.
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<String> {
     let out = output(cmd, timeout)?;
@@ -253,11 +259,7 @@ fn session_lines(timeout: Duration) -> Result<String> {
 pub fn list_sessions() -> Result<Vec<Session>> {
     let out = session_lines(QUERY_TIMEOUT)?;
     // Exited sessions are resurrectable but not running; skip them.
-    let names: Vec<String> = out
-        .lines()
-        .filter(|line| !line.contains("EXITED"))
-        .filter_map(|line| line.split_whitespace().next().map(str::to_string))
-        .collect();
+    let names = running_sessions(&out);
     // Each query is a separate zellij process talking to the server, so
     // query every session at once rather than one after another.
     Ok(std::thread::scope(|scope| {
@@ -276,6 +278,19 @@ pub fn list_sessions() -> Result<Vec<Session>> {
     }))
 }
 
+/// Names of the running sessions in `list-sessions` output. Exited
+/// sessions are listed with "(EXITED - attach to resurrect)" after the
+/// name; only look for that there, not in the name itself.
+fn running_sessions(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let name = words.next()?;
+            (!words.any(|w| w.starts_with("(EXITED"))).then(|| name.to_string())
+        })
+        .collect()
+}
+
 /// Names of every session, including exited ones that can be resurrected.
 pub fn session_names() -> Result<Vec<String>> {
     let out = session_lines(ACTION_TIMEOUT)?;
@@ -288,7 +303,7 @@ pub fn rename_session(session: &str, name: &str) -> Result<()> {
     if session_names()?.iter().any(|n| n == name) {
         bail!("a session named {name} already exists");
     }
-    action(session, &["rename-session", name])?;
+    action(session, &["rename-session", "--", name])?;
     if !session_names()?.iter().any(|n| n == name) {
         bail!("zellij couldn't rename {session} to {name}");
     }
@@ -300,7 +315,7 @@ pub fn list_tabs(session: &str) -> Result<Vec<Tab>> {
         let panes = scope.spawn(|| list_panes(session));
         let focused = scope.spawn(|| client_panes(session));
         let tabs = run_with_timeout(
-            zellij().args(["--session", session, "action", "list-tabs", "--json", "--state"]),
+            zellij().arg(session_flag(session)).args(["action", "list-tabs", "--json", "--state"]),
             QUERY_TIMEOUT,
         );
         let panes = panes.join().unwrap_or_else(|_| bail!("listing panes panicked"));
@@ -328,7 +343,7 @@ pub fn list_tabs(session: &str) -> Result<Vec<Tab>> {
 
 pub fn list_panes(session: &str) -> Result<Vec<Pane>> {
     let out = run_with_timeout(
-        zellij().args(["--session", session, "action", "list-panes", "--json", "--all"]),
+        zellij().arg(session_flag(session)).args(["action", "list-panes", "--json", "--all"]),
         QUERY_TIMEOUT,
     )?;
     Ok(serde_json::from_str(&out)?)
@@ -336,7 +351,7 @@ pub fn list_panes(session: &str) -> Result<Vec<Pane>> {
 
 /// The pane each attached client is on, as `(is_plugin, id)`.
 fn client_panes(session: &str) -> Result<Vec<(bool, u64)>> {
-    let out = run_with_timeout(zellij().args(["--session", session, "action", "list-clients"]), QUERY_TIMEOUT)?;
+    let out = run_with_timeout(zellij().arg(session_flag(session)).args(["action", "list-clients"]), QUERY_TIMEOUT)?;
     Ok(out
         .lines()
         .skip(1)
@@ -349,7 +364,7 @@ fn client_panes(session: &str) -> Result<Vec<(bool, u64)>> {
 }
 
 pub fn action(session: &str, args: &[&str]) -> Result<()> {
-    run_with_timeout(zellij().args(["--session", session, "action"]).args(args), ACTION_TIMEOUT).map(|_| ())
+    run_with_timeout(zellij().arg(session_flag(session)).arg("action").args(args), ACTION_TIMEOUT).map(|_| ())
 }
 
 pub fn go_to_tab(session: &str, tab_id: u64) -> Result<()> {
@@ -358,7 +373,7 @@ pub fn go_to_tab(session: &str, tab_id: u64) -> Result<()> {
 
 /// Kill a session if it's running and delete it so it can't be resurrected.
 pub fn delete_session(session: &str) -> Result<()> {
-    run_with_timeout(zellij().args(["delete-session", "--force", session]), DELETE_TIMEOUT).map(|_| ())
+    run_with_timeout(zellij().args(["delete-session", "--force", "--", session]), DELETE_TIMEOUT).map(|_| ())
 }
 
 /// Every tab gets a one-row compact bar along the bottom. box hides it
@@ -446,6 +461,7 @@ pub fn attach_command(session: &str) -> Result<Vec<String>> {
         config.to_string_lossy().into_owned(),
         "attach".into(),
         "--create".into(),
+        "--".into(),
         session.into(),
     ])
 }
@@ -493,5 +509,13 @@ mod tests {
         assert_eq!(tab(vec![agent("Idle", &["needs_you"])]).activity(), Some(Activity::Blocked));
         let mixed = tab(vec![agent("Idle", &["Idle"]), agent("Working", &["Working"]), agent("Idle", &[])]);
         assert_eq!(mixed.activity(), Some(Activity::Working));
+    }
+
+    #[test]
+    fn exited_sessions_are_skipped_by_status_not_name() {
+        let out = "work [Created 1h ago] (current)\n\
+                   EXITED-notes [Created 2h ago]\n\
+                   old [Created 3h ago] (EXITED - attach to resurrect)\n";
+        assert_eq!(running_sessions(out), ["work", "EXITED-notes"]);
     }
 }
