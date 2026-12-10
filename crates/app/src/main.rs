@@ -53,7 +53,7 @@ const TRAFFIC_LIGHTS_INSET: f32 = 8.0 + TAB_PADDING_X;
 /// them.
 const SIDEBAR_TOGGLE_X: f32 = 96.0;
 const SIDEBAR_TOGGLE_Y: f32 = 14.0;
-const SIDEBAR_TOGGLE_SIZE: f32 = 22.0;
+const SIDEBAR_TOGGLE_SIZE: f32 = 26.0;
 /// The sidebar header, whose buttons line up with the traffic lights.
 const SIDEBAR_HEADER_HEIGHT: f32 = 38.0;
 /// With the sidebar hidden, the top-left pane title starts this far from
@@ -62,7 +62,7 @@ const TITLE_START_WITHOUT_SIDEBAR: f32 = SIDEBAR_TOGGLE_X + SIDEBAR_TOGGLE_SIZE 
 /// Width of the fade over the end of long tab titles.
 const TAB_FADE_WIDTH: f32 = 12.0;
 /// Space kept clear for a tab's close button while the row is hovered.
-const CLOSE_BUTTON_ROOM: f32 = 24.0;
+const CLOSE_BUTTON_ROOM: f32 = 28.0;
 const DIFF_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Gap between the pane box and the window edges.
 const PANE_INSET: f32 = 10.0;
@@ -2543,7 +2543,7 @@ fn pane_presentation(pane: &zellij::Pane) -> procinfo::Presentation {
 /// A Nerd Font glyph. gpui won't load the symbols font by name (it has no
 /// `m` glyph), so this uses the terminal font, which falls back to it.
 fn nerd_icon(icon: &'static str) -> gpui::Div {
-    div().flex_none().font(terminal_view::terminal_font()).child(icon)
+    div().flex_none().font(terminal_view::terminal_font()).line_height(gpui::relative(1.0)).relative().top(px(-1.5)).child(icon)
 }
 
 /// A Nerd Font glyph on a small rounded coloured square.
@@ -2656,11 +2656,12 @@ fn icon_button(id: String, label: &'static str, tooltip: impl Into<SharedString>
         .flex()
         .items_center()
         .justify_center()
-        .size(px(20.0))
+        .size(px(24.0))
         .rounded_full()
         .text_color(rgb(crate::config::theme().icon))
+        .line_height(gpui::relative(1.0))
         .hover(|d| d.bg(rgb(crate::config::theme().button_hover_bg)).text_color(rgb(crate::config::theme().icon_hover)))
-        .child(label)
+        .child(div().relative().top(px(-1.5)).child(label))
 }
 
 const SPLIT_RIGHT_ICON: &str = "\u{eb56}";
@@ -2675,7 +2676,7 @@ fn nerd_icon_button(id: String, icon: &'static str, tooltip: &'static str, comma
         .flex()
         .items_center()
         .justify_center()
-        .size(px(20.0))
+        .size(px(24.0))
         .rounded_full()
         .text_color(rgb(crate::config::theme().icon))
         .hover(|d| d.bg(rgb(crate::config::theme().button_hover_bg)).text_color(rgb(crate::config::theme().icon_hover)))
@@ -2692,7 +2693,7 @@ const EYE_ICON: &str = "\u{f0208}";
 const EYE_PLUS_ICON: &str = "\u{f086c}";
 const COMMAND_ICON: &str = "\u{f0633}";
 const PLUS_ICON: &str = "\u{f0415}";
-const SIDEBAR_BUTTON_SIZE: f32 = 22.0;
+const SIDEBAR_BUTTON_SIZE: f32 = 26.0;
 
 /// A button in the sidebar header. The line height matches the glyph size
 /// so the glyph sits at the button's true centre.
@@ -3025,7 +3026,7 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_center()
-            .size(px(20.0))
+            .size(px(24.0))
             .text_xs()
             .rounded_full()
             .text_color(rgb(crate::config::theme().icon))
