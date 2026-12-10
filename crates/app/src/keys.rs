@@ -52,9 +52,11 @@ pub fn to_bytes(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         // understand, so apps like opencode can tell them from Enter.
         "enter" if m.shift || m.control => Some(format!("\x1b[13;{modifier_param}u").into_bytes()),
         "enter" => Some(if m.alt { b"\x1b\r".to_vec() } else { b"\r".to_vec() }),
-        "tab" if m.shift => Some(b"\x1b[Z".to_vec()),
+        "tab" if m.control => Some(format!("\x1b[9;{modifier_param}u").into_bytes()),
+        "tab" if m.shift => Some(if m.alt { b"\x1b\x1b[Z".to_vec() } else { b"\x1b[Z".to_vec() }),
+        "tab" if m.alt => Some(b"\x1b\t".to_vec()),
         "tab" => Some(b"\t".to_vec()),
-        "backspace" if m.control => Some(vec![0x08]),
+        "backspace" if m.control => Some(if m.alt { vec![0x1b, 0x08] } else { vec![0x08] }),
         "backspace" if m.alt => Some(b"\x1b\x7f".to_vec()),
         "backspace" => Some(vec![0x7f]),
         "escape" if m.alt => Some(b"\x1b\x1b".to_vec()),
@@ -160,6 +162,12 @@ mod tests {
         assert_eq!(bytes("shift-enter"), b"\x1b[13;2u");
         assert_eq!(bytes("ctrl-enter"), b"\x1b[13;5u");
         assert_eq!(bytes("alt-enter"), b"\x1b\r");
+        assert_eq!(bytes("tab"), b"\t");
+        assert_eq!(bytes("alt-tab"), b"\x1b\t");
+        assert_eq!(bytes("shift-tab"), b"\x1b[Z");
+        assert_eq!(bytes("alt-shift-tab"), b"\x1b\x1b[Z");
+        assert_eq!(bytes("ctrl-tab"), b"\x1b[9;5u");
+        assert_eq!(bytes("ctrl-alt-backspace"), b"\x1b\x08");
         assert_eq!(bytes("f1"), b"\x1bOP");
         assert_eq!(bytes("shift-f1"), b"\x1b[1;2P");
         assert_eq!(bytes("ctrl-f4"), b"\x1b[1;5S");
