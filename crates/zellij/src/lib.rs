@@ -338,7 +338,13 @@ pub fn session_names() -> Result<Vec<String>> {
 /// Rename a session. zellij only logs a failed rename, so check that the
 /// new name took effect.
 pub fn rename_session(session: &str, name: &str) -> Result<()> {
-    if session_names()?.iter().any(|n| n == name) {
+    if name.starts_with('-') {
+        bail!("session names can't start with -");
+    }
+    if let Some(line) = session_lines(ACTION_TIMEOUT)?.lines().find(|l| l.split_whitespace().next() == Some(name)) {
+        if line.contains("(EXITED") {
+            bail!("an exited session named {name} still exists; delete it to reuse the name");
+        }
         bail!("a session named {name} already exists");
     }
     action(session, &["rename-session", "--", name])?;
@@ -442,6 +448,24 @@ pub fn move_tab_actions(tab_id: u64, from: usize, to: usize) -> Vec<Vec<String>>
     vec![step; from.abs_diff(to)]
 }
 
+/// Delete a session if it has exited, so a session that ended on its own
+/// (e.g. its last tab was closed) doesn't linger as resurrectable. The
+/// client can exit before the server has finished shutting down, so give
+/// a running session a moment to exit; one that stays up is left alone.
+pub fn delete_if_exited(session: &str) -> Result<()> {
+    for _ in 0..20 {
+        let out = session_lines(ACTION_TIMEOUT)?;
+        if !running_sessions(&out).iter().any(|n| n == session) {
+            if out.lines().any(|l| l.split_whitespace().next() == Some(session)) {
+                delete_session(session)?;
+            }
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 /// Kill a session if it's running and delete it so it can't be resurrected.
 pub fn delete_session(session: &str) -> Result<()> {
     run_with_timeout(zellij().args(["delete-session", "--force", "--", session]), DELETE_TIMEOUT).map(|_| ())
@@ -524,7 +548,12 @@ fn write_if_changed(path: &std::path::Path, contents: &str) -> Result<()> {
 
 /// Command that attaches a client to `session` (creating it if needed).
 /// The layout only takes effect for new sessions; existing ones keep theirs.
+/// The name can't follow `--`: zellij reads anything after it as a command
+/// to run in the first pane.
 pub fn attach_command(session: &str) -> Result<Vec<String>> {
+    if session.starts_with('-') {
+        bail!("can't attach to {session}: session names starting with - can't be passed to zellij attach");
+    }
     let config = write_config()?;
     Ok(vec![
         "zellij".into(),
@@ -532,7 +561,6 @@ pub fn attach_command(session: &str) -> Result<Vec<String>> {
         config.to_string_lossy().into_owned(),
         "attach".into(),
         "--create".into(),
-        "--".into(),
         session.into(),
     ])
 }
@@ -540,6 +568,14 @@ pub fn attach_command(session: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_passes_session_name_positionally() {
+        let cmd = attach_command("fuzzy-harbor").unwrap();
+        assert_eq!(cmd[cmd.len() - 2..], ["--create", "fuzzy-harbor"]);
+        assert!(!cmd.contains(&"--".to_string()));
+        assert!(attach_command("-x").is_err());
+    }
 
     #[test]
     fn move_tab_steps_towards_target() {

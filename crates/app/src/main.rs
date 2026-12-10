@@ -69,6 +69,8 @@ const PANE_INSET: f32 = 10.0;
 const PANE_RADIUS: f32 = 8.0;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How long an error from a failed action stays in the sidebar.
+const ERROR_DURATION: Duration = Duration::from_secs(8);
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
 const RESIZE_REFRESH_DELAY: Duration = Duration::from_millis(150);
@@ -254,6 +256,9 @@ struct Workspace {
     active: Option<String>,
     collapsed: HashSet<String>,
     terminals: HashMap<String, Arc<Terminal>>,
+    /// Why the last session poll failed; cleared by the next one that works.
+    poll_error: Option<String>,
+    /// An action the user asked for failed. Shown for a while, then cleared.
     error: Option<String>,
     sidebar_width: f32,
     sidebar_visible: bool,
@@ -546,6 +551,7 @@ impl Workspace {
             active: None,
             collapsed: HashSet::new(),
             terminals: HashMap::new(),
+            poll_error: None,
             error: None,
             sidebar_width: window_state::load()
                 .and_then(|s| s.sidebar_width)
@@ -594,7 +600,7 @@ impl Workspace {
         }
         match result {
             Ok(mut sessions) => {
-                self.error = None;
+                self.poll_error = None;
                 self.pending_sessions.retain(|name| !sessions.iter().any(|s| &s.name == name));
                 // Keep the last tabs we saw for a session that couldn't be
                 // read this time, rather than showing it empty.
@@ -619,12 +625,28 @@ impl Workspace {
                 }
                 self.update_seen();
             }
-            Err(e) => self.error = Some(env::missing_zellij().unwrap_or_else(|| e.to_string())),
+            Err(e) => self.poll_error = Some(env::missing_zellij().unwrap_or_else(|| e.to_string())),
         }
         // A tab may have become busy; the update loop needs to start
         // animating its spinner.
         (self.wake)();
         cx.notify();
+    }
+
+    /// Show an error from something the user did, long enough to read.
+    fn show_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.error = Some(message.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ERROR_DURATION).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.error.as_ref() == Some(&message) {
+                    this.error = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Run a zellij action in the background, then refresh the sidebar.
@@ -1363,6 +1385,15 @@ impl Workspace {
         if let Some(next) = next {
             self.activate(&next, cx);
         }
+        // Zellij keeps a session whose last tab closed as resurrectable;
+        // closing it in box should get rid of it.
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { zellij::delete_if_exited(&name) }).await;
+            if let Err(e) = result {
+                let _ = this.update(cx, |this, cx| this.show_error(e.to_string(), cx));
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1402,7 +1433,7 @@ impl Workspace {
             let argv = match zellij::attach_command(name) {
                 Ok(argv) => argv,
                 Err(e) => {
-                    self.error = Some(format!("attach {name}: {e}"));
+                    self.show_error(format!("attach {name}: {e}"), cx);
                     self.pending_sessions.remove(name);
                     return;
                 }
@@ -1425,7 +1456,7 @@ impl Workspace {
                     self.terminals.insert(name.to_string(), Arc::new(t));
                 }
                 Err(e) => {
-                    self.error = Some(env::missing_zellij().unwrap_or_else(|| format!("attach {name}: {e}")));
+                    self.show_error(env::missing_zellij().unwrap_or_else(|| format!("attach {name}: {e}")), cx);
                     self.pending_sessions.remove(name);
                     return;
                 }
@@ -1676,8 +1707,7 @@ impl Workspace {
                     return;
                 }
                 if self.sessions.iter().any(|s| s.name == name) {
-                    self.error = Some(format!("There's already a session called {name:?}"));
-                    cx.notify();
+                    self.show_error(format!("There's already a session called {name:?}"), cx);
                     return;
                 }
                 self.move_session_state(&old, &name);
@@ -1698,7 +1728,7 @@ impl Workspace {
                         }
                         this.apply_sessions(sessions, started, cx);
                         if let Err(e) = renamed {
-                            this.error = Some(e.to_string());
+                            this.show_error(e.to_string(), cx);
                         }
                         cx.notify();
                     });
@@ -1773,7 +1803,10 @@ impl Workspace {
                     zellij::list_sessions()
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| this.apply_sessions(result, started, cx));
+            let _ = this.update(cx, |this, cx| match result {
+                Err(e) => this.show_error(e.to_string(), cx),
+                ok => this.apply_sessions(ok, started, cx),
+            });
         })
         .detach();
     }
@@ -2339,7 +2372,7 @@ impl Workspace {
         if let Some(err) = crate::config::error() {
             list = list.child(div().p_2().text_xs().text_color(rgb(crate::config::theme().error)).child(err));
         }
-        if let Some(err) = &self.error {
+        for err in self.poll_error.iter().chain(&self.error) {
             list = list.child(div().p_2().text_xs().text_color(rgb(crate::config::theme().error)).child(err.clone()));
         }
 
