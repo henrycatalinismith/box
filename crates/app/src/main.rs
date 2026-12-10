@@ -541,6 +541,7 @@ impl Workspace {
             return None;
         }
         let extra = self.title_extra();
+        let dim = self.unfocused_dim();
         Some(
             self.pane_levels()
                 .into_iter()
@@ -554,9 +555,17 @@ impl Workspace {
                     offset_x: px(0.0),
                     offset_y: extra * (level + 1) as f32,
                     clip: None,
+                    dim: if p.is_focused { 0.0 } else { dim },
                 })
                 .collect(),
         )
+    }
+
+    /// How much to darken unfocused panes: only in tabs with several
+    /// terminal panes.
+    fn unfocused_dim(&self) -> f32 {
+        let terminals = self.tiled_panes().iter().filter(|p| !p.is_plugin).count();
+        if terminals > 1 { crate::config::theme().unfocused_pane_dim } else { 0.0 }
     }
 
     /// Each framed pane's box, relative to the grid's origin. Boxes reach
@@ -1794,20 +1803,28 @@ impl Workspace {
                                 this.close_pane(Some(qualified.clone()), cx);
                             })),
                     );
+                let dim = if pane.is_focused { 0.0 } else { self.unfocused_dim() };
                 div()
                     .absolute()
                     .left(bounds.origin.x)
                     .top(bounds.origin.y)
                     .w(bounds.size.width)
                     .h(bounds.size.height)
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .bg(rgb(crate::config::theme().pane_bg))
-                    .rounded(px(PANE_CHROME_RADIUS))
-                    .border_1()
-                    .border_color(rgb(if pane.is_focused { crate::config::theme().focused_pane_border } else { crate::config::theme().pane_border }))
-                    .child(title)
+                    .child(
+                        div()
+                            .size_full()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .bg(rgb(crate::config::theme().pane_bg))
+                            .rounded(px(PANE_CHROME_RADIUS))
+                            .border_1()
+                            .border_color(rgb(if pane.is_focused { crate::config::theme().focused_pane_border } else { crate::config::theme().pane_border }))
+                            .child(title),
+                    )
+                    .when(dim > 0.0, |d| {
+                        d.child(div().absolute().inset_0().rounded(px(PANE_CHROME_RADIUS)).bg(gpui::black().opacity(dim)))
+                    })
                     .into_any_element()
             })
             .collect()

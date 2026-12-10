@@ -13,6 +13,9 @@ pub struct Theme {
     pub pane_bg: u32,
     pub pane_border: u32,
     pub focused_pane_border: u32,
+    /// How much to darken unfocused panes in tabs with several panes,
+    /// from 0 (not at all) to 1 (black).
+    pub unfocused_pane_dim: f32,
     /// Session names and secondary tab details.
     pub muted_text: u32,
     pub tab_text: u32,
@@ -46,6 +49,7 @@ pub const BLACK: Theme = Theme {
     pane_bg: 0x18181b,
     pane_border: 0x27272c,
     focused_pane_border: 0x3f3f46,
+    unfocused_pane_dim: 0.25,
     muted_text: 0x71717a,
     tab_text: 0xb4b8bd,
     tab_text_bright: 0xe6e8eb,
@@ -75,6 +79,7 @@ pub const DARKSTAR: Theme = Theme {
     pane_bg: 0x05181d,
     pane_border: 0x12292f,
     focused_pane_border: 0x204a56,
+    unfocused_pane_dim: 0.25,
     muted_text: 0x87979c,
     tab_text: 0xa9babf,
     tab_text_bright: 0xd4e5ea,

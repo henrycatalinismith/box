@@ -209,6 +209,8 @@ pub struct Region {
     /// Only paint inside these bounds, relative to the grid's origin: the
     /// pane's box while it's sliding.
     pub clip: Option<Bounds<Pixels>>,
+    /// Darken this region by this much (0 to 1): an unfocused pane.
+    pub dim: f32,
 }
 
 impl Region {
@@ -351,6 +353,7 @@ pub fn terminal_element(
                 offset_x: px(0.0),
                 offset_y: px(0.0),
                 clip: None,
+                dim: 0.0,
             };
             let regions = match regions.filter(|rs| {
                 rs.iter().all(|r| r.rect.x + r.rect.cols <= snap.cols && r.rect.y + r.rect.rows <= visible_rows)
@@ -380,6 +383,9 @@ pub fn terminal_element(
                     for row in r.y..r.y + r.rows {
                         let y = region.cell_origin(origin, cw, lh, 0, row).y;
                         paint_row(&snap, row, r.x..r.x + r.cols, x, y, cw, lh, window, cx);
+                    }
+                    if region.dim > 0.0 {
+                        window.paint_quad(fill(region.bounds(origin, cw, lh), gpui::black().opacity(region.dim)));
                     }
                 });
             }

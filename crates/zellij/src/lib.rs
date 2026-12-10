@@ -279,14 +279,25 @@ pub fn rename_session(session: &str, name: &str) -> Result<()> {
 }
 
 pub fn list_tabs(session: &str) -> Result<Vec<Tab>> {
-    let (tabs, panes) = std::thread::scope(|scope| {
+    let (tabs, mut panes, focused) = std::thread::scope(|scope| {
         let panes = scope.spawn(|| list_panes(session).unwrap_or_default());
+        let focused = scope.spawn(|| client_panes(session).unwrap_or_default());
         let tabs = run_with_timeout(
             zellij().args(["--session", session, "action", "list-tabs", "--json", "--state"]),
             QUERY_TIMEOUT,
         );
-        (tabs, panes.join().unwrap_or_default())
+        (tabs, panes.join().unwrap_or_default(), focused.join().unwrap_or_default())
     });
+    // Zellij can leave `is_focused` set on a pane after focus moves away
+    // from it, so trust the panes its clients are on in their tabs.
+    for (is_plugin, id) in &focused {
+        let Some(tab_id) = panes.iter().find(|p| p.id == *id && p.is_plugin == *is_plugin).map(|p| p.tab_id) else {
+            continue;
+        };
+        for p in panes.iter_mut().filter(|p| p.tab_id == tab_id && !p.is_floating) {
+            p.is_focused = focused.contains(&(p.is_plugin, p.id));
+        }
+    }
     let mut tabs: Vec<Tab> = serde_json::from_str(&tabs?)?;
     tabs.sort_by_key(|t| t.position);
     for tab in &mut tabs {
@@ -301,6 +312,20 @@ pub fn list_panes(session: &str) -> Result<Vec<Pane>> {
         QUERY_TIMEOUT,
     )?;
     Ok(serde_json::from_str(&out)?)
+}
+
+/// The pane each attached client is on, as `(is_plugin, id)`.
+fn client_panes(session: &str) -> Result<Vec<(bool, u64)>> {
+    let out = run_with_timeout(zellij().args(["--session", session, "action", "list-clients"]), QUERY_TIMEOUT)?;
+    Ok(out
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let pane = line.split_whitespace().nth(1)?;
+            let (kind, id) = pane.rsplit_once('_')?;
+            Some((kind == "plugin", id.parse().ok()?))
+        })
+        .collect())
 }
 
 pub fn action(session: &str, args: &[&str]) -> Result<()> {
