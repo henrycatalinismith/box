@@ -9,6 +9,9 @@ use serde::Deserialize;
 pub struct Session {
     pub name: String,
     pub tabs: Vec<Tab>,
+    /// Its tabs couldn't be read this time (e.g. the server didn't answer
+    /// in time), so `tabs` is empty rather than accurate.
+    pub stale: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -256,12 +259,15 @@ pub fn list_sessions() -> Result<Vec<Session>> {
     Ok(std::thread::scope(|scope| {
         let handles: Vec<_> = names
             .iter()
-            .map(|name| scope.spawn(move || list_tabs(name).unwrap_or_default()))
+            .map(|name| scope.spawn(move || list_tabs(name)))
             .collect();
         names
             .iter()
             .zip(handles)
-            .map(|(name, handle)| Session { name: name.clone(), tabs: handle.join().unwrap_or_default() })
+            .map(|(name, handle)| {
+                let tabs = handle.join().ok().and_then(Result::ok);
+                Session { name: name.clone(), stale: tabs.is_none(), tabs: tabs.unwrap_or_default() }
+            })
             .collect()
     }))
 }
@@ -286,15 +292,18 @@ pub fn rename_session(session: &str, name: &str) -> Result<()> {
 }
 
 pub fn list_tabs(session: &str) -> Result<Vec<Tab>> {
-    let (tabs, mut panes, focused) = std::thread::scope(|scope| {
-        let panes = scope.spawn(|| list_panes(session).unwrap_or_default());
-        let focused = scope.spawn(|| client_panes(session).unwrap_or_default());
+    let (tabs, panes, focused) = std::thread::scope(|scope| {
+        let panes = scope.spawn(|| list_panes(session));
+        let focused = scope.spawn(|| client_panes(session));
         let tabs = run_with_timeout(
             zellij().args(["--session", session, "action", "list-tabs", "--json", "--state"]),
             QUERY_TIMEOUT,
         );
-        (tabs, panes.join().unwrap_or_default(), focused.join().unwrap_or_default())
+        let panes = panes.join().unwrap_or_else(|_| bail!("listing panes panicked"));
+        let focused = focused.join().unwrap_or_else(|_| bail!("listing clients panicked"));
+        (tabs, panes, focused)
     });
+    let (mut panes, focused) = (panes?, focused?);
     // Zellij can leave `is_focused` set on a pane after focus moves away
     // from it, so trust the panes its clients are on in their tabs.
     for (is_plugin, id) in &focused {

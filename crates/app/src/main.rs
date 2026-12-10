@@ -353,8 +353,15 @@ impl Workspace {
             Ok(mut sessions) => {
                 self.error = None;
                 self.pending_sessions.retain(|name| !sessions.iter().any(|s| &s.name == name));
+                // Keep the last tabs we saw for a session that couldn't be
+                // read this time, rather than showing it empty.
+                for session in sessions.iter_mut().filter(|s| s.stale) {
+                    if let Some(old) = self.sessions.iter().find(|s| s.name == session.name) {
+                        session.tabs = old.tabs.clone();
+                    }
+                }
                 for name in &self.pending_sessions {
-                    sessions.push(Session { name: name.clone(), tabs: vec![] });
+                    sessions.push(Session { name: name.clone(), tabs: vec![], stale: false });
                 }
                 // zellij's listing order isn't stable, so keep sessions in the
                 // order we first saw them and append new ones at the end.
@@ -993,7 +1000,7 @@ impl Workspace {
     /// Start a new session with a generated name and switch to it.
     fn new_session(&mut self, cx: &mut Context<Self>) {
         let name = new_session_name(|n| self.sessions.iter().any(|s| s.name == n));
-        self.sessions.push(Session { name: name.clone(), tabs: vec![] });
+        self.sessions.push(Session { name: name.clone(), tabs: vec![], stale: false });
         self.pending_sessions.insert(name.clone());
         self.edits += 1;
         self.activate(&name, cx);
