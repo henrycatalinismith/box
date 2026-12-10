@@ -546,23 +546,77 @@ fn write_if_changed(path: &std::path::Path, contents: &str) -> Result<()> {
     Ok(())
 }
 
+/// A layout the user keeps in ~/.config/box/layouts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserLayout {
+    /// The file name without `.kdl`.
+    pub name: String,
+    pub path: std::path::PathBuf,
+}
+
+/// The layouts in ~/.config/box/layouts, sorted by name. Files that don't
+/// parse as KDL or have no top-level `layout` node are skipped.
+pub fn user_layouts() -> Vec<UserLayout> {
+    let Some(home) = std::env::var_os("HOME") else { return vec![] };
+    layouts_in(&std::path::Path::new(&home).join(".config/box/layouts"))
+}
+
+fn layouts_in(dir: &std::path::Path) -> Vec<UserLayout> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+    let mut layouts: Vec<_> = entries
+        .filter_map(|e| {
+            let path = e.ok()?.path();
+            if path.extension()? != "kdl" {
+                return None;
+            }
+            with_tab_bar(&std::fs::read_to_string(&path).ok()?)?;
+            Some(UserLayout { name: path.file_stem()?.to_string_lossy().into_owned(), path })
+        })
+        .collect();
+    layouts.sort_by(|a, b| a.name.cmp(&b.name));
+    layouts
+}
+
+/// `source` with box's tab template added, so its tabs get the compact bar
+/// other clients need. A layout that sets its own template is left alone.
+/// None if it isn't a valid layout.
+fn with_tab_bar(source: &str) -> Option<String> {
+    let mut doc: kdl::KdlDocument = source.parse().ok()?;
+    let layout = doc.get_mut("layout")?;
+    let children = layout.ensure_children();
+    if children.get("default_tab_template").is_none() {
+        let ours: kdl::KdlDocument = LAYOUT.parse().ok()?;
+        let template = ours.get("layout")?.children()?.get("default_tab_template")?.clone();
+        children.nodes_mut().insert(0, template);
+    }
+    Some(doc.to_string())
+}
+
 /// Command that attaches a client to `session` (creating it if needed).
 /// The layout only takes effect for new sessions; existing ones keep theirs.
+/// With `layout`, a new session is started from that file instead.
 /// The name can't follow `--`: zellij reads anything after it as a command
 /// to run in the first pane.
-pub fn attach_command(session: &str) -> Result<Vec<String>> {
+pub fn attach_command(session: &str, layout: Option<&std::path::Path>) -> Result<Vec<String>> {
     if session.starts_with('-') {
         bail!("can't attach to {session}: session names starting with - can't be passed to zellij attach");
     }
     let config = write_config()?;
-    Ok(vec![
-        "zellij".into(),
-        "--config".into(),
-        config.to_string_lossy().into_owned(),
-        "attach".into(),
-        "--create".into(),
-        session.into(),
-    ])
+    let mut argv = vec!["zellij".into(), "--config".into(), config.to_string_lossy().into_owned()];
+    match layout {
+        Some(path) => {
+            let source = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+            let kdl = with_tab_bar(&source).with_context(|| format!("{} isn't a valid layout", path.display()))?;
+            let dir = config.with_file_name("layouts");
+            std::fs::create_dir_all(&dir)?;
+            let file = dir.join(format!("{session}.kdl"));
+            write_if_changed(&file, &kdl)?;
+            argv.extend(["--session".into(), session.into(), "--new-session-with-layout".into()]);
+            argv.push(file.to_string_lossy().into_owned());
+        }
+        None => argv.extend(["attach".into(), "--create".into(), session.into()]),
+    }
+    Ok(argv)
 }
 
 #[cfg(test)]
@@ -571,10 +625,38 @@ mod tests {
 
     #[test]
     fn attach_passes_session_name_positionally() {
-        let cmd = attach_command("fuzzy-harbor").unwrap();
+        let cmd = attach_command("fuzzy-harbor", None).unwrap();
         assert_eq!(cmd[cmd.len() - 2..], ["--create", "fuzzy-harbor"]);
         assert!(!cmd.contains(&"--".to_string()));
-        assert!(attach_command("-x").is_err());
+        assert!(attach_command("-x", None).is_err());
+    }
+
+    #[test]
+    fn tab_bar_is_added_to_user_layouts() {
+        let out = with_tab_bar("layout {\n    tab name=\"a\" focus=true {\n        pane\n    }\n}\n").unwrap();
+        assert!(out.contains("compact-bar"));
+        assert!(out.contains("tab name=\"a\" focus=true"));
+        let doc: kdl::KdlDocument = out.parse().unwrap();
+        let first = &doc.get("layout").unwrap().children().unwrap().nodes()[0];
+        assert_eq!(first.name().value(), "default_tab_template");
+
+        let own = "layout {\n    default_tab_template {\n        children\n    }\n}\n";
+        assert_eq!(with_tab_bar(own).unwrap(), own);
+        assert!(with_tab_bar("tab {\n}\n").is_none());
+        assert!(with_tab_bar("layout {").is_none());
+    }
+
+    #[test]
+    fn user_layouts_skip_invalid_files() {
+        let dir = std::env::temp_dir().join(format!("box-layouts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b.kdl"), "layout {\n}\n").unwrap();
+        std::fs::write(dir.join("a.kdl"), "layout {\n    tab\n}\n").unwrap();
+        std::fs::write(dir.join("broken.kdl"), "layout {").unwrap();
+        std::fs::write(dir.join("notes.txt"), "layout {\n}\n").unwrap();
+        let names: Vec<_> = layouts_in(&dir).into_iter().map(|l| l.name).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names, ["a", "b"]);
     }
 
     #[test]

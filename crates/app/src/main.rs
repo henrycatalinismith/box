@@ -253,6 +253,8 @@ struct Workspace {
     edits: u64,
     /// Sessions the app has started that zellij may not list yet.
     pending_sessions: HashSet<String>,
+    /// Layout files for pending sessions, used when they're first attached.
+    pending_layouts: HashMap<String, std::path::PathBuf>,
     active: Option<String>,
     collapsed: HashSet<String>,
     terminals: HashMap<String, Arc<Terminal>>,
@@ -548,6 +550,7 @@ impl Workspace {
             sessions: vec![],
             edits: 0,
             pending_sessions: HashSet::new(),
+            pending_layouts: HashMap::new(),
             active: None,
             collapsed: HashSet::new(),
             terminals: HashMap::new(),
@@ -1430,7 +1433,8 @@ impl Workspace {
     fn activate(&mut self, name: &str, cx: &mut Context<Self>) {
         let dead = self.terminals.get(name).is_some_and(|t| t.has_exited());
         if dead || !self.terminals.contains_key(name) {
-            let argv = match zellij::attach_command(name) {
+            let layout = self.pending_layouts.remove(name);
+            let argv = match zellij::attach_command(name, layout.as_deref()) {
                 Ok(argv) => argv,
                 Err(e) => {
                     self.show_error(format!("attach {name}: {e}"), cx);
@@ -1754,9 +1758,30 @@ impl Workspace {
         }
     }
 
-    /// Start a new session with a generated name and switch to it.
+    /// Start a new session, first asking which layout to use if the user
+    /// has any in ~/.config/box/layouts.
     fn new_session(&mut self, cx: &mut Context<Self>) {
-        let name = new_session_name(|n| self.sessions.iter().any(|s| s.name == n));
+        let layouts = zellij::user_layouts();
+        if layouts.is_empty() {
+            self.start_session(None, cx);
+            return;
+        }
+        self.context_menu = None;
+        self.palette = Some(Palette::layout_picker(layouts));
+        cx.notify();
+    }
+
+    /// Start a session and switch to it. One from a layout is named after
+    /// it, and a blank one gets a generated name.
+    fn start_session(&mut self, layout: Option<zellij::UserLayout>, cx: &mut Context<Self>) {
+        let taken = |n: &str| self.sessions.iter().any(|s| s.name == n);
+        let name = match &layout {
+            Some(l) => layout_session_name(&l.name, taken),
+            None => new_session_name(taken),
+        };
+        if let Some(l) = layout {
+            self.pending_layouts.insert(name.clone(), l.path);
+        }
         self.sessions.push(Session { name: name.clone(), tabs: vec![], stale: false });
         self.pending_sessions.insert(name.clone());
         self.edits += 1;
@@ -1936,6 +1961,7 @@ impl Workspace {
             palette::Outcome::Rename(target, name) => self.rename(target, name, cx),
             palette::Outcome::JumpToTab(session, tab_id) => self.select_tab(&session, tab_id, cx),
             palette::Outcome::CloseSession(session) => self.close_session(&session, cx),
+            palette::Outcome::NewSession(layout) => self.start_session(layout, cx),
         }
     }
 
@@ -2460,7 +2486,14 @@ impl Workspace {
     }
 }
 
-/// Play the system alert sound.
+/// `layout`, or `layout-2`, `layout-3`… if that's taken.
+fn layout_session_name(layout: &str, taken: impl Fn(&str) -> bool) -> String {
+    let name: String = layout.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+    let name = name.trim_start_matches('-');
+    let name = if name.is_empty() { "layout" } else { name };
+    (1..).map(|i| if i == 1 { name.to_string() } else { format!("{name}-{i}") }).find(|n| !taken(n)).unwrap()
+}
+
 /// A zellij-style "adjective-noun" name not already taken.
 fn new_session_name(taken: impl Fn(&str) -> bool) -> String {
     const ADJECTIVES: [&str; 12] =
@@ -2479,6 +2512,7 @@ fn new_session_name(taken: impl Fn(&str) -> bool) -> String {
     unreachable!()
 }
 
+/// Play the system alert sound.
 fn bell() {
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {
@@ -3545,7 +3579,15 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::landing_index;
+    use super::{landing_index, layout_session_name};
+
+    #[test]
+    fn layout_sessions_are_named_after_the_layout() {
+        assert_eq!(layout_session_name("dotfiles", |_| false), "dotfiles");
+        assert_eq!(layout_session_name("dotfiles", |n| n == "dotfiles" || n == "dotfiles-2"), "dotfiles-3");
+        assert_eq!(layout_session_name("my layout", |_| false), "my-layout");
+        assert_eq!(layout_session_name("-x", |_| false), "x");
+    }
 
     #[test]
     fn tabs_make_room_for_the_dragged_one() {
