@@ -1773,6 +1773,11 @@ impl Workspace {
             }
             CommandId::NewSession => self.new_session(cx),
             CommandId::CloseTab => self.close_focused_pane(cx),
+            CommandId::CloseSession => {
+                if let Some(session) = active {
+                    self.request_close_session(&session, cx);
+                }
+            }
             CommandId::Paste => {
                 let Some(item) = cx.read_from_clipboard() else { return };
                 let Some(term) = self.active_terminal() else { return };
