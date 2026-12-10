@@ -34,22 +34,25 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// Nerd Font glyph for programs with no specific icon.
+pub const DEFAULT_ICON: &str = "\u{f0493}";
+
 pub fn icon_for(program: &str) -> &'static str {
     match program {
-        "nvim" | "vim" | "vi" | "hx" | "helix" | "nano" | "emacs" | "micro" | "kak" => "📝",
-        "opencode" | "claude" | "codex" | "aider" | "gemini" => "🤖",
-        "lazygit" | "lg" | "git" | "tig" | "gitui" => "🌿",
-        "cargo" | "rustc" | "bacon" => "🦀",
-        "npm" | "pnpm" | "yarn" | "bun" | "deno" | "node" | "vite" => "📦",
-        "python" | "python3" | "ipython" => "🐍",
-        "htop" | "btop" | "top" | "btm" => "📊",
-        "glow" | "less" | "more" | "man" | "bat" => "📖",
-        "ssh" | "mosh" => "🌐",
-        "docker" | "lazydocker" => "🐳",
-        "yazi" | "lf" | "ranger" | "nnn" | "broot" => "📁",
-        p if p.contains("dashboard") => "🏠",
-        p if SHELLS.contains(&p) => "🐚",
-        _ => "⚙️",
+        "nvim" | "vim" | "vi" | "hx" | "helix" | "nano" | "emacs" | "micro" | "kak" => "\u{f11e7}",
+        "opencode" | "claude" | "codex" | "aider" | "gemini" => "\u{f06a9}",
+        "lazygit" | "lg" | "git" | "tig" | "gitui" => "\u{e725}",
+        "cargo" | "rustc" | "bacon" => "\u{e7a8}",
+        "npm" | "pnpm" | "yarn" | "bun" | "deno" | "node" | "vite" => "\u{e718}",
+        "python" | "python3" | "ipython" => "\u{e73c}",
+        "htop" | "btop" | "top" | "btm" => "\u{f0128}",
+        "glow" | "less" | "more" | "man" | "bat" => "\u{f05da}",
+        "ssh" | "mosh" => "\u{f059f}",
+        "docker" | "lazydocker" => "\u{e7b0}",
+        "yazi" | "lf" | "ranger" | "nnn" | "broot" => "\u{f024b}",
+        p if p.contains("dashboard") => "\u{f02dc}",
+        p if SHELLS.contains(&p) => "\u{e795}",
+        _ => DEFAULT_ICON,
     }
 }
 
@@ -75,7 +78,7 @@ pub fn present(pane: &PaneInfo<'_>) -> Presentation {
         (!head.is_empty()).then(|| head.to_string())
     });
     let Some(program) = program else {
-        return Presentation { icon: "⚙️", name: pane.title.to_string(), detail: None };
+        return Presentation { icon: DEFAULT_ICON, name: pane.title.to_string(), detail: None };
     };
     let icon = icon_for(&program);
     let dir = pane.cwd.map(short_dir);
@@ -117,8 +120,8 @@ mod tests {
         let zsh = p(Some("/bin/zsh"), "zsh: ~/.config", Some("/a/.config"));
         assert_eq!((zsh.name.as_str(), zsh.detail.as_deref()), ("zsh", Some(".config")));
         let oc = p(Some("opencode"), "OC | Zellij session template setup", None);
-        assert_eq!((oc.icon, oc.name.as_str(), oc.detail), ("🤖", "Zellij session template setup", None));
-        assert_eq!(p(None, "nvim: main.rs", None).icon, "📝");
+        assert_eq!((oc.icon, oc.name.as_str(), oc.detail), ("\u{f06a9}", "Zellij session template setup", None));
+        assert_eq!(p(None, "nvim: main.rs", None).icon, "\u{f11e7}");
     }
 
     #[test]

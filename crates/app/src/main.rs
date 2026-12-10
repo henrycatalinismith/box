@@ -1193,7 +1193,7 @@ impl Workspace {
                 })
             })
             .group(SharedString::from(format!("tab-row-{}-{tab_id}", session.name)))
-            .child(div().flex_none().w(px(20.0)).child(look.icon))
+            .child(nerd_icon(look.icon).w(px(20.0)))
             .child(
                 div()
                     .flex_1()
@@ -1542,7 +1542,7 @@ fn to_mouse_button(button: MouseButton) -> Option<mouse::Button> {
 fn tab_presentation(tab: &zellij::Tab) -> procinfo::Presentation {
     match tab.focused_pane() {
         Some(pane) => pane_presentation(pane),
-        None => procinfo::Presentation { icon: "⚙️", name: tab.name.clone(), detail: None },
+        None => procinfo::Presentation { icon: procinfo::DEFAULT_ICON, name: tab.name.clone(), detail: None },
     }
 }
 
@@ -1552,6 +1552,12 @@ fn pane_presentation(pane: &zellij::Pane) -> procinfo::Presentation {
         title: &pane.title,
         cwd: pane.pane_cwd.as_deref(),
     })
+}
+
+/// A Nerd Font glyph. gpui won't load the symbols font by name (it has no
+/// `m` glyph), so this uses the terminal font, which falls back to it.
+fn nerd_icon(icon: &'static str) -> gpui::Div {
+    div().flex_none().font(terminal_view::terminal_font()).child(icon)
 }
 
 fn icon_button(id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -1687,7 +1693,7 @@ impl Workspace {
                     .flex()
                     .items_baseline()
                     .gap_1p5()
-                    .child(look.icon)
+                    .child(nerd_icon(look.icon))
                     .child(look.name)
                     .children(look.detail.map(|d| div().text_size(px(11.0)).text_color(rgb(crate::config::theme().muted_text)).child(d)))
             }))
@@ -1773,7 +1779,7 @@ impl Workspace {
                             .gap_1p5()
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .child(look.icon)
+                            .child(nerd_icon(look.icon))
                             .child(look.name)
                             .children(look.detail.map(|d| div().text_size(px(11.0)).text_color(rgb(crate::config::theme().muted_text)).child(d))),
                     )
