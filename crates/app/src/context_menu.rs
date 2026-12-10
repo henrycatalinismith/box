@@ -13,6 +13,7 @@ pub enum MenuAction {
     CloseSession(String),
     RenameTab { session: String, tab_id: u64 },
     CloseTab { session: String, tab_id: u64 },
+    ToggleSuspended { session: String, tab_id: u64 },
     RenamePane,
     ClosePane,
 }

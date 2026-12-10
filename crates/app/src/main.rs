@@ -817,14 +817,31 @@ impl Workspace {
         let Some((session, tab)) = self.active_tab() else { return };
         let terminals = tab.panes.iter().filter(|p| !p.is_plugin && !p.is_suppressed).count();
         let (session, tab_id) = (session.to_string(), tab.id);
-        if terminals > 1 {
-            self.freeze(cx);
-            let mut args = vec!["close-pane".to_string()];
-            args.extend(pane_id.map(|id| ["--pane-id".to_string(), id]).into_iter().flatten());
-            self.run_action(&session, args, cx);
-        } else {
-            self.close_tab(&session, tab_id, cx);
+        if terminals <= 1 {
+            self.request_close_tab(&session, tab_id, cx);
+            return;
         }
+        let pane = match &pane_id {
+            Some(id) => tab.panes.iter().find(|p| p.qualified_id() == *id),
+            None => tab.focused_pane(),
+        };
+        if let Some(pane) = pane.filter(|p| p.is_command()) {
+            let reason = if pane.is_suspended() { palette::Reason::Suspended } else { palette::Reason::Command };
+            let target = palette::CloseTarget::Pane { session: session.clone(), tab_id, pane_id: pane.qualified_id() };
+            let tabs = vec![(tab_id, pane.title.clone(), reason)];
+            self.context_menu = None;
+            self.palette = Some(Palette::close_confirm(session, target, tabs));
+            cx.notify();
+            return;
+        }
+        self.close_pane_now(&session, pane_id, cx);
+    }
+
+    fn close_pane_now(&mut self, session: &str, pane_id: Option<String>, cx: &mut Context<Self>) {
+        self.freeze(cx);
+        let mut args = vec!["close-pane".to_string()];
+        args.extend(pane_id.map(|id| ["--pane-id".to_string(), id]).into_iter().flatten());
+        self.run_action(session, args, cx);
     }
 
     /// Focus a pane in the active tab, marking it focused until the next
@@ -1411,6 +1428,35 @@ impl Workspace {
         self.run_action(session, args, cx);
     }
 
+    fn find_tab(&self, session: &str, tab_id: u64) -> Option<&zellij::Tab> {
+        self.sessions.iter().find(|s| s.name == session)?.tabs.iter().find(|t| t.id == tab_id)
+    }
+
+    /// Closes the tab, or asks first if it has command panes, which are
+    /// easy to lose by accident.
+    fn request_close_tab(&mut self, session: &str, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.find_tab(session, tab_id).filter(|t| t.is_launcher()) else {
+            self.close_tab(session, tab_id, cx);
+            return;
+        };
+        let reason = if tab.is_suspended() { palette::Reason::Suspended } else { palette::Reason::Command };
+        let name = tab_presentation(tab).name.to_string();
+        let target = palette::CloseTarget::Tab { session: session.to_string(), tab_id, name: name.clone() };
+        self.context_menu = None;
+        self.palette = Some(Palette::close_confirm(session.to_string(), target, vec![(tab_id, name, reason)]));
+        cx.notify();
+    }
+
+    /// Runs the tab's held command panes, or interrupts its running ones
+    /// so zellij holds them again.
+    fn toggle_suspended(&mut self, session: &str, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.find_tab(session, tab_id) else { return };
+        let actions = if tab.is_suspended() { tab.resume_actions() } else { tab.suspend_actions() };
+        if !actions.is_empty() {
+            self.run_actions(session, actions, cx);
+        }
+    }
+
     fn close_tab(&mut self, session: &str, tab_id: u64, cx: &mut Context<Self>) {
         self.edits += 1;
         if let Some(s) = self.sessions.iter_mut().find(|s| s.name == session) {
@@ -1672,7 +1718,8 @@ impl Workspace {
                     .unwrap_or_default();
                 self.palette = Some(Palette::rename(RenameTarget::Tab { session, tab_id }, current));
             }
-            MenuAction::CloseTab { session, tab_id } => self.close_tab(&session, tab_id, cx),
+            MenuAction::CloseTab { session, tab_id } => self.request_close_tab(&session, tab_id, cx),
+            MenuAction::ToggleSuspended { session, tab_id } => self.toggle_suspended(&session, tab_id, cx),
             MenuAction::RenamePane => {
                 let Some((session, tab)) = self.active_tab() else { return };
                 let Some(pane) = tab.focused_pane() else { return };
@@ -1801,11 +1848,19 @@ impl Workspace {
             .filter(|s| s.name == session)
             .flat_map(|s| &s.tabs)
             .filter_map(|t| {
-                let reason = match t.activity()? {
-                    zellij::Activity::Working => Reason::Working,
-                    _ if self.seen.contains(&(session.to_string(), t.id)) => return None,
-                    zellij::Activity::Done | zellij::Activity::Blocked => Reason::Unseen,
+                let reason = match t.activity() {
+                    Some(zellij::Activity::Working) => Some(Reason::Working),
+                    _ if self.seen.contains(&(session.to_string(), t.id)) => None,
+                    Some(zellij::Activity::Done | zellij::Activity::Blocked) => Some(Reason::Unseen),
+                    None => None,
                 };
+                let reason = reason.or_else(|| {
+                    if t.is_suspended() {
+                        Some(Reason::Suspended)
+                    } else {
+                        t.is_launcher().then_some(Reason::Command)
+                    }
+                })?;
                 Some((t.id, t.name.clone(), reason))
             })
             .collect();
@@ -1814,7 +1869,8 @@ impl Workspace {
             return;
         }
         self.context_menu = None;
-        self.palette = Some(Palette::close_confirm(session.to_string(), reasons));
+        let target = palette::CloseTarget::Session(session.to_string());
+        self.palette = Some(Palette::close_confirm(session.to_string(), target, reasons));
         cx.notify();
     }
 
@@ -1848,6 +1904,12 @@ impl Workspace {
             }
             CommandId::NewSession => self.new_session(cx),
             CommandId::CloseTab => self.close_focused_pane(cx),
+            CommandId::ToggleSuspended => {
+                if let Some((session, tab)) = self.active_tab() {
+                    let (session, tab_id) = (session.to_string(), tab.id);
+                    self.toggle_suspended(&session, tab_id, cx);
+                }
+            }
             CommandId::CloseSession => {
                 if let Some(session) = active {
                     self.request_close_session(&session, cx);
@@ -1962,7 +2024,21 @@ impl Workspace {
             palette::Outcome::Run(id) => self.run_command(id, cx),
             palette::Outcome::Rename(target, name) => self.rename(target, name, cx),
             palette::Outcome::JumpToTab(session, tab_id) => self.select_tab(&session, tab_id, cx),
-            palette::Outcome::CloseSession(session) => self.close_session(&session, cx),
+            palette::Outcome::ConfirmClose(palette::CloseTarget::Session(session)) => self.close_session(&session, cx),
+            palette::Outcome::ConfirmClose(palette::CloseTarget::Tab { session, tab_id, .. }) => {
+                self.close_tab(&session, tab_id, cx)
+            }
+            palette::Outcome::ConfirmClose(palette::CloseTarget::Pane { session, tab_id, pane_id }) => {
+                // The confirmed pane may have become the tab's last one.
+                let last = self.find_tab(&session, tab_id).is_some_and(|t| {
+                    t.panes.iter().filter(|p| !p.is_plugin && !p.is_suppressed).count() <= 1
+                });
+                if last {
+                    self.close_tab(&session, tab_id, cx);
+                } else {
+                    self.close_pane_now(&session, Some(pane_id), cx);
+                }
+            }
             palette::Outcome::NewSession(template) => self.start_session(template, cx),
         }
     }
@@ -2065,6 +2141,16 @@ impl Workspace {
         if keys::is_text_input(&event.keystroke) {
             return;
         }
+        // In a held command pane zellij treats Ctrl-C as "close pane", which
+        // is too easy to do by accident.
+        let ks = &event.keystroke;
+        let m = &ks.modifiers;
+        if ks.key == "c" && m.control && !m.platform && !m.alt && !m.shift
+            && self.active_tab().and_then(|(_, t)| t.focused_pane()).is_some_and(|p| p.is_suspended())
+        {
+            cx.stop_propagation();
+            return;
+        }
         let Some(term) = self.active_terminal() else { return };
         if let Some(bytes) = keys::to_bytes(&event.keystroke, term.app_cursor()) {
             term.write(&bytes);
@@ -2097,10 +2183,13 @@ impl Workspace {
                 _ => None,
             }
         };
+        let launcher = tab.is_launcher();
+        let suspended = tab.is_suspended();
         let diff = lazygit_dir(tab).and_then(|d| self.diff_stats.get(d).copied()).filter(|&(a, r)| a + r > 0);
         // Rough width of "+123 -45" at 11px, so the name fades out before it.
         let diff_room = diff.map(|(a, r)| 6.5 * (format!("+{a} -{r}").len() as f32) + 4.0);
-        let trailing_room = if hovered || status.is_some() { CLOSE_BUTTON_ROOM } else { 0.0 }.max(if hovered { 0.0 } else { diff_room.unwrap_or(0.0) });
+        let hover_room = if launcher && !suspended { 2.0 * CLOSE_BUTTON_ROOM } else { CLOSE_BUTTON_ROOM };
+        let trailing_room = if hovered { hover_room } else if status.is_some() { CLOSE_BUTTON_ROOM } else { 0.0 }.max(if hovered { 0.0 } else { diff_room.unwrap_or(0.0) });
         let shift = if show_session { 0.0 } else { self.tab_shift(&(session.name.clone(), tab_id)) };
         let lifted = !show_session
             && self.tab_drag.as_ref().is_some_and(|d| d.session == session.name && d.tab_id == tab_id);
@@ -2138,7 +2227,27 @@ impl Workspace {
                 })
             })
             .group(SharedString::from(format!("tab-row-{}-{tab_id}", session.name)))
-            .child(nerd_badge(look.icon, look.badge))
+            .map(|row| {
+                if !suspended {
+                    return row.child(nerd_badge(look.icon, look.badge));
+                }
+                // A suspended tab's ▶ badge is its Run button.
+                let name = session.name.clone();
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("run-{}-{tab_id}", session.name)))
+                        .flex_none()
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .hover(|d| d.opacity(0.75))
+                        .with_tooltip("Run", None)
+                        .child(nerd_badge(look.icon, look.badge))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_suspended(&name, tab_id, cx);
+                        })),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -2153,6 +2262,7 @@ impl Workspace {
                             .items_baseline()
                             .gap_1()
                             .text_size(px(13.0))
+                            .when(suspended, |d| d.italic())
                             .child(look.name)
                             .children(
                                 look.detail
@@ -2235,24 +2345,33 @@ impl Workspace {
                         SharedString::from(format!("tab-row-{}-{tab_id}", session.name)),
                         |s| s.visible(),
                     )
+                    .when(launcher && !suspended, |d| {
+                        let name = session.name.clone();
+                        d.child(nerd_icon_button(format!("suspend-{}-{tab_id}", session.name), PAUSE_ICON, "Suspend", None).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_suspended(&name, tab_id, cx);
+                            }),
+                        ))
+                    })
                     .child(icon_button(format!("close-{}-{tab_id}", session.name), "×", "Close Tab", None).on_click(
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.close_tab(&name, tab_id, cx);
+                            this.request_close_tab(&name, tab_id, cx);
                         }),
                     ))
             })
             .on_mouse_down(MouseButton::Right, {
                 let session = session.name.clone();
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    this.open_context_menu(
-                        e.position,
-                        vec![
-                            ("Rename Tab", MenuAction::RenameTab { session: session.clone(), tab_id }),
-                            ("Close Tab", MenuAction::CloseTab { session: session.clone(), tab_id }),
-                        ],
-                        cx,
-                    )
+                    let mut items = vec![];
+                    if launcher {
+                        let label = if suspended { "Run Command" } else { "Suspend Command" };
+                        items.push((label, MenuAction::ToggleSuspended { session: session.clone(), tab_id }));
+                    }
+                    items.push(("Rename Tab", MenuAction::RenameTab { session: session.clone(), tab_id }));
+                    items.push(("Close Tab", MenuAction::CloseTab { session: session.clone(), tab_id }));
+                    this.open_context_menu(e.position, items, cx)
                 })
             })
             .when_some(drag, |row, drag| {
@@ -2571,6 +2690,16 @@ fn diff_stat(dir: &str) -> Option<(usize, usize)> {
 }
 
 fn tab_presentation(tab: &zellij::Tab) -> procinfo::Presentation {
+    let mut look = tab_presentation_of_focus(tab);
+    // A suspended tab shows the command it's waiting to run.
+    if let Some(command) = tab.panes.iter().find(|p| p.is_suspended()).and_then(|p| p.terminal_command.clone()) {
+        look.icon = PLAY_ICON;
+        look.name = command.into();
+    }
+    look
+}
+
+fn tab_presentation_of_focus(tab: &zellij::Tab) -> procinfo::Presentation {
     match tab.focused_pane() {
         Some(pane) => pane_presentation(pane),
         None => procinfo::Presentation {
@@ -2738,6 +2867,8 @@ const QUESTION_ICON: &str = "\u{eb32}";
 const FAILED_ICON: &str = "\u{e654}";
 const PERMISSION_ICON: &str = "\u{f49c}";
 const AUTH_ICON: &str = "\u{f088f}";
+const PLAY_ICON: &str = "\u{f04b}";
+const PAUSE_ICON: &str = "\u{f04c}";
 const DONE_ICON: &str = "\u{f00c}";
 const EYE_ICON: &str = "\u{f0208}";
 const EYE_PLUS_ICON: &str = "\u{f086c}";

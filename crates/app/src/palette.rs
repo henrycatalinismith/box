@@ -27,13 +27,41 @@ pub struct Palette {
 
 pub struct CloseConfirm {
     pub session: String,
+    pub target: CloseTarget,
     pub tabs: Vec<(u64, String, Reason)>,
+}
+
+/// What a close confirmation closes.
+#[derive(Clone, Debug)]
+pub enum CloseTarget {
+    Session(String),
+    Tab { session: String, tab_id: u64, name: String },
+    Pane { session: String, tab_id: u64, pane_id: String },
+}
+
+impl CloseTarget {
+    fn label(&self) -> &'static str {
+        match self {
+            CloseTarget::Session(_) => "Close Session",
+            CloseTarget::Tab { .. } => "Close Tab",
+            CloseTarget::Pane { .. } => "Close Pane",
+        }
+    }
+
+    fn question(&self) -> String {
+        match self {
+            CloseTarget::Session(name) | CloseTarget::Tab { name, .. } => format!("Did you mean to close {name}?"),
+            CloseTarget::Pane { .. } => "Did you mean to close this command pane?".into(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub enum Reason {
     Unseen,
     Working,
+    Suspended,
+    Command,
 }
 
 pub enum Item<'a> {
@@ -58,7 +86,7 @@ pub enum Outcome {
     Run(CommandId),
     Rename(RenameTarget, String),
     JumpToTab(String, u64),
-    CloseSession(String),
+    ConfirmClose(CloseTarget),
     NewSession(Option<zellij::SessionTemplate>),
 }
 
@@ -69,11 +97,11 @@ impl Palette {
         Self { query: current, rename: Some(target), sidebar_visible: true, all_selected, ..Default::default() }
     }
 
-    /// Asks before closing `session`, listing the tabs that need attention.
-    /// Starts on the Close Session row so Enter confirms.
-    pub fn close_confirm(session: String, tabs: Vec<(u64, String, Reason)>) -> Self {
+    /// Asks before closing `target` in `session`, listing the tabs that
+    /// need attention. Starts on the close row so Enter confirms.
+    pub fn close_confirm(session: String, target: CloseTarget, tabs: Vec<(u64, String, Reason)>) -> Self {
         let selected = tabs.len();
-        Self { selected, close_confirm: Some(CloseConfirm { session, tabs }), ..Default::default() }
+        Self { selected, close_confirm: Some(CloseConfirm { session, target, tabs }), ..Default::default() }
     }
 
     /// Picks the template for a new session, starting on Blank Session.
@@ -110,10 +138,11 @@ impl Palette {
     /// What picking the result at `index` does.
     pub fn pick(&self, index: usize) -> Outcome {
         let session = self.close_confirm.as_ref().map(|c| c.session.clone()).unwrap_or_default();
+        let target = self.close_confirm.as_ref().map(|c| c.target.clone());
         match self.results().get(index) {
             Some(Item::Command(c)) => Outcome::Run(c.id),
             Some(Item::Tab(id, _, _)) => Outcome::JumpToTab(session, *id),
-            Some(Item::CloseSession) => Outcome::CloseSession(session),
+            Some(Item::CloseSession) => target.map_or(Outcome::Handled, Outcome::ConfirmClose),
             Some(Item::BlankSession) => Outcome::NewSession(None),
             Some(Item::Template(template)) => Outcome::NewSession(Some((*template).clone())),
             None => Outcome::Handled,
@@ -204,7 +233,7 @@ pub fn render(
         .when(palette.query.is_empty(), |d| {
             let placeholder = match (&palette.rename, &palette.close_confirm) {
                 (Some(_), _) => "New name".to_string(),
-                (_, Some(c)) => format!("Did you mean to close {}?", c.session),
+                (_, Some(c)) => c.target.question(),
                 _ if palette.templates.is_some() => "New session".to_string(),
                 _ => "Search commands".to_string(),
             };
@@ -265,8 +294,12 @@ pub fn render(
                 .child(div().flex_none().text_xs().text_color(muted).child(match reason {
                     Reason::Unseen => "Unseen output",
                     Reason::Working => "Working",
+                    Reason::Suspended => "Suspended",
+                    Reason::Command => "Command",
                 })),
-            Item::CloseSession => row.text_color(rgb(theme.error)).child("Close Session"),
+            Item::CloseSession => row
+                .text_color(rgb(theme.error))
+                .child(palette.close_confirm.as_ref().map_or("Close Session", |c| c.target.label())),
             Item::BlankSession => {
                 row.child(highlighted("Blank Session", substring_range(&palette.query, "Blank Session").into_iter().collect(), accent))
             }

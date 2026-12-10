@@ -2,7 +2,8 @@
 # Build Box.app in target/release.
 #
 # Usage: scripts/bundle.sh [--install]
-#   --install  also copy the bundle to ~/Applications
+#   --install  also copy the bundle to ~/Applications, restarting Box if
+#              it's running
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -54,4 +55,18 @@ if [ "${1:-}" = "--install" ]; then
     rm -rf "$HOME/Applications/box.app" "$HOME/Applications/Box.app"
     cp -R "$app" "$HOME/Applications/"
     echo "Installed to ~/Applications/Box.app"
+
+    # Restart a running Box so it picks up the new build. Sessions live in
+    # the zellij server, so quitting loses nothing.
+    if pgrep -xq box; then
+        osascript -e 'tell application id "se.catalinismith.box" to quit' >/dev/null 2>&1 || true
+        i=0
+        while pgrep -xq box && [ $i -lt 50 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        pkill -x box 2>/dev/null || true
+        open "$HOME/Applications/Box.app"
+        echo "Restarted Box"
+    fi
 fi

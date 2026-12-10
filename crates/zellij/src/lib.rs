@@ -44,6 +44,13 @@ pub struct Pane {
     pub attention: Attention,
     #[serde(default)]
     pub program_status: Vec<ProgramStatus>,
+    /// Set for command panes, e.g. ones from a layout's `command=`.
+    #[serde(default)]
+    pub terminal_command: Option<String>,
+    /// Whether a command pane is waiting for Enter, either because it
+    /// started suspended or because its command stopped.
+    #[serde(default)]
+    pub is_held: bool,
     /// Where the pane sits in the tab, in cells, including its frame.
     #[serde(default)]
     pub pane_x: usize,
@@ -142,6 +149,17 @@ impl Pane {
             || self.program_status.iter().any(|p| is_busy_state(&p.state))
     }
 
+    /// Whether this is a command pane, which zellij can hold (suspend)
+    /// and rerun.
+    pub fn is_command(&self) -> bool {
+        !self.is_plugin && self.terminal_command.is_some()
+    }
+
+    /// Whether this command pane is held, waiting for Enter to run.
+    pub fn is_suspended(&self) -> bool {
+        self.is_command() && self.is_held
+    }
+
     /// Whether zellij draws a frame around the pane. Sessions started
     /// before box turned frames on have none.
     pub fn has_frame(&self) -> bool {
@@ -157,6 +175,37 @@ impl Pane {
 impl Tab {
     pub fn is_busy(&self) -> bool {
         self.panes.iter().any(|p| !p.is_plugin && p.is_busy())
+    }
+
+    /// Whether any pane is a command pane, which makes the tab one that
+    /// can be suspended and resumed.
+    pub fn is_launcher(&self) -> bool {
+        self.panes.iter().any(Pane::is_command)
+    }
+
+    /// Whether any command pane is held, waiting for Enter to run.
+    pub fn is_suspended(&self) -> bool {
+        self.panes.iter().any(Pane::is_suspended)
+    }
+
+    /// The actions that start every held command pane.
+    pub fn resume_actions(&self) -> Vec<Vec<String>> {
+        self.panes
+            .iter()
+            .filter(|p| p.is_suspended())
+            .map(|p| vec!["write".into(), "--pane-id".into(), p.qualified_id(), "13".into()])
+            .collect()
+    }
+
+    /// The actions that interrupt every running command pane, which zellij
+    /// then holds so it can be rerun. Held panes are skipped: Ctrl-C there
+    /// would close them.
+    pub fn suspend_actions(&self) -> Vec<Vec<String>> {
+        self.panes
+            .iter()
+            .filter(|p| p.is_command() && !p.is_held)
+            .map(|p| vec!["write".into(), "--pane-id".into(), p.qualified_id(), "3".into()])
+            .collect()
     }
 
     /// The most urgent state of the tab's agent panes, or `None` when no
@@ -680,6 +729,34 @@ mod tests {
 
     fn tab(panes: Vec<Pane>) -> Tab {
         Tab { id: 0, position: 0, name: String::new(), active: true, panes }
+    }
+
+    fn command_pane(id: u64, held: bool) -> Pane {
+        let mut p = pane(id, None, 0, 10);
+        p.terminal_command = Some("sleep 100".into());
+        p.is_held = held;
+        p
+    }
+
+    #[test]
+    fn detects_suspended_command_panes() {
+        let held: Pane = serde_json::from_value(serde_json::json!({
+            "id": 1, "tab_id": 0, "title": "sleep 100", "is_plugin": false, "is_focused": false,
+            "is_floating": false, "is_suppressed": false, "pane_command": null, "pane_cwd": null,
+            "exited": false, "exit_status": null, "is_held": true, "terminal_command": "sleep 100",
+        }))
+        .unwrap();
+        assert!(held.is_suspended());
+        assert!(!pane(0, None, 0, 10).is_command());
+        assert!(!tab(vec![pane(0, None, 0, 10)]).is_launcher());
+
+        let t = tab(vec![pane(0, None, 0, 10), command_pane(1, true), command_pane(2, false)]);
+        assert!(t.is_launcher() && t.is_suspended());
+        assert_eq!(t.resume_actions(), vec![vec!["write", "--pane-id", "terminal_1", "13"]]);
+        assert_eq!(t.suspend_actions(), vec![vec!["write", "--pane-id", "terminal_2", "3"]]);
+
+        let running = tab(vec![command_pane(2, false)]);
+        assert!(running.is_launcher() && !running.is_suspended());
     }
 
     #[test]
