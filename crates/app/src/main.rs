@@ -173,6 +173,11 @@ struct Workspace {
     /// Whether the window is the key window; polling slows down when not.
     window_active: bool,
     sessions: Vec<Session>,
+    /// Bumped whenever the app changes `sessions` itself, so a session
+    /// list fetched before the change doesn't undo it.
+    edits: u64,
+    /// Sessions the app has started that zellij may not list yet.
+    pending_sessions: HashSet<String>,
     active: Option<String>,
     collapsed: HashSet<String>,
     terminals: HashMap<String, Arc<Terminal>>,
@@ -263,12 +268,14 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let mut last_poll: Option<Instant> = None;
             loop {
-                let Ok(active) = this.read_with(cx, |this, _| this.window_active) else { break };
+                let Ok((active, started)) = this.read_with(cx, |this, _| (this.window_active, this.edits)) else {
+                    break;
+                };
                 let interval = if active { POLL_INTERVAL } else { BACKGROUND_POLL_INTERVAL };
                 if last_poll.is_none_or(|t| t.elapsed() >= interval) {
                     last_poll = Some(Instant::now());
                     let result = cx.background_executor().spawn(async { zellij::list_sessions() }).await;
-                    let Ok(()) = this.update(cx, |this, cx| this.apply_sessions(result, cx)) else {
+                    let Ok(()) = this.update(cx, |this, cx| this.apply_sessions(result, started, cx)) else {
                         break;
                     };
                 }
@@ -305,6 +312,8 @@ impl Workspace {
             wake,
             window_active: true,
             sessions: vec![],
+            edits: 0,
+            pending_sessions: HashSet::new(),
             active: None,
             collapsed: HashSet::new(),
             terminals: HashMap::new(),
@@ -334,10 +343,19 @@ impl Workspace {
         }
     }
 
-    fn apply_sessions(&mut self, result: anyhow::Result<Vec<Session>>, cx: &mut Context<Self>) {
+    /// Apply a session list fetched after edit number `started`. A list
+    /// fetched before a later edit is dropped, since it would undo it.
+    fn apply_sessions(&mut self, result: anyhow::Result<Vec<Session>>, started: u64, cx: &mut Context<Self>) {
+        if started != self.edits {
+            return;
+        }
         match result {
             Ok(mut sessions) => {
                 self.error = None;
+                self.pending_sessions.retain(|name| !sessions.iter().any(|s| &s.name == name));
+                for name in &self.pending_sessions {
+                    sessions.push(Session { name: name.clone(), tabs: vec![] });
+                }
                 // zellij's listing order isn't stable, so keep sessions in the
                 // order we first saw them and append new ones at the end.
                 let known = |name: &str| self.sessions.iter().position(|s| s.name == name);
@@ -367,6 +385,7 @@ impl Workspace {
     /// the sidebar.
     fn run_actions(&mut self, session: &str, actions: Vec<Vec<String>>, cx: &mut Context<Self>) {
         let session = session.to_string();
+        let started = self.edits;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -380,7 +399,7 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.layout_pending = false;
-                this.apply_sessions(result, cx);
+                this.apply_sessions(result, started, cx);
             });
         })
         .detach();
@@ -654,11 +673,12 @@ impl Workspace {
         self.refresh_pending = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RESIZE_REFRESH_DELAY).await;
+            let Ok(started) = this.read_with(cx, |this, _| this.edits) else { return };
             let result = cx.background_executor().spawn(async { zellij::list_sessions() }).await;
             let _ = this.update(cx, |this, cx| {
                 this.refresh_pending = false;
                 this.layout_pending = false;
-                this.apply_sessions(result, cx);
+                this.apply_sessions(result, started, cx);
                 this.refresh_after_resize(cx);
             });
         })
@@ -691,6 +711,8 @@ impl Workspace {
             return;
         }
         self.terminals.remove(&name);
+        self.pending_sessions.remove(&name);
+        self.edits += 1;
         let pos = self.sessions.iter().position(|s| s.name == name).unwrap_or(0);
         self.sessions.retain(|s| s.name != name);
         self.active = None;
@@ -716,6 +738,7 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, session: &str, tab_id: u64, cx: &mut Context<Self>) {
+        self.edits += 1;
         if let Some(s) = self.sessions.iter_mut().find(|s| s.name == session) {
             s.tabs.retain(|t| t.id != tab_id);
         }
@@ -741,6 +764,7 @@ impl Workspace {
                 Ok(argv) => argv,
                 Err(e) => {
                     self.error = Some(format!("attach {name}: {e}"));
+                    self.pending_sessions.remove(name);
                     return;
                 }
             };
@@ -763,6 +787,7 @@ impl Workspace {
                 }
                 Err(e) => {
                     self.error = Some(format!("attach {name}: {e}"));
+                    self.pending_sessions.remove(name);
                     return;
                 }
             }
@@ -784,6 +809,7 @@ impl Workspace {
     fn select_tab(&mut self, session: &str, tab_id: u64, cx: &mut Context<Self>) {
         self.activate(session, cx);
         // Optimistically mark the tab active until the next poll confirms it.
+        self.edits += 1;
         if let Some(s) = self.sessions.iter_mut().find(|s| s.name == session) {
             for tab in &mut s.tabs {
                 tab.active = tab.id == tab_id;
@@ -921,6 +947,8 @@ impl Workspace {
                     return;
                 }
                 self.move_session_state(&old, &name);
+                self.edits += 1;
+                let started = self.edits;
                 cx.notify();
                 cx.spawn(async move |this, cx| {
                     let (renamed, sessions) = cx
@@ -934,10 +962,11 @@ impl Workspace {
                         if renamed.is_err() {
                             this.move_session_state(&name, &old);
                         }
-                        this.apply_sessions(sessions, cx);
+                        this.apply_sessions(sessions, started, cx);
                         if let Err(e) = renamed {
                             this.error = Some(e.to_string());
                         }
+                        cx.notify();
                     });
                 })
                 .detach();
@@ -951,6 +980,7 @@ impl Workspace {
                 {
                     tab.name = name.clone();
                 }
+                self.edits += 1;
                 cx.notify();
                 self.run_action(&session, vec!["rename-tab".into(), "--tab-id".into(), tab_id.to_string(), name], cx);
             }
@@ -964,11 +994,15 @@ impl Workspace {
     fn new_session(&mut self, cx: &mut Context<Self>) {
         let name = new_session_name(|n| self.sessions.iter().any(|s| s.name == n));
         self.sessions.push(Session { name: name.clone(), tabs: vec![] });
+        self.pending_sessions.insert(name.clone());
+        self.edits += 1;
         self.activate(&name, cx);
     }
 
     fn close_session(&mut self, session: &str, cx: &mut Context<Self>) {
+        self.pending_sessions.remove(session);
         let session = session.to_string();
+        let started = self.edits;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -977,7 +1011,7 @@ impl Workspace {
                     zellij::list_sessions()
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| this.apply_sessions(result, cx));
+            let _ = this.update(cx, |this, cx| this.apply_sessions(result, started, cx));
         })
         .detach();
     }
@@ -1094,8 +1128,9 @@ impl Workspace {
         // A click can move zellij's focus; pick it up for the chrome.
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CLICK_REFRESH_DELAY).await;
+            let Ok(started) = this.read_with(cx, |this, _| this.edits) else { return };
             let result = cx.background_executor().spawn(async { zellij::list_sessions() }).await;
-            let _ = this.update(cx, |this, cx| this.apply_sessions(result, cx));
+            let _ = this.update(cx, |this, cx| this.apply_sessions(result, started, cx));
         })
         .detach();
     }
