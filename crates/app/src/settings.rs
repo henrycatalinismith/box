@@ -204,7 +204,7 @@ impl Settings {
 }
 
 /// The settings panel. `on_change` gets each change made by clicking.
-pub fn render(settings: &Settings, on_change: impl Fn(Change, &mut gpui::Window, &mut gpui::App) + 'static) -> Div {
+pub fn render(settings: &Settings, close: gpui::AnyElement, on_change: impl Fn(Change, &mut gpui::Window, &mut gpui::App) + 'static) -> Div {
     let theme = config::theme();
     let config = config::get();
     let on_change = Rc::new(on_change);
@@ -341,12 +341,17 @@ pub fn render(settings: &Settings, on_change: impl Fn(Change, &mut gpui::Window,
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
-                .px_4()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pl_4()
+                .pr_3()
                 .py_3()
                 .border_b_1()
                 .border_color(rgb(theme.panel_border))
                 .text_color(rgb(theme.tab_text_bright))
-                .child("Settings"),
+                .child("Settings")
+                .child(close),
         )
         .child(
             div()

@@ -2619,12 +2619,17 @@ impl Render for Tooltip {
 
 trait WithTooltip {
     fn with_tooltip(self, label: impl Into<SharedString>, command: Option<CommandId>) -> Self;
+    fn with_tooltip_shortcut(self, label: impl Into<SharedString>, shortcut: Option<String>) -> Self;
 }
 
 impl WithTooltip for gpui::Stateful<gpui::Div> {
     fn with_tooltip(self, label: impl Into<SharedString>, command: Option<CommandId>) -> Self {
-        let label = label.into();
         let shortcut = command.and_then(|id| commands::COMMANDS.iter().find(|c| c.id == id)?.shortcut.map(|s| s.label()));
+        self.with_tooltip_shortcut(label, shortcut)
+    }
+
+    fn with_tooltip_shortcut(self, label: impl Into<SharedString>, shortcut: Option<String>) -> Self {
+        let label = label.into();
         let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let measured = bounds.clone();
         self.relative()
@@ -3014,7 +3019,25 @@ impl Workspace {
     fn render_settings(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let settings = self.settings.as_ref()?;
         let this = cx.entity().downgrade();
-        let panel = settings::render(settings, move |change, _, cx| {
+        let close = div()
+            .id("settings-close")
+            .with_tooltip_shortcut("Close", Some("Esc".into()))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(20.0))
+            .text_xs()
+            .rounded_full()
+            .text_color(rgb(crate::config::theme().icon))
+            .hover(|d| d.bg(rgb(crate::config::theme().button_hover_bg)).text_color(rgb(crate::config::theme().icon_hover)))
+            .child(nerd_icon(CLOSE_ICON))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(mut s) = this.settings.take() {
+                    s.apply(settings::Change::Select(0));
+                }
+                cx.notify();
+            }));
+        let panel = settings::render(settings, close.into_any_element(), move |change, _, cx| {
             let _ = this.update(cx, |this, cx| {
                 if let Some(s) = &mut this.settings {
                     s.apply(change);
