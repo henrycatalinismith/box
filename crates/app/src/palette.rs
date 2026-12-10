@@ -204,6 +204,7 @@ pub fn render(
         let selected = i == palette.selected;
         let theme = crate::config::theme();
         let muted = rgb(if selected { theme.panel_selected_muted } else { theme.muted_text });
+        let accent = rgb(if selected { theme.panel_selected_match } else { theme.panel_match });
         let (hover, click) = (on_hover.clone(), on_click.clone());
         let row = div()
             .id(SharedString::from(format!("palette-{i}")))
@@ -218,11 +219,16 @@ pub fn render(
             .text_color(rgb(theme.tab_text_bright))
             .when(selected, |d| d.bg(rgb(theme.panel_selected_bg)));
         let row = match item {
-            Item::Command(command) => row.child(command.name_when(palette.sidebar_visible)).children(
-                command.shortcut.map(|s| div().text_xs().text_color(muted).child(s.label())),
-            ),
+            Item::Command(command) => {
+                let name = command.name_when(palette.sidebar_visible);
+                row.child(highlighted(name, commands::match_ranges(&palette.query, name), accent)).children(
+                    command.shortcut.map(|s| div().text_xs().text_color(muted).child(s.label())),
+                )
+            }
             Item::Tab(_, name, reason) => row
-                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.to_string()))
+                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(
+                    highlighted(name, substring_range(&palette.query, name).into_iter().collect(), accent),
+                ))
                 .child(div().flex_none().text_xs().text_color(muted).child(match reason {
                     Reason::Unseen => "Unseen output",
                     Reason::Working => "Working",
@@ -256,6 +262,26 @@ pub fn render(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(input)
         .when(palette.rename.is_none(), |d| d.child(list))
+}
+
+/// `text` with the byte `ranges` drawn in `color`.
+fn highlighted(text: &str, ranges: Vec<std::ops::Range<usize>>, color: gpui::Rgba) -> gpui::StyledText {
+    let style = gpui::HighlightStyle { color: Some(color.into()), ..Default::default() };
+    gpui::StyledText::new(text.to_string()).with_highlights(ranges.into_iter().map(|r| (r, style)))
+}
+
+/// Where `query` first appears in `name`, ignoring case.
+fn substring_range(query: &str, name: &str) -> Option<std::ops::Range<usize>> {
+    if query.is_empty() {
+        return None;
+    }
+    let lower = name.to_lowercase();
+    // Lowercasing can change byte lengths, which would misalign offsets.
+    if lower.len() != name.len() {
+        return None;
+    }
+    let start = lower.find(&query.to_lowercase())?;
+    Some(start..start + query.len()).filter(|r| name.is_char_boundary(r.end))
 }
 
 fn caret() -> Div {

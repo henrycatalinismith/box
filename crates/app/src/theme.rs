@@ -35,6 +35,9 @@ pub struct Theme {
     pub panel_border: u32,
     pub panel_selected_bg: u32,
     pub panel_selected_muted: u32,
+    /// Query matches in palette results, unselected and selected.
+    pub panel_match: u32,
+    pub panel_selected_match: u32,
     /// Coloured blobs behind sidebar tab icons.
     pub badge_bg_red: u32,
     pub badge_bg_orange: u32,
@@ -94,6 +97,8 @@ pub const BLACK: Theme = Theme {
     panel_border: 0x34343a,
     panel_selected_bg: 0x2563eb,
     panel_selected_muted: 0xdbeafe,
+    panel_match: 0x60a5fa,
+    panel_selected_match: 0xfde68a,
     badge_bg_red: 0xb04848,
     badge_bg_orange: 0xb8662e,
     badge_bg_yellow: 0xa88a2a,
@@ -135,6 +140,8 @@ pub const DARKSTAR: Theme = Theme {
     panel_border: 0x204a56,
     panel_selected_bg: 0x163f4b,
     panel_selected_muted: 0xa9babf,
+    panel_match: 0x39a8f8,
+    panel_selected_match: 0x39a8f8,
     badge_bg_red: 0xb83a34,
     badge_bg_orange: 0xb5602a,
     badge_bg_yellow: 0x9f7903,

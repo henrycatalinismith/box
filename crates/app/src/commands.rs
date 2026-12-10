@@ -170,6 +170,30 @@ pub fn score(query: &str, name: &str) -> Option<i32> {
     (qi == query.len()).then_some(score)
 }
 
+/// Byte ranges of `name` matched by `query`, picked the same way as in
+/// `score`, with adjacent matches merged into one range.
+pub fn match_ranges(query: &str, name: &str) -> Vec<std::ops::Range<usize>> {
+    let query: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut qi = 0;
+    for (i, c) in name.char_indices() {
+        if qi == query.len() {
+            break;
+        }
+        let lower: Vec<char> = c.to_lowercase().collect();
+        if !query[qi..].starts_with(&lower) {
+            continue;
+        }
+        qi += lower.len();
+        let end = i + c.len_utf8();
+        match ranges.last_mut() {
+            Some(r) if r.end == i => r.end = end,
+            _ => ranges.push(i..end),
+        }
+    }
+    if qi == query.len() { ranges } else { Vec::new() }
+}
+
 /// Palette commands matching `query`, best first. Ties keep table order.
 pub fn filter(query: &str, sidebar_visible: bool) -> Vec<&'static Command> {
     let mut matches: Vec<(i32, &Command)> = COMMANDS
@@ -201,6 +225,14 @@ mod tests {
     fn empty_query_lists_everything_but_the_palette() {
         assert_eq!(names("").len(), COMMANDS.len() - 1);
         assert_eq!(names("")[0], "New Tab");
+    }
+
+    #[test]
+    fn match_ranges_cover_matched_characters() {
+        assert_eq!(match_ranges("sr", "Split Pane Right"), vec![0..1, 11..12]);
+        assert_eq!(match_ranges("split", "Split Pane Right"), vec![0..5]);
+        assert_eq!(match_ranges("", "Split Pane Right"), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(match_ranges("xyz", "Split Pane Right"), Vec::<std::ops::Range<usize>>::new());
     }
 
     #[test]
