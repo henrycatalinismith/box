@@ -2162,6 +2162,10 @@ impl Workspace {
         // Top padding moves the centre of the rest of the header down to the
         // traffic lights' centre.
         let traffic_lights_centre = SIDEBAR_TOGGLE_Y + SIDEBAR_TOGGLE_SIZE / 2.0;
+        let has_new_activity = self.sessions.iter().flat_map(|s| &s.tabs).any(|t| {
+            matches!(t.activity(), Some(zellij::Activity::Blocked | zellij::Activity::Done))
+        });
+        let eye_icon = if has_new_activity { EYE_PLUS_ICON } else { EYE_ICON };
         let header = div()
             .h(px(SIDEBAR_HEADER_HEIGHT))
             .pt(px(2.0 * traffic_lights_centre - SIDEBAR_HEADER_HEIGHT))
@@ -2169,18 +2173,19 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_end()
-            .px_2()
-            .gap_1()
+            .pl_2()
+            .pr_3()
+            .gap_1p5()
             .child(
-                eye_button(self.activity_view)
+                sidebar_header_button("sidebar-activity", eye_icon, self.activity_view, 15.0)
                     .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::ToggleActivity, cx))),
             )
             .child(
-                icon_button("sidebar-palette".into(), "⌘")
+                sidebar_header_button("sidebar-palette", COMMAND_ICON, false, 12.0)
                     .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::CommandPalette, cx))),
             )
             .child(
-                icon_button("sidebar-new-tab".into(), "+")
+                sidebar_header_button("sidebar-new-tab", PLUS_ICON, false, 12.0)
                     .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::NewTab, cx))),
             );
 
@@ -2326,40 +2331,29 @@ fn nerd_icon_button(id: String, icon: &'static str) -> gpui::Stateful<gpui::Div>
         .child(nerd_icon(icon))
 }
 
-/// The button that toggles the sidebar's activity view: an eye drawn as a
-/// lens outline around a pupil.
-fn eye_button(active: bool) -> gpui::Stateful<gpui::Div> {
+const EYE_ICON: &str = "\u{f0208}";
+const EYE_PLUS_ICON: &str = "\u{f086c}";
+const COMMAND_ICON: &str = "\u{f0633}";
+const PLUS_ICON: &str = "\u{f0415}";
+const SIDEBAR_BUTTON_SIZE: f32 = 22.0;
+
+/// A button in the sidebar header. The line height matches the glyph size
+/// so the glyph sits at the button's true centre.
+fn sidebar_header_button(id: &'static str, icon: &'static str, active: bool, icon_size: f32) -> gpui::Stateful<gpui::Div> {
     let theme = crate::config::theme();
-    let (idle, hover) = (rgb(if active { theme.icon_hover } else { theme.icon }), rgb(theme.icon_hover));
     div()
-        .id("sidebar-activity")
-        .group("sidebar-activity")
+        .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .size(px(20.0))
+        .size(px(SIDEBAR_BUTTON_SIZE))
         .rounded_full()
-        .when(active, |d| d.bg(rgb(theme.button_hover_bg)))
-        .hover(|d| d.bg(rgb(theme.button_hover_bg)))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(14.0))
-                .h(px(9.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(idle)
-                .group_hover("sidebar-activity", |d| d.border_color(hover))
-                .child(
-                    div()
-                        .size(px(4.0))
-                        .rounded_full()
-                        .bg(idle)
-                        .group_hover("sidebar-activity", |d| d.bg(hover)),
-                ),
-        )
+        .text_size(px(icon_size))
+        .line_height(px(icon_size))
+        .text_color(rgb(if active { theme.icon_hover } else { theme.icon }))
+        .when(active, |d| d.bg(gpui::rgba(theme.button_hover_bg << 8 | 0x80)))
+        .hover(|d| d.bg(gpui::rgba(theme.button_hover_bg << 8 | 0x80)).text_color(rgb(theme.icon_hover)))
+        .child(nerd_icon(icon))
 }
 
 /// The button that hides and shows the sidebar, next to the traffic
@@ -2377,15 +2371,15 @@ fn sidebar_toggle_button() -> gpui::Stateful<gpui::Div> {
         .hover(|d| d.bg(rgb(crate::config::theme().button_hover_bg)))
         .child(
             div()
-                .w(px(15.0))
-                .h(px(12.0))
-                .rounded(px(2.5))
+                .w(px(16.0))
+                .h(px(13.0))
+                .rounded(px(3.0))
                 .border_1()
                 .border_color(idle)
                 .group_hover("sidebar-toggle", |d| d.border_color(hover))
                 .child(
                     div()
-                        .w(px(4.5))
+                        .w(px(5.0))
                         .h_full()
                         .border_r_1()
                         .border_color(idle)
