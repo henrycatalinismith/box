@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build box.app in target/release.
+# Build Box.app in target/release.
 #
 # Usage: scripts/bundle.sh [--install]
 #   --install  also copy the bundle to ~/Applications
@@ -8,7 +8,7 @@ set -eu
 cd "$(dirname "$0")/.."
 cargo build --release -p box
 
-app=target/release/box.app
+app=target/release/Box.app
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -n 1)
 
 rm -rf "$app"
@@ -21,9 +21,9 @@ cat > "$app/Contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>box</string>
+    <string>Box</string>
     <key>CFBundleDisplayName</key>
-    <string>box</string>
+    <string>Box</string>
     <key>CFBundleIdentifier</key>
     <string>se.catalinismith.box</string>
     <key>CFBundleExecutable</key>
@@ -51,7 +51,7 @@ echo "Built $app"
 
 if [ "${1:-}" = "--install" ]; then
     mkdir -p "$HOME/Applications"
-    rm -rf "$HOME/Applications/box.app"
+    rm -rf "$HOME/Applications/box.app" "$HOME/Applications/Box.app"
     cp -R "$app" "$HOME/Applications/"
-    echo "Installed to ~/Applications/box.app"
+    echo "Installed to ~/Applications/Box.app"
 fi

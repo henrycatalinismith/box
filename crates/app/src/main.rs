@@ -3331,17 +3331,17 @@ fn install_menus(cx: &mut App) {
     ]);
     cx.set_menus(vec![
         Menu {
-            name: "box".into(),
+            name: "Box".into(),
             items: vec![
                 MenuItem::action("Settings…", OpenSettings),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
-                MenuItem::action("Hide box", Hide),
+                MenuItem::action("Hide Box", Hide),
                 MenuItem::action("Hide Others", HideOthers),
                 MenuItem::action("Show All", ShowAll),
                 MenuItem::separator(),
-                MenuItem::action("Quit box", Quit),
+                MenuItem::action("Quit Box", Quit),
             ],
         },
         Menu { name: "Edit".into(), items: vec![MenuItem::action("Paste", Paste)] },
@@ -3378,7 +3378,7 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("box".into()),
+                        title: Some("Box".into()),
                         appears_transparent: true,
                         traffic_light_position: Some(gpui::point(px(TRAFFIC_LIGHTS_INSET), px(TRAFFIC_LIGHTS_INSET))),
                     }),
