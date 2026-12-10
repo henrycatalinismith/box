@@ -88,6 +88,55 @@ const PANE_CHROME_RADIUS: f32 = 4.0;
 const PANE_TITLE_HEIGHT: f32 = 28.0;
 /// Between a pane's title and its content: half a terminal line.
 const PANE_TITLE_GAP: f32 = 8.0;
+/// Width of the grab area over the gap between panes.
+const PANE_HANDLE: f32 = 8.0;
+/// Smallest a pane can be dragged to.
+const PANE_MIN_COLUMNS: f32 = 8.0;
+const PANE_MIN_ROWS: f32 = 2.0;
+
+/// Move the edge after a pane to `target` (a grid column or row). Zellij
+/// only resizes in steps, so step towards it until the next step would
+/// take the edge further away.
+fn resize_edge(session: &str, pane: (u64, bool, String), axis: EdgeAxis, target: usize) -> anyhow::Result<()> {
+    let (id, is_plugin, qualified) = pane;
+    let edge = || -> anyhow::Result<usize> {
+        let panes = zellij::list_panes(session)?;
+        let p = panes
+            .iter()
+            .find(|p| p.id == id && p.is_plugin == is_plugin)
+            .ok_or_else(|| anyhow::anyhow!("pane {qualified} is gone"))?;
+        Ok(match axis {
+            EdgeAxis::Vertical => p.pane_x + p.pane_columns,
+            EdgeAxis::Horizontal => p.pane_y + p.pane_rows,
+        })
+    };
+    let border = match axis {
+        EdgeAxis::Vertical => "right",
+        EdgeAxis::Horizontal => "down",
+    };
+    let resize = |grow: bool| zellij::action(session, &["resize", if grow { "increase" } else { "decrease" }, border, "--pane-id", &qualified]);
+    let mut at = edge()?;
+    for _ in 0..50 {
+        if at == target {
+            break;
+        }
+        let grow = target > at;
+        resize(grow)?;
+        let now = edge()?;
+        if now == at {
+            break;
+        }
+        if (now > target) != (at > target) || now == target {
+            // Crossed the target: keep whichever side is closer.
+            if now.abs_diff(target) > at.abs_diff(target) {
+                resize(!grow)?;
+            }
+            break;
+        }
+        at = now;
+    }
+    Ok(())
+}
 
 /// Where each pane's box goes in the active tab, and the slide towards
 /// those places after a pane is created or closed.
@@ -212,6 +261,8 @@ struct Workspace {
     pane_boxes: PaneBoxes,
     /// Whether the sidebar edge is being dragged.
     resizing_sidebar: bool,
+    /// The pane divider being dragged, if any.
+    pane_drag: Option<PaneDrag>,
     /// Left button went down on a top-edge pane title; dragging moves the window.
     dragging_title: bool,
     /// Tab under the mouse. Tracked here because gpui's hover styles don't
@@ -253,6 +304,44 @@ struct Workspace {
     tab_drag: Option<TabDrag>,
     /// Tab rows sliding vertically: `(from, to, start)` offsets in pixels.
     tab_shifts: HashMap<(String, u64), (f32, f32, Instant)>,
+}
+
+/// Which way a divider between panes runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EdgeAxis {
+    /// Between panes side by side; dragged left and right.
+    Vertical,
+    /// Between panes stacked above each other; dragged up and down.
+    Horizontal,
+}
+
+/// A divider between tiled panes that can be dragged to resize them.
+#[derive(Clone, Debug)]
+struct PaneEdge {
+    axis: EdgeAxis,
+    /// The grid column or row the panes after the edge start at.
+    cell: usize,
+    /// Panes ending at the edge (left of or above it).
+    before: Vec<u64>,
+    /// Panes starting at the edge (right of or below it).
+    after: Vec<u64>,
+    /// Where the drag handle goes, relative to the grid's origin.
+    handle: Bounds<Pixels>,
+}
+
+/// A pane divider being dragged. Only box's chrome moves until the mouse
+/// is released; then zellij resizes once.
+struct PaneDrag {
+    session: String,
+    edge: PaneEdge,
+    /// Mouse position along the drag axis when the drag started.
+    start: Pixels,
+    delta: Pixels,
+    min_delta: Pixels,
+    max_delta: Pixels,
+    /// The mouse is up and zellij is resizing. The boxes stay where they
+    /// were dropped until the new layout arrives, then slide to it.
+    released: bool,
 }
 
 /// A sidebar tab drag in progress.
@@ -421,6 +510,7 @@ impl Workspace {
             sidebar_slide: None,
             pane_boxes: PaneBoxes::default(),
             resizing_sidebar: false,
+            pane_drag: None,
             dragging_title: false,
             hovered_tab: None,
             activity_view: false,
@@ -732,7 +822,16 @@ impl Workspace {
         let Some(tab) = self.active_tab().map(|(s, t)| (s.to_string(), t.id)) else { return };
         let (cw, lh) = terminal_view::cell_size(window);
         let targets = self.pane_box_targets(cw, lh);
-        self.pane_boxes.update(tab, targets);
+        // Once a dropped divider's resize has landed, slide from where the
+        // boxes were dropped rather than jumping back first.
+        if self.frozen.is_none() && self.pane_drag.as_ref().is_some_and(|d| d.released) {
+            let from = targets.keys().filter_map(|&id| Some((id, self.pane_box(id)?))).collect();
+            self.pane_drag = None;
+            self.pane_boxes.update(tab, targets);
+            self.pane_boxes.slide = Some((Instant::now(), from));
+        } else {
+            self.pane_boxes.update(tab, targets);
+        }
         if self.pane_boxes.progress().is_some() {
             window.request_animation_frame();
         }
@@ -742,19 +841,233 @@ impl Workspace {
     /// clipped to them.
     fn painted_regions(&self) -> Option<Vec<terminal_view::Region>> {
         let mut regions = self.pane_regions()?;
-        if self.pane_boxes.progress().is_none() {
+        let sliding = self.pane_boxes.progress().is_some();
+        if !sliding && self.pane_drag.is_none() {
             return Some(regions);
         }
         let ids = self.pane_levels().into_iter().map(|(p, _)| p.id);
         for (region, id) in regions.iter_mut().zip(ids) {
-            let (Some(now), Some(target)) = (self.pane_boxes.current(id), self.pane_boxes.targets.get(&id)) else {
+            let (Some(now), Some(target)) = (self.pane_box(id), self.pane_boxes.targets.get(&id)) else {
                 continue;
             };
-            region.offset_x += now.origin.x - target.origin.x;
-            region.offset_y += now.origin.y - target.origin.y;
+            if sliding {
+                region.offset_x += now.origin.x - target.origin.x;
+                region.offset_y += now.origin.y - target.origin.y;
+            }
             region.clip = Some(now);
         }
         Some(regions)
+    }
+
+    /// Where a pane's box is drawn now, following a divider drag.
+    fn pane_box(&self, id: u64) -> Option<Bounds<Pixels>> {
+        let mut b = self.pane_boxes.current(id)?;
+        let Some(drag) = &self.pane_drag else { return Some(b) };
+        let d = drag.delta;
+        let (before, after) = (drag.edge.before.contains(&id), drag.edge.after.contains(&id));
+        match drag.edge.axis {
+            EdgeAxis::Vertical if before => b.size.width += d,
+            EdgeAxis::Vertical if after => {
+                b.origin.x += d;
+                b.size.width -= d;
+            }
+            EdgeAxis::Horizontal if before => b.size.height += d,
+            EdgeAxis::Horizontal if after => {
+                b.origin.y += d;
+                b.size.height -= d;
+            }
+            _ => {}
+        }
+        Some(b)
+    }
+
+    /// The dividers between the active tab's framed panes.
+    fn pane_edges(&self) -> Vec<PaneEdge> {
+        let panes: Vec<&zellij::Pane> = self.tiled_panes().into_iter().filter(|p| p.has_frame()).collect();
+        let targets = &self.pane_boxes.targets;
+        let mut edges: Vec<PaneEdge> = vec![];
+        for axis in [EdgeAxis::Vertical, EdgeAxis::Horizontal] {
+            // (start, end) along the drag axis and across it, in cells.
+            let along = |p: &zellij::Pane| match axis {
+                EdgeAxis::Vertical => (p.pane_x, p.pane_x + p.pane_columns),
+                EdgeAxis::Horizontal => (p.pane_y, p.pane_y + p.pane_rows),
+            };
+            let across = |p: &zellij::Pane| match axis {
+                EdgeAxis::Vertical => (p.pane_y, p.pane_y + p.pane_rows),
+                EdgeAxis::Horizontal => (p.pane_x, p.pane_x + p.pane_columns),
+            };
+            for a in &panes {
+                for b in &panes {
+                    let cell = along(a).1;
+                    if along(b).0 != cell {
+                        continue;
+                    }
+                    let (a0, a1) = across(a);
+                    let (b0, b1) = across(b);
+                    if a0 >= b1 || b0 >= a1 {
+                        continue;
+                    }
+                    // Grow the edge to every pane on either side that
+                    // overlaps it: zellij moves them together.
+                    let (mut lo, mut hi) = (a0.min(b0), a1.max(b1));
+                    let (mut before, mut after) = (vec![a.id], vec![b.id]);
+                    loop {
+                        let mut grew = false;
+                        for p in &panes {
+                            let (p0, p1) = across(p);
+                            if p0 >= hi || lo >= p1 {
+                                continue;
+                            }
+                            let side = if along(p).1 == cell {
+                                &mut before
+                            } else if along(p).0 == cell {
+                                &mut after
+                            } else {
+                                continue;
+                            };
+                            if !side.contains(&p.id) {
+                                side.push(p.id);
+                                (lo, hi) = (lo.min(p0), hi.max(p1));
+                                grew = true;
+                            }
+                        }
+                        if !grew {
+                            break;
+                        }
+                    }
+                    before.sort();
+                    after.sort();
+                    if edges.iter().any(|e| e.axis == axis && e.cell == cell && e.before == before) {
+                        continue;
+                    }
+                    let boxes = |ids: &[u64]| ids.iter().filter_map(|id| targets.get(id)).copied().collect::<Vec<_>>();
+                    let (bb, ab) = (boxes(&before), boxes(&after));
+                    if bb.is_empty() || ab.is_empty() {
+                        continue;
+                    }
+                    let all = bb.iter().chain(&ab);
+                    let handle = match axis {
+                        EdgeAxis::Vertical => {
+                            let end = bb.iter().map(|b| b.origin.x + b.size.width).fold(px(f32::MIN), Pixels::max);
+                            let start = ab.iter().map(|b| b.origin.x).fold(px(f32::MAX), Pixels::min);
+                            let top = all.clone().map(|b| b.origin.y).fold(px(f32::MAX), Pixels::min);
+                            let bottom = all.map(|b| b.origin.y + b.size.height).fold(px(f32::MIN), Pixels::max);
+                            let mid = (end + start) / 2.0;
+                            Bounds::new(point(mid - px(PANE_HANDLE / 2.0), top), size(px(PANE_HANDLE), bottom - top))
+                        }
+                        EdgeAxis::Horizontal => {
+                            let end = bb.iter().map(|b| b.origin.y + b.size.height).fold(px(f32::MIN), Pixels::max);
+                            let start = ab.iter().map(|b| b.origin.y).fold(px(f32::MAX), Pixels::min);
+                            let left = all.clone().map(|b| b.origin.x).fold(px(f32::MAX), Pixels::min);
+                            let right = all.map(|b| b.origin.x + b.size.width).fold(px(f32::MIN), Pixels::max);
+                            let mid = (end + start) / 2.0;
+                            Bounds::new(point(left, mid - px(PANE_HANDLE / 2.0)), size(right - left, px(PANE_HANDLE)))
+                        }
+                    };
+                    edges.push(PaneEdge { axis, cell, before, after, handle });
+                }
+            }
+        }
+        edges
+    }
+
+    /// Start dragging a divider. The frame freezes until zellij has
+    /// resized the panes after the drag.
+    fn start_pane_drag(&mut self, edge: PaneEdge, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((session, _)) = self.active_tab() else { return };
+        let session = session.to_string();
+        let Some(g) = self.term_geometry.get() else { return };
+        let (min_w, min_h) = (g.cell_width * PANE_MIN_COLUMNS, px(PANE_TITLE_HEIGHT) + g.line_height * PANE_MIN_ROWS);
+        let extent = |ids: &[u64]| {
+            ids.iter()
+                .filter_map(|id| self.pane_boxes.targets.get(id))
+                .map(|b| match edge.axis {
+                    EdgeAxis::Vertical => b.size.width - min_w,
+                    EdgeAxis::Horizontal => b.size.height - min_h,
+                })
+                .fold(px(f32::MAX), Pixels::min)
+                .max(px(0.0))
+        };
+        let (min_delta, max_delta) = (-extent(&edge.before), extent(&edge.after));
+        let start = match edge.axis {
+            EdgeAxis::Vertical => position.x,
+            EdgeAxis::Horizontal => position.y,
+        };
+        self.freeze(cx);
+        self.pane_drag = Some(PaneDrag { session, edge, start, delta: px(0.0), min_delta, max_delta, released: false });
+        cx.notify();
+    }
+
+    fn drag_pane_edge(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.pane_drag.as_mut().filter(|d| !d.released) else { return };
+        let at = match drag.edge.axis {
+            EdgeAxis::Vertical => position.x,
+            EdgeAxis::Horizontal => position.y,
+        };
+        drag.delta = (at - drag.start).clamp(drag.min_delta, drag.max_delta);
+        cx.notify();
+    }
+
+    /// Finish a divider drag: resize in zellij, keeping the frame frozen
+    /// until it has settled.
+    fn drop_pane_edge(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.pane_drag.as_mut().filter(|d| !d.released) else { return };
+        drag.released = true;
+        let Some(g) = self.term_geometry.get() else { return };
+        let drag = self.pane_drag.as_ref().unwrap();
+        let step = match drag.edge.axis {
+            EdgeAxis::Vertical => g.cell_width,
+            EdgeAxis::Horizontal => g.line_height,
+        };
+        let cells = (drag.delta / step).round() as isize;
+        let pane = self
+            .tiled_panes()
+            .into_iter()
+            .find(|p| drag.edge.before.first() == Some(&p.id))
+            .map(|p| (p.id, p.is_plugin, p.qualified_id()));
+        let Some(pane) = pane.filter(|_| cells != 0) else {
+            self.cancel_pane_drag(cx);
+            return;
+        };
+        let target = (drag.edge.cell as isize + cells).max(0) as usize;
+        let (session, axis) = (drag.session.clone(), drag.edge.axis);
+        // A fresh freeze for the resize, so a session list fetched during
+        // the drag isn't taken for the result.
+        self.freeze(cx);
+        if let Some(frozen) = &mut self.frozen {
+            frozen.since = Instant::now();
+        }
+        let freeze = self.frozen.as_ref().map(|f| f.id);
+        let started = self.edits;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    resize_edge(&session, pane, axis, target)?;
+                    zellij::list_sessions()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.layout_pending = false;
+                this.settle(freeze, result, started, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_pane_drag(&mut self, cx: &mut Context<Self>) {
+        if self.pane_drag.take().is_some() {
+            self.thaw(cx);
+        }
+    }
+
+    /// End a freeze that didn't change the layout.
+    fn thaw(&mut self, cx: &mut Context<Self>) {
+        if let Some(Frozen { sessions: Some((result, started)), .. }) = self.frozen.take() {
+            self.apply_sessions(result, started, cx);
+        }
+        cx.notify();
     }
 
     /// The grid cell under a window position, following pane offsets.
@@ -787,6 +1100,9 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_millis(16)).await;
                 let Ok(done) = this.update(cx, |this, cx| {
                     let Some(frozen) = &this.frozen else { return true };
+                    if this.pane_drag.as_ref().is_some_and(|d| !d.released) {
+                        return false;
+                    }
                     let settled = frozen.sessions.is_some() && this.last_output.elapsed() >= LAYOUT_SETTLE;
                     if settled || frozen.since.elapsed() >= LAYOUT_FREEZE_MAX {
                         this.unfreeze(cx);
@@ -1432,6 +1748,13 @@ impl Workspace {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.pane_drag.as_ref().is_some_and(|d| !d.released) {
+            cx.stop_propagation();
+            if event.keystroke.key == "escape" {
+                self.cancel_pane_drag(cx);
+            }
+            return;
+        }
         if self.context_menu.is_some() {
             cx.stop_propagation();
             if event.keystroke.key == "escape" {
@@ -2062,11 +2385,54 @@ impl Workspace {
     /// neighbouring panes, owned by one of them, so boxes are placed from
     /// the content areas and split each divider evenly.
     /// Titles of panes on the top edge act as the window's titlebar.
+    /// Grab areas over the gaps between panes for resizing them.
+    fn render_pane_handles(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        if self.pane_drag.as_ref().is_some_and(|d| d.released) {
+            return vec![];
+        }
+        self.pane_edges()
+            .into_iter()
+            .enumerate()
+            .map(|(i, edge)| {
+                let mut h = edge.handle;
+                if let Some(drag) = &self.pane_drag
+                    && drag.edge.axis == edge.axis
+                    && drag.edge.cell == edge.cell
+                    && drag.edge.before == edge.before
+                {
+                    match edge.axis {
+                        EdgeAxis::Vertical => h.origin.x += drag.delta,
+                        EdgeAxis::Horizontal => h.origin.y += drag.delta,
+                    }
+                }
+                div()
+                    .id(SharedString::from(format!("pane-edge-{i}")))
+                    .absolute()
+                    .left(h.origin.x)
+                    .top(h.origin.y)
+                    .w(h.size.width)
+                    .h(h.size.height)
+                    .map(|d| match edge.axis {
+                        EdgeAxis::Vertical => d.cursor_col_resize(),
+                        EdgeAxis::Horizontal => d.cursor_row_resize(),
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.start_pane_drag(edge.clone(), e.position, cx);
+                        }),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     fn render_pane_chrome(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         self.pane_levels()
             .into_iter()
             .filter(|(p, _)| p.has_frame())
-            .filter_map(|(pane, _)| Some((pane, self.pane_boxes.current(pane.id)?)))
+            .filter_map(|(pane, _)| Some((pane, self.pane_box(pane.id)?)))
             .map(|(pane, bounds)| {
                 let pane_id = pane.id;
                 let qualified = pane.qualified_id();
@@ -2401,6 +2767,7 @@ impl Render for Workspace {
             self.update_pane_boxes(window);
         }
         let regions = self.painted_regions();
+        let has_regions = regions.is_some();
         let chrome = self.has_pane_frames();
         // Keep the grid's size while a layout change is pending.
         if regions.is_some() {
@@ -2451,6 +2818,7 @@ impl Render for Workspace {
                     .absolute()
                     .size_full()
                 })
+                .children(if has_regions { self.render_pane_handles(cx) } else { vec![] })
                 .into_any_element(),
             None => div()
                 .size_full()
@@ -2479,7 +2847,14 @@ impl Render for Workspace {
             .relative()
             .overflow_hidden()
             .when(self.resizing_sidebar, |el| el.cursor_col_resize())
+            .when_some(self.pane_drag.as_ref().filter(|d| !d.released).map(|d| d.edge.axis), |el, axis| match axis {
+                EdgeAxis::Vertical => el.cursor_col_resize(),
+                EdgeAxis::Horizontal => el.cursor_row_resize(),
+            })
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.pane_drag.is_some() {
+                    this.drag_pane_edge(event.position, cx);
+                }
                 if this.resizing_sidebar {
                     let x = f32::from(event.position.x);
                     this.sidebar_width = x.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
@@ -2489,12 +2864,14 @@ impl Render for Workspace {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.drop_pane_edge(cx);
                     if this.resizing_sidebar {
                         this.resizing_sidebar = false;
                         cx.notify();
                     }
                 }),
             )
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.drop_pane_edge(cx)))
             .when(openness > 0.0, |d| {
                 let sidebar = self.render_sidebar(cx);
                 if sliding {
