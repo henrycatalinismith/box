@@ -21,8 +21,8 @@ pub struct Palette {
     pub close_confirm: Option<CloseConfirm>,
     /// Whether the whole query is selected, so typing replaces it.
     pub all_selected: bool,
-    /// When set, the palette picks the layout for a new session.
-    pub layouts: Option<Vec<zellij::UserLayout>>,
+    /// When set, the palette picks the session template for a new session.
+    pub templates: Option<Vec<zellij::SessionTemplate>>,
 }
 
 pub struct CloseConfirm {
@@ -41,7 +41,7 @@ pub enum Item<'a> {
     Tab(u64, &'a str, Reason),
     CloseSession,
     BlankSession,
-    Layout(&'a zellij::UserLayout),
+    Template(&'a zellij::SessionTemplate),
 }
 
 #[derive(Clone, Debug)]
@@ -59,7 +59,7 @@ pub enum Outcome {
     Rename(RenameTarget, String),
     JumpToTab(String, u64),
     CloseSession(String),
-    NewSession(Option<zellij::UserLayout>),
+    NewSession(Option<zellij::SessionTemplate>),
 }
 
 impl Palette {
@@ -76,21 +76,21 @@ impl Palette {
         Self { selected, close_confirm: Some(CloseConfirm { session, tabs }), ..Default::default() }
     }
 
-    /// Picks the layout for a new session, starting on Blank Session.
-    pub fn layout_picker(layouts: Vec<zellij::UserLayout>) -> Self {
-        Self { layouts: Some(layouts), ..Default::default() }
+    /// Picks the template for a new session, starting on Blank Session.
+    pub fn session_picker(templates: Vec<zellij::SessionTemplate>) -> Self {
+        Self { templates: Some(templates), ..Default::default() }
     }
 
     pub fn results(&self) -> Vec<Item<'_>> {
         if self.rename.is_some() {
             return vec![];
         }
-        if let Some(layouts) = &self.layouts {
+        if let Some(templates) = &self.templates {
             let q = self.query.to_lowercase();
             let blank = "blank session".contains(&q).then_some(Item::BlankSession);
             return blank
                 .into_iter()
-                .chain(layouts.iter().filter(|l| l.name.to_lowercase().contains(&q)).map(Item::Layout))
+                .chain(templates.iter().filter(|t| t.name.to_lowercase().contains(&q)).map(Item::Template))
                 .collect();
         }
         if let Some(confirm) = &self.close_confirm {
@@ -115,7 +115,7 @@ impl Palette {
             Some(Item::Tab(id, _, _)) => Outcome::JumpToTab(session, *id),
             Some(Item::CloseSession) => Outcome::CloseSession(session),
             Some(Item::BlankSession) => Outcome::NewSession(None),
-            Some(Item::Layout(layout)) => Outcome::NewSession(Some((*layout).clone())),
+            Some(Item::Template(template)) => Outcome::NewSession(Some((*template).clone())),
             None => Outcome::Handled,
         }
     }
@@ -205,7 +205,7 @@ pub fn render(
             let placeholder = match (&palette.rename, &palette.close_confirm) {
                 (Some(_), _) => "New name".to_string(),
                 (_, Some(c)) => format!("Did you mean to close {}?", c.session),
-                _ if palette.layouts.is_some() => "New session from layout".to_string(),
+                _ if palette.templates.is_some() => "New session".to_string(),
                 _ => "Search commands".to_string(),
             };
             d.child(caret()).child(div().text_color(rgb(crate::config::theme().muted_text)).child(placeholder))
@@ -230,7 +230,7 @@ pub fn render(
         .flex_col()
         .gap_0p5();
     if results.is_empty() {
-        let empty = if palette.layouts.is_some() { "No matching layouts" } else { "No matching commands" };
+        let empty = if palette.templates.is_some() { "No matching sessions" } else { "No matching commands" };
         list = list.child(div().px_3().py_2().text_sm().text_color(rgb(crate::config::theme().muted_text)).child(empty));
     }
     for (i, item) in results.iter().enumerate() {
@@ -270,8 +270,8 @@ pub fn render(
             Item::BlankSession => {
                 row.child(highlighted("Blank Session", substring_range(&palette.query, "Blank Session").into_iter().collect(), accent))
             }
-            Item::Layout(layout) => {
-                row.child(highlighted(&layout.name, substring_range(&palette.query, &layout.name).into_iter().collect(), accent))
+            Item::Template(template) => {
+                row.child(highlighted(&template.name, substring_range(&palette.query, &template.name).into_iter().collect(), accent))
             }
         };
         let separate = matches!(item, Item::CloseSession) && i > 0;

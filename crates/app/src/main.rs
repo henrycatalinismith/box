@@ -253,8 +253,9 @@ struct Workspace {
     edits: u64,
     /// Sessions the app has started that zellij may not list yet.
     pending_sessions: HashSet<String>,
-    /// Layout files for pending sessions, used when they're first attached.
-    pending_layouts: HashMap<String, std::path::PathBuf>,
+    /// Session template files for pending sessions, used when they're
+    /// first attached.
+    pending_templates: HashMap<String, std::path::PathBuf>,
     active: Option<String>,
     collapsed: HashSet<String>,
     terminals: HashMap<String, Arc<Terminal>>,
@@ -550,7 +551,7 @@ impl Workspace {
             sessions: vec![],
             edits: 0,
             pending_sessions: HashSet::new(),
-            pending_layouts: HashMap::new(),
+            pending_templates: HashMap::new(),
             active: None,
             collapsed: HashSet::new(),
             terminals: HashMap::new(),
@@ -1433,8 +1434,8 @@ impl Workspace {
     fn activate(&mut self, name: &str, cx: &mut Context<Self>) {
         let dead = self.terminals.get(name).is_some_and(|t| t.has_exited());
         if dead || !self.terminals.contains_key(name) {
-            let layout = self.pending_layouts.remove(name);
-            let argv = match zellij::attach_command(name, layout.as_deref()) {
+            let template = self.pending_templates.remove(name);
+            let argv = match zellij::attach_command(name, template.as_deref()) {
                 Ok(argv) => argv,
                 Err(e) => {
                     self.show_error(format!("attach {name}: {e}"), cx);
@@ -1758,29 +1759,29 @@ impl Workspace {
         }
     }
 
-    /// Start a new session, first asking which layout to use if the user
-    /// has any in ~/.config/box/layouts.
+    /// Start a new session, first asking which template to use if the user
+    /// has any in ~/.config/box/sessions.
     fn new_session(&mut self, cx: &mut Context<Self>) {
-        let layouts = zellij::user_layouts();
-        if layouts.is_empty() {
+        let templates = zellij::session_templates();
+        if templates.is_empty() {
             self.start_session(None, cx);
             return;
         }
         self.context_menu = None;
-        self.palette = Some(Palette::layout_picker(layouts));
+        self.palette = Some(Palette::session_picker(templates));
         cx.notify();
     }
 
-    /// Start a session and switch to it. One from a layout is named after
+    /// Start a session and switch to it. One from a template is named after
     /// it, and a blank one gets a generated name.
-    fn start_session(&mut self, layout: Option<zellij::UserLayout>, cx: &mut Context<Self>) {
+    fn start_session(&mut self, template: Option<zellij::SessionTemplate>, cx: &mut Context<Self>) {
         let taken = |n: &str| self.sessions.iter().any(|s| s.name == n);
-        let name = match &layout {
-            Some(l) => layout_session_name(&l.name, taken),
+        let name = match &template {
+            Some(t) => template_session_name(&t.name, taken),
             None => new_session_name(taken),
         };
-        if let Some(l) = layout {
-            self.pending_layouts.insert(name.clone(), l.path);
+        if let Some(t) = template {
+            self.pending_templates.insert(name.clone(), t.path);
         }
         self.sessions.push(Session { name: name.clone(), tabs: vec![], stale: false });
         self.pending_sessions.insert(name.clone());
@@ -1961,7 +1962,7 @@ impl Workspace {
             palette::Outcome::Rename(target, name) => self.rename(target, name, cx),
             palette::Outcome::JumpToTab(session, tab_id) => self.select_tab(&session, tab_id, cx),
             palette::Outcome::CloseSession(session) => self.close_session(&session, cx),
-            palette::Outcome::NewSession(layout) => self.start_session(layout, cx),
+            palette::Outcome::NewSession(template) => self.start_session(template, cx),
         }
     }
 
@@ -2486,11 +2487,11 @@ impl Workspace {
     }
 }
 
-/// `layout`, or `layout-2`, `layout-3`… if that's taken.
-fn layout_session_name(layout: &str, taken: impl Fn(&str) -> bool) -> String {
-    let name: String = layout.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+/// `template`, or `template-2`, `template-3`… if that's taken.
+fn template_session_name(template: &str, taken: impl Fn(&str) -> bool) -> String {
+    let name: String = template.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
     let name = name.trim_start_matches('-');
-    let name = if name.is_empty() { "layout" } else { name };
+    let name = if name.is_empty() { "session" } else { name };
     (1..).map(|i| if i == 1 { name.to_string() } else { format!("{name}-{i}") }).find(|n| !taken(n)).unwrap()
 }
 
@@ -3579,14 +3580,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{landing_index, layout_session_name};
+    use super::{landing_index, template_session_name};
 
     #[test]
-    fn layout_sessions_are_named_after_the_layout() {
-        assert_eq!(layout_session_name("dotfiles", |_| false), "dotfiles");
-        assert_eq!(layout_session_name("dotfiles", |n| n == "dotfiles" || n == "dotfiles-2"), "dotfiles-3");
-        assert_eq!(layout_session_name("my layout", |_| false), "my-layout");
-        assert_eq!(layout_session_name("-x", |_| false), "x");
+    fn template_sessions_are_named_after_the_template() {
+        assert_eq!(template_session_name("dotfiles", |_| false), "dotfiles");
+        assert_eq!(template_session_name("dotfiles", |n| n == "dotfiles" || n == "dotfiles-2"), "dotfiles-3");
+        assert_eq!(template_session_name("my template", |_| false), "my-template");
+        assert_eq!(template_session_name("-x", |_| false), "x");
     }
 
     #[test]
