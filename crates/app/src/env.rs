@@ -20,8 +20,26 @@ pub fn fix_launch_environment() {
     }
     if ["LC_ALL", "LC_CTYPE", "LANG"].iter().all(|v| env::var_os(v).is_none()) {
         // Without a UTF-8 locale zellij and shells mangle non-ASCII text.
-        unsafe { env::set_var("LANG", "en_US.UTF-8") };
+        let lang = user_locale().unwrap_or_else(|| "en_US.UTF-8".into());
+        unsafe { env::set_var("LANG", lang) };
     }
+}
+
+/// The user's macOS region setting as a UTF-8 locale, e.g. en_GB.UTF-8,
+/// if the system has that locale.
+fn user_locale() -> Option<String> {
+    let out = run_with_timeout(Command::new("defaults").args(["read", "-g", "AppleLocale"]), Duration::from_secs(1))?;
+    let locale = posix_locale(&out)?;
+    Path::new("/usr/share/locale").join(&locale).is_dir().then_some(locale)
+}
+
+/// "en_GB@rg=gbzzzz" → "en_GB.UTF-8". Script tags like zh-Hans_CN are
+/// dropped: zh_CN.UTF-8.
+fn posix_locale(apple: &str) -> Option<String> {
+    let id = apple.trim().split('@').next()?;
+    let (lang, region) = id.split_once('_')?;
+    let lang = lang.split('-').next()?;
+    (!lang.is_empty() && !region.is_empty()).then(|| format!("{lang}_{region}.UTF-8"))
 }
 
 fn on_path(program: &str) -> bool {
@@ -104,5 +122,13 @@ mod tests {
         assert_eq!(between_markers(&out), Some("/opt/homebrew/bin:/usr/bin"));
         assert_eq!(between_markers("no markers"), None);
         assert_eq!(between_markers(&format!("{MARKER}{MARKER}")), None);
+    }
+
+    #[test]
+    fn apple_locales_become_posix_ones() {
+        assert_eq!(posix_locale("en_GB\n").as_deref(), Some("en_GB.UTF-8"));
+        assert_eq!(posix_locale("en_US@rg=sezzzz").as_deref(), Some("en_US.UTF-8"));
+        assert_eq!(posix_locale("zh-Hans_CN").as_deref(), Some("zh_CN.UTF-8"));
+        assert_eq!(posix_locale("en"), None);
     }
 }
