@@ -244,6 +244,9 @@ impl Workspace {
                 }
                 while wake_rx.try_recv().is_ok() {}
                 let Ok(()) = this.update(cx, |this, cx| {
+                    for term in this.terminals.values() {
+                        term.rearm_wake();
+                    }
                     this.handle_exited_client(cx);
                     this.handle_ui_events(cx);
                     let mut dirty = this.active_terminal().is_some_and(|t| t.take_dirty());

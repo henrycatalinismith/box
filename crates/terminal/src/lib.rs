@@ -215,6 +215,9 @@ pub struct Terminal {
     resizer: mpsc::Sender<PtySize>,
     size: Arc<Mutex<Size>>,
     dirty: Arc<AtomicBool>,
+    /// Set when the reader has woken the UI for new output, until the UI
+    /// calls `rearm_wake`.
+    woken: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     ui_events: Arc<Mutex<Vec<UiEvent>>>,
 }
@@ -260,6 +263,7 @@ impl Terminal {
         };
         let term = Arc::new(Mutex::new(Term::new(Config::default(), &size, listener)));
         let dirty = Arc::new(AtomicBool::new(true));
+        let woken = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
 
         {
@@ -267,6 +271,7 @@ impl Terminal {
             let replies = writer.clone();
             let color_requests = color_requests.clone();
             let dirty = dirty.clone();
+            let woken = woken.clone();
             let exited = exited.clone();
             thread::spawn(move || {
                 let mut parser: Processor = Processor::new();
@@ -285,7 +290,11 @@ impl Terminal {
                             }
                             answer_color_requests(&term, &color_requests, &replies);
                             dirty.store(true, Ordering::Release);
-                            wake();
+                            // One wake until the UI calls `rearm_wake`, rather
+                            // than one per read.
+                            if !woken.swap(true, Ordering::AcqRel) {
+                                wake();
+                            }
                         }
                     }
                 }
@@ -302,6 +311,7 @@ impl Terminal {
             resizer: spawn_resizer(pair.master),
             size: shared_size,
             dirty,
+            woken,
             exited,
             ui_events,
         })
@@ -332,6 +342,11 @@ impl Terminal {
     /// Events the program has sent for the UI since the last call.
     pub fn take_ui_events(&self) -> Vec<UiEvent> {
         std::mem::take(&mut *lock(&self.ui_events))
+    }
+
+    /// Let the next output wake the UI again. Call before handling a wake.
+    pub fn rearm_wake(&self) {
+        self.woken.store(false, Ordering::Release);
     }
 
     pub fn take_dirty(&self) -> bool {
