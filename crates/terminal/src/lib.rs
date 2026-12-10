@@ -223,6 +223,19 @@ pub struct Terminal {
 /// UI: new output, events from the program, or the program exiting.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// Bold text in one of the 8 basic colours is shown in its bright
+/// version, as most terminals do and many programs expect.
+fn bright_if_bold(color: Color, flags: Flags) -> Color {
+    if !flags.contains(Flags::BOLD) {
+        return color;
+    }
+    match color {
+        Color::Named(n) if (n as usize) < 8 => Color::Named(n.to_bright()),
+        Color::Indexed(i) if i < 8 => Color::Indexed(i + 8),
+        c => c,
+    }
+}
+
 impl Terminal {
     pub fn spawn(cmd: CommandBuilder, cols: usize, rows: usize) -> Result<Self> {
         Self::spawn_with_wake(cmd, cols, rows, Arc::new(|| {}))
@@ -413,7 +426,7 @@ impl Terminal {
             if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
             }
-            let (mut fg, mut bg) = (resolve(cell.fg), resolve(cell.bg));
+            let (mut fg, mut bg) = (resolve(bright_if_bold(cell.fg, cell.flags)), resolve(cell.bg));
             // Dim the foreground towards the background before swapping,
             // so dim + inverse dims the text, not the highlight.
             if cell.flags.contains(Flags::DIM) {
@@ -803,5 +816,15 @@ mod tests {
         let term = run(r"printf '\033]52;c;aGVsbG8=\007'");
         assert_eq!(term.take_ui_events(), vec![UiEvent::Copy("hello".into())]);
         assert!(term.take_ui_events().is_empty());
+    }
+
+    #[test]
+    fn bold_basic_colours_are_bright() {
+        let bold = Flags::BOLD;
+        assert_eq!(bright_if_bold(Color::Named(NamedColor::Red), bold), Color::Named(NamedColor::BrightRed));
+        assert_eq!(bright_if_bold(Color::Indexed(4), bold), Color::Indexed(12));
+        assert_eq!(bright_if_bold(Color::Indexed(100), bold), Color::Indexed(100));
+        assert_eq!(bright_if_bold(Color::Named(NamedColor::Foreground), bold), Color::Named(NamedColor::Foreground));
+        assert_eq!(bright_if_bold(Color::Named(NamedColor::Red), Flags::empty()), Color::Named(NamedColor::Red));
     }
 }
