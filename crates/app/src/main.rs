@@ -761,7 +761,6 @@ impl Workspace {
             return None;
         }
         let extra = self.title_extra();
-        let dim = self.unfocused_dim();
         Some(
             self.pane_levels()
                 .into_iter()
@@ -775,7 +774,7 @@ impl Workspace {
                     offset_x: px(0.0),
                     offset_y: extra * (level + 1) as f32,
                     clip: None,
-                    dim: if p.is_focused { 0.0 } else { dim },
+                    dim: self.pane_dim(p.is_focused),
                 })
                 .collect(),
         )
@@ -786,6 +785,23 @@ impl Workspace {
     fn unfocused_dim(&self) -> f32 {
         let terminals = self.tiled_panes().iter().filter(|p| !p.is_plugin).count();
         if terminals > 1 { crate::config::theme().unfocused_pane_dim } else { 0.0 }
+    }
+
+    /// How much to darken every pane while the palette is open over them.
+    fn overlay_dim(&self) -> f32 {
+        if self.palette.is_some() { crate::config::theme().overlay_pane_dim } else { 0.0 }
+    }
+
+    /// How much to darken a pane: every pane while the palette is open,
+    /// otherwise unfocused ones in tabs with several terminal panes.
+    fn pane_dim(&self, focused: bool) -> f32 {
+        if self.palette.is_some() {
+            self.overlay_dim()
+        } else if focused {
+            0.0
+        } else {
+            self.unfocused_dim()
+        }
     }
 
     /// Each framed pane's box, relative to the grid's origin. Boxes reach
@@ -2509,7 +2525,7 @@ impl Workspace {
                                 this.close_pane(Some(qualified.clone()), cx);
                             })),
                     );
-                let dim = if pane.is_focused { 0.0 } else { self.unfocused_dim() };
+                let dim = self.pane_dim(pane.is_focused);
                 div()
                     .absolute()
                     .left(bounds.origin.x)
@@ -2806,6 +2822,7 @@ impl Render for Workspace {
                     self.hidden_rows(),
                     self.active_tab().and_then(|(_, tab)| tab.bottom_bar()).map(|p| p.pane_y),
                     self.frozen.as_ref().map(|f| f.snapshot.clone()),
+                    self.overlay_dim(),
                 ))
                 .child({
                     let (focus, entity) = (self.focus.clone(), cx.entity());

@@ -359,6 +359,7 @@ pub fn terminal_element(
     hidden_rows: usize,
     bar_row: Option<usize>,
     frozen: Option<Arc<Snapshot>>,
+    dim: f32,
 ) -> impl IntoElement {
     canvas(
         move |bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
@@ -385,7 +386,7 @@ pub fn terminal_element(
                 offset_x: px(0.0),
                 offset_y: px(0.0),
                 clip: None,
-                dim: 0.0,
+                dim,
             };
             let regions = match regions.filter(|rs| {
                 rs.iter().all(|r| r.rect.x + r.rect.cols <= snap.cols && r.rect.y + r.rect.rows <= visible_rows)
@@ -428,6 +429,7 @@ pub fn terminal_element(
                 && cursor.row < snap.rows
                 && cursor.col < snap.cols
                 && let Some(region) = regions.iter().find(|r| r.rect.contains(cursor.col, cursor.row))
+                && region.dim == 0.0
             {
                 let shifted = point(origin.x + region.offset_x, origin.y + region.offset_y);
                 clipped(region, window, &mut |window| {
