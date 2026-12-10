@@ -10,6 +10,7 @@ mod palette;
 mod settings;
 mod terminal_view;
 mod theme;
+mod window_state;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -262,6 +263,10 @@ struct Workspace {
     pane_boxes: PaneBoxes,
     /// Whether the sidebar edge is being dragged.
     resizing_sidebar: bool,
+    /// The window's bounds as last reported, for saving with the sidebar width.
+    window_bounds: WindowBounds,
+    /// Bumped on each change to window state so only the last of a burst is saved.
+    window_state_edits: usize,
     /// The pane divider being dragged, if any.
     pane_drag: Option<PaneDrag>,
     /// Left button went down on a top-edge pane title; dragging moves the window.
@@ -517,6 +522,12 @@ impl Workspace {
         })
         .detach();
 
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.window_bounds = window.window_bounds();
+            this.save_window_state(cx);
+        })
+        .detach();
+
         cx.observe_window_activation(window, |this, window, _| {
             this.window_active = window.is_window_active();
             if let Some(term) = this.active_terminal() {
@@ -536,7 +547,11 @@ impl Workspace {
             collapsed: HashSet::new(),
             terminals: HashMap::new(),
             error: None,
-            sidebar_width: SIDEBAR_WIDTH,
+            sidebar_width: window_state::load()
+                .and_then(|s| s.sidebar_width)
+                .map_or(SIDEBAR_WIDTH, |w| w.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)),
+            window_bounds: window.window_bounds(),
+            window_state_edits: 0,
             sidebar_visible: true,
             sidebar_slide: None,
             pane_boxes: PaneBoxes::default(),
@@ -1824,6 +1839,25 @@ impl Workspace {
         }
     }
 
+    /// Save the window geometry and sidebar width once changes settle.
+    fn save_window_state(&mut self, cx: &mut Context<Self>) {
+        self.window_state_edits += 1;
+        let edit = self.window_state_edits;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            let Ok(Some(state)) = this.read_with(cx, |this, _| {
+                (this.window_state_edits == edit).then_some(window_state::WindowState {
+                    bounds: this.window_bounds,
+                    sidebar_width: Some(this.sidebar_width),
+                })
+            }) else {
+                return;
+            };
+            cx.background_executor().spawn(async move { window_state::save(state) }).await;
+        })
+        .detach();
+    }
+
     /// How far open the sidebar is, from 0 (hidden) to 1 (shown), partway
     /// through a slide.
     fn sidebar_openness(&self) -> f32 {
@@ -2357,6 +2391,7 @@ impl Workspace {
             .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
                 if event.click_count() == 2 {
                     this.sidebar_width = SIDEBAR_WIDTH;
+                    this.save_window_state(cx);
                     cx.notify();
                 }
             }));
@@ -3273,6 +3308,7 @@ impl Render for Workspace {
                     this.drop_pane_edge(cx);
                     if this.resizing_sidebar {
                         this.resizing_sidebar = false;
+                        this.save_window_state(cx);
                         cx.notify();
                     }
                 }),
@@ -3416,11 +3452,21 @@ fn main() {
         if let Err(e) = fonts::register(SYMBOLS_FONT) {
             eprintln!("couldn't load the embedded symbols font: {e}");
         }
-        let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
+        let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
+        let window_bounds = match window_state::load().map(|s| s.bounds) {
+            Some(saved @ (WindowBounds::Windowed(b) | WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b))) => {
+                if window_state::visible_on(b, &displays) {
+                    saved
+                } else {
+                    WindowBounds::Windowed(Bounds::centered(None, b.size, cx))
+                }
+            }
+            None => WindowBounds::Windowed(Bounds::centered(None, size(px(1200.0), px(800.0)), cx)),
+        };
         let window = cx
             .open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(window_bounds),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Box".into()),
                         appears_transparent: true,
