@@ -5,15 +5,13 @@ use std::rc::Rc;
 use gpui::{Div, KeyDownEvent, MouseButton, SharedString, div, prelude::*, px, rgb};
 use kdl::KdlValue;
 
-use crate::config;
+use crate::config::{self, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::theme::THEMES;
 
 const ROWS: usize = 3;
 const THEME_ROW: usize = 0;
 const FAMILY_ROW: usize = 1;
 const SIZE_ROW: usize = 2;
-const MIN_FONT_SIZE: f32 = 6.0;
-const MAX_FONT_SIZE: f32 = 72.0;
 
 pub struct Settings {
     pub selected: usize,

@@ -29,6 +29,9 @@ impl Default for Config {
     }
 }
 
+pub const MIN_FONT_SIZE: f32 = 6.0;
+pub const MAX_FONT_SIZE: f32 = 72.0;
+
 static CURRENT: RwLock<Option<Config>> = RwLock::new(None);
 
 /// Why the file couldn't be applied, if it couldn't.
@@ -137,7 +140,10 @@ fn parse(text: &str) -> Result<Config, String> {
     }
     if let Some(v) = doc.get_arg("font-size") {
         let size = v.as_float().or_else(|| v.as_integer().map(|i| i as f64)).ok_or("font-size should be a number")?;
-        config.font_size = size as f32;
+        if !size.is_finite() {
+            return Err("font-size should be a number".into());
+        }
+        config.font_size = (size as f32).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
     }
     if let Some(v) = doc.get_arg("theme") {
         let name = v.as_string().ok_or("theme should be a string")?;
@@ -158,5 +164,15 @@ mod tests {
         let out = edit(&out, "font-family", KdlValue::String("SF Mono".into())).unwrap();
         assert_eq!(out, "// mine\nfont-size 13\ntheme darkstar\nfont-family \"SF Mono\"\n");
         assert_eq!(edit("", "font-size", KdlValue::Integer(14)).unwrap(), "font-size 14\n");
+    }
+
+    #[test]
+    fn font_size_is_kept_in_range() {
+        assert_eq!(parse("font-size 0").unwrap().font_size, MIN_FONT_SIZE);
+        assert_eq!(parse("font-size -5").unwrap().font_size, MIN_FONT_SIZE);
+        assert_eq!(parse("font-size 1e9").unwrap().font_size, MAX_FONT_SIZE);
+        assert_eq!(parse("font-size 14.5").unwrap().font_size, 14.5);
+        assert!(parse("font-size #nan").is_err());
+        assert!(parse("font-size #inf").is_err());
     }
 }
