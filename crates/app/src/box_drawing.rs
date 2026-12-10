@@ -6,7 +6,7 @@
 //! between rows and misaligned joins. Drawing them from the cell geometry
 //! makes adjacent cells meet seamlessly.
 
-use gpui::{Bounds, Hsla, Pixels, Window, fill, point, px, size};
+use gpui::{Bounds, Hsla, PathBuilder, Pixels, Window, fill, point, px, size};
 
 /// Line weight in each direction.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,19 +26,19 @@ fn lines(c: char) -> Option<[W; 4]> {
         '━' | '┅' | '┉' | '╍' => [N, H, N, H],
         '│' | '┆' | '┊' | '╎' => [L, N, L, N],
         '┃' | '┇' | '┋' | '╏' => [H, N, H, N],
-        '┌' | '╭' => [N, L, L, N],
+        '┌' => [N, L, L, N],
         '┍' => [N, H, L, N],
         '┎' => [N, L, H, N],
         '┏' => [N, H, H, N],
-        '┐' | '╮' => [N, N, L, L],
+        '┐' => [N, N, L, L],
         '┑' => [N, N, L, H],
         '┒' => [N, N, H, L],
         '┓' => [N, N, H, H],
-        '└' | '╰' => [L, L, N, N],
+        '└' => [L, L, N, N],
         '┕' => [L, H, N, N],
         '┖' => [H, L, N, N],
         '┗' => [H, H, N, N],
-        '┘' | '╯' => [L, N, N, L],
+        '┘' => [L, N, N, L],
         '┙' => [L, N, N, H],
         '┚' => [H, N, N, L],
         '┛' => [H, N, N, H],
@@ -176,8 +176,20 @@ fn blocks(c: char) -> Option<(&'static [(f32, f32, f32, f32)], f32)> {
     })
 }
 
+/// Horizontal and vertical directions (+1 right/down, -1 left/up) of the
+/// rounded corners.
+fn arc(c: char) -> Option<(f32, f32)> {
+    Some(match c {
+        '╭' => (1.0, 1.0),
+        '╮' => (-1.0, 1.0),
+        '╯' => (-1.0, -1.0),
+        '╰' => (1.0, -1.0),
+        _ => return None,
+    })
+}
+
 pub fn is_drawn(c: char) -> bool {
-    lines(c).is_some() || blocks(c).is_some()
+    arc(c).is_some() || lines(c).is_some() || blocks(c).is_some()
 }
 
 /// Paint `c` filling `cell` in `color`. Returns false if `c` isn't one of
@@ -190,6 +202,32 @@ pub fn paint(c: char, cell: Bounds<Pixels>, color: Hsla, window: &mut Window) ->
     let y0 = snap(f32::from(cell.origin.y));
     let x1 = snap(f32::from(cell.origin.x + cell.size.width));
     let y1 = snap(f32::from(cell.origin.y + cell.size.height));
+    // Stroke widths in whole device pixels, scaled with the cell size.
+    let light = (((x1 - x0) / 8.0 * scale).round().max(1.0)) / scale;
+
+    if let Some((dx, dy)) = arc(c) {
+        // Centre line of the strokes, matching the straight lines' position.
+        let xm = snap((x0 + x1) / 2.0 - light / 2.0) + light / 2.0;
+        let ym = snap((y0 + y1) / 2.0 - light / 2.0) + light / 2.0;
+        let r = (x1 - x0).min(y1 - y0) / 2.0;
+        let k = r * (1.0 - 0.552_284_8);
+        let xe = if dx > 0.0 { x1 } else { x0 };
+        let ye = if dy > 0.0 { y1 } else { y0 };
+        let mut path = PathBuilder::stroke(px(light));
+        path.move_to(point(px(xe), px(ym)));
+        path.line_to(point(px(xm + dx * r), px(ym)));
+        path.cubic_bezier_to(
+            point(px(xm), px(ym + dy * r)),
+            point(px(xm + dx * k), px(ym)),
+            point(px(xm), px(ym + dy * k)),
+        );
+        path.line_to(point(px(xm), px(ye)));
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+        return true;
+    }
+
     let mut rect = |l: f32, t: f32, r: f32, b: f32, color: Hsla| {
         if r > l && b > t {
             window.paint_quad(fill(Bounds::new(point(px(l), px(t)), size(px(r - l), px(b - t))), color));
@@ -205,8 +243,6 @@ pub fn paint(c: char, cell: Bounds<Pixels>, color: Hsla, window: &mut Window) ->
     }
 
     let Some([up, right, down, left]) = lines(c) else { return false };
-    // Stroke widths in whole device pixels, scaled with the cell size.
-    let light = (((x1 - x0) / 8.0 * scale).round().max(1.0)) / scale;
     let heavy = light * 2.0;
     let gap = light; // between the strokes of a double line
     let (cx, cy) = (snap((x0 + x1) / 2.0 - light / 2.0), snap((y0 + y1) / 2.0 - light / 2.0));
@@ -264,7 +300,7 @@ mod tests {
 
     #[test]
     fn covers_the_ranges() {
-        // Every box-drawing character except the diagonals and arcs that
+        // Every box-drawing character except the diagonals that
         // fall back to the font, and every block element.
         let drawn = ('\u{2500}'..='\u{257F}').filter(|&c| is_drawn(c)).count();
         assert_eq!(drawn, 128 - 3);
