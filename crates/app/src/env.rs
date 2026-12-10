@@ -25,41 +25,81 @@ pub fn fix_launch_environment() {
 }
 
 fn on_path(program: &str) -> bool {
-    env::var_os("PATH").is_some_and(|paths| env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+    has_program(&env::var_os("PATH").unwrap_or_default(), program)
 }
 
-/// PATH as the user's login shell sets it up (e.g. via `brew shellenv` in
-/// .zprofile). Falls back to common Homebrew locations if that fails.
+fn has_program(path: &std::ffi::OsStr, program: &str) -> bool {
+    env::split_paths(path).any(|dir| dir.join(program).is_file())
+}
+
+/// Printed around PATH so anything else the shell's startup files print
+/// can be ignored.
+const MARKER: &str = "__BOX_PATH__";
+
+/// PATH as the user's shell sets it up (e.g. via `brew shellenv` in
+/// .zprofile). A login shell is tried first; if zellij still isn't on its
+/// PATH, an interactive one too, which also reads .zshrc. Falls back to
+/// common install locations if neither finds zellij.
 fn login_shell_path() -> Option<String> {
     let shell = env::var("SHELL").ok().filter(|s| Path::new(s).is_file()).unwrap_or("/bin/zsh".into());
-    let from_shell = run_with_timeout(
-        Command::new(shell).args(["-l", "-c", "printf %s \"$PATH\""]),
-        Duration::from_secs(3),
-    )
-    .filter(|p| !p.is_empty());
+    let script = format!("printf '{MARKER}%s{MARKER}' \"$PATH\"");
+    let from_shell = [&["-l", "-c"][..], &["-l", "-i", "-c"][..]].iter().find_map(|flags| {
+        let out = run_with_timeout(Command::new(&shell).args(*flags).arg(&script), Duration::from_secs(3))?;
+        let path = between_markers(&out)?;
+        has_program(path.as_ref(), "zellij").then(|| path.to_string())
+    });
     from_shell.or_else(|| {
         let current = env::var("PATH").unwrap_or_default();
-        Some(format!("/opt/homebrew/bin:/usr/local/bin:{current}"))
+        let home = env::var("HOME").unwrap_or_default();
+        Some(format!("/opt/homebrew/bin:/usr/local/bin:{home}/.cargo/bin:{home}/.nix-profile/bin:{current}"))
     })
+}
+
+fn between_markers(out: &str) -> Option<&str> {
+    let start = out.find(MARKER)? + MARKER.len();
+    let len = out[start..].find(MARKER)?;
+    Some(&out[start..start + len]).filter(|p| !p.is_empty())
 }
 
 /// Stdout of `cmd`, or None if it fails or takes longer than `timeout`
 /// (a broken shell config shouldn't stop the app from starting).
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<String> {
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    // Read while the shell runs, so a noisy profile can't fill the pipe
+    // and block it.
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
+        out
+    });
     let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait().ok()? {
-            Some(status) if status.success() => break,
-            Some(_) => return None,
-            None if Instant::now() > deadline => {
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() <= deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
                 let _ = child.kill();
+                let _ = child.wait();
+                // The reader is left to finish on its own: something the
+                // shell started may still hold the pipe open.
                 return None;
             }
-            None => std::thread::sleep(Duration::from_millis(10)),
         }
+    };
+    let out = reader.join().ok()?;
+    status.success().then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_is_read_between_markers() {
+        let out = format!("Welcome!\n{MARKER}/opt/homebrew/bin:/usr/bin{MARKER}bye");
+        assert_eq!(between_markers(&out), Some("/opt/homebrew/bin:/usr/bin"));
+        assert_eq!(between_markers("no markers"), None);
+        assert_eq!(between_markers(&format!("{MARKER}{MARKER}")), None);
     }
-    let mut out = String::new();
-    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
-    Some(out)
 }
