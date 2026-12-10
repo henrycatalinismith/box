@@ -26,6 +26,7 @@ pub struct Dropdown {
     pub query: String,
     /// Index into `matches()`.
     pub highlighted: usize,
+    pub scroll: gpui::ScrollHandle,
 }
 
 /// Installed font families whose letters are all the same width.
@@ -76,11 +77,12 @@ impl Settings {
 
     fn open_dropdown(&mut self, query: String) {
         let current = config::get().font_family;
-        let mut dropdown = Dropdown { query, highlighted: 0 };
+        let mut dropdown = Dropdown { query, highlighted: 0, scroll: gpui::ScrollHandle::new() };
         self.selected = FAMILY_ROW;
         if dropdown.query.is_empty() {
             dropdown.highlighted = self.fonts.iter().position(|f| *f == current).unwrap_or(0);
         }
+        dropdown.scroll.scroll_to_item(dropdown.highlighted);
         self.dropdown = Some(dropdown);
     }
 
@@ -94,8 +96,11 @@ impl Settings {
                 let i = dropdown.highlighted;
                 self.apply(Change::FontFamily(i));
             }
-            "up" if count > 0 => dropdown.highlighted = (dropdown.highlighted + count - 1) % count,
-            "down" if count > 0 => dropdown.highlighted = (dropdown.highlighted + 1) % count,
+            "up" | "down" if count > 0 => {
+                let step = if ks.key == "up" { count - 1 } else { 1 };
+                dropdown.highlighted = (dropdown.highlighted + step) % count;
+                dropdown.scroll.scroll_to_item(dropdown.highlighted);
+            }
             "backspace" => {
                 if ks.modifiers.platform {
                     dropdown.query.clear();
@@ -103,6 +108,7 @@ impl Settings {
                     dropdown.query.pop();
                 }
                 dropdown.highlighted = 0;
+                dropdown.scroll.scroll_to_item(0);
             }
             _ if ks.modifiers.platform || ks.modifiers.control => {}
             _ => {
@@ -111,6 +117,7 @@ impl Settings {
                 {
                     dropdown.query.push_str(text);
                     dropdown.highlighted = 0;
+                    dropdown.scroll.scroll_to_item(0);
                 }
             }
         }
@@ -273,6 +280,7 @@ pub fn render(settings: &Settings, on_change: impl Fn(Change, &mut gpui::Window,
             .mb_1p5()
             .max_h(px(240.0))
             .overflow_y_scroll()
+            .track_scroll(&d.scroll)
             .p_1()
             .flex()
             .flex_col()

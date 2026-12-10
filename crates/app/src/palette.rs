@@ -15,6 +15,7 @@ pub struct Palette {
     /// Whether the sidebar was showing when the palette opened, which
     /// decides whether its toggle reads Hide or Show.
     pub sidebar_visible: bool,
+    pub scroll: gpui::ScrollHandle,
 }
 
 #[derive(Clone, Debug)]
@@ -35,7 +36,7 @@ pub enum Outcome {
 impl Palette {
     /// A rename prompt, starting with the current name.
     pub fn rename(target: RenameTarget, current: String) -> Self {
-        Self { query: current, selected: 0, rename: Some(target), sidebar_visible: true }
+        Self { query: current, selected: 0, rename: Some(target), sidebar_visible: true, scroll: Default::default() }
     }
 
     pub fn results(&self) -> Vec<&'static Command> {
@@ -66,9 +67,11 @@ impl Palette {
             }
             "up" if !results.is_empty() => {
                 self.selected = (self.selected + results.len() - 1) % results.len();
+                self.scroll.scroll_to_item(self.selected);
             }
             "down" if !results.is_empty() => {
                 self.selected = (self.selected + 1) % results.len();
+                self.scroll.scroll_to_item(self.selected);
             }
             "backspace" if m.platform => self.set_query(String::new()),
             "backspace" if m.alt => {
@@ -103,6 +106,7 @@ impl Palette {
     fn set_query(&mut self, query: String) {
         self.query = query;
         self.selected = 0;
+        self.scroll.scroll_to_item(0);
     }
 }
 
@@ -135,6 +139,7 @@ pub fn render(
         .id("palette-results")
         .max_h(px(320.0))
         .overflow_y_scroll()
+        .track_scroll(&palette.scroll)
         .p_1p5()
         .flex()
         .flex_col()
