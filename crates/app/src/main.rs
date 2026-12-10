@@ -1760,9 +1760,10 @@ impl Workspace {
     }
 
     /// Start a new session, first asking which template to use if the user
-    /// has any in ~/.config/box/sessions.
+    /// has any in ~/.config/box/sessions. Templates whose session is
+    /// already running aren't offered.
     fn new_session(&mut self, cx: &mut Context<Self>) {
-        let templates = zellij::session_templates();
+        let templates = available_templates(zellij::session_templates(), |n| self.sessions.iter().any(|s| s.name == n));
         if templates.is_empty() {
             self.start_session(None, cx);
             return;
@@ -2487,11 +2488,25 @@ impl Workspace {
     }
 }
 
-/// `template`, or `template-2`, `template-3`… if that's taken.
-fn template_session_name(template: &str, taken: impl Fn(&str) -> bool) -> String {
+/// The templates whose session isn't already running.
+fn available_templates(
+    templates: Vec<zellij::SessionTemplate>,
+    taken: impl Fn(&str) -> bool,
+) -> Vec<zellij::SessionTemplate> {
+    templates.into_iter().filter(|t| !taken(&template_base_name(&t.name))).collect()
+}
+
+/// The session name for `template`, made safe to pass to zellij.
+fn template_base_name(template: &str) -> String {
     let name: String = template.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
     let name = name.trim_start_matches('-');
-    let name = if name.is_empty() { "session" } else { name };
+    if name.is_empty() { "session".into() } else { name.into() }
+}
+
+/// The template's session name, or `name-2`, `name-3`… if a session with
+/// that name started after the picker opened.
+fn template_session_name(template: &str, taken: impl Fn(&str) -> bool) -> String {
+    let name = template_base_name(template);
     (1..).map(|i| if i == 1 { name.to_string() } else { format!("{name}-{i}") }).find(|n| !taken(n)).unwrap()
 }
 
@@ -3580,7 +3595,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{landing_index, template_session_name};
+    use super::{available_templates, landing_index, template_session_name};
 
     #[test]
     fn template_sessions_are_named_after_the_template() {
@@ -3588,6 +3603,13 @@ mod tests {
         assert_eq!(template_session_name("dotfiles", |n| n == "dotfiles" || n == "dotfiles-2"), "dotfiles-3");
         assert_eq!(template_session_name("my template", |_| false), "my-template");
         assert_eq!(template_session_name("-x", |_| false), "x");
+    }
+
+    #[test]
+    fn running_sessions_hide_their_templates() {
+        let t = |name: &str| zellij::SessionTemplate { name: name.into(), path: name.into() };
+        let left = available_templates(vec![t("box"), t("dotfiles"), t("my notes")], |n| n == "box" || n == "my-notes");
+        assert_eq!(left, vec![t("dotfiles")]);
     }
 
     #[test]
