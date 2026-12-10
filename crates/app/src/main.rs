@@ -1232,6 +1232,7 @@ impl Workspace {
                 let selected = is_active && tab.active;
                 let look = tab_presentation(tab);
                 let hovered = self.hovered_tab.as_ref().is_some_and(|(s, id)| *s == session.name && *id == tab_id);
+                let busy = tab.is_busy();
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("tab-{}-{tab_id}", session.name)))
@@ -1257,15 +1258,7 @@ impl Workspace {
                             })
                         })
                         .group(SharedString::from(format!("tab-row-{}-{tab_id}", session.name)))
-                        .child(if tab.is_busy() {
-                            div()
-                                .flex_none()
-                                .w(px(20.0))
-                                .text_color(rgb(crate::config::theme().accent))
-                                .child(SPINNER[self.spinner_frame % SPINNER.len()])
-                        } else {
-                            div().flex_none().w(px(20.0)).child(look.icon)
-                        })
+                        .child(div().flex_none().w(px(20.0)).child(look.icon))
                         .child(
                             div()
                                 .flex_1()
@@ -1297,10 +1290,30 @@ impl Workspace {
                                             div()
                                                 .h_full()
                                                 .bg(bg)
-                                                .when(hovered, |d| d.w(px(CLOSE_BUTTON_ROOM))),
+                                                .when(hovered || busy, |d| d.w(px(CLOSE_BUTTON_ROOM))),
                                         )
                                 }),
                         )
+                        .when(busy && !hovered, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right(px(TAB_PADDING_X))
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(20.0))
+                                            .text_color(rgb(crate::config::theme().accent))
+                                            .child(SPINNER[self.spinner_frame % SPINNER.len()]),
+                                    ),
+                            )
+                        })
                         .child({
                             let name = session.name.clone();
                             div()
