@@ -22,6 +22,7 @@ pub enum CommandId {
     ToggleActivity,
     CommandPalette,
     Settings,
+    Restart,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,6 +109,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::ToggleActivity, name: "Toggle Activity View", shortcut: Some(cmd(".")) },
     Command { id: CommandId::CommandPalette, name: "Command Palette", shortcut: Some(cmd_shift("p")) },
     Command { id: CommandId::Settings, name: "Settings", shortcut: Some(cmd(",")) },
+    Command { id: CommandId::Restart, name: "Restart Box", shortcut: None },
 ];
 
 impl Command {
@@ -198,6 +200,7 @@ mod tests {
         assert!(names("sr").contains(&"Split Pane Right"));
         assert!(names("xyz").is_empty());
         assert_eq!(names("close tab"), vec!["Close Tab"]);
+        assert_eq!(names("restart"), vec!["Restart Box"]);
     }
 
     #[test]

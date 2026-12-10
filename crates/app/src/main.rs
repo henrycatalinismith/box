@@ -998,6 +998,7 @@ impl Workspace {
                 cx.notify();
             }
             CommandId::Settings => self.toggle_settings(cx),
+            CommandId::Restart => cx.restart(),
             CommandId::RenameSession => {
                 if let Some(session) = active {
                     self.run_menu_action(MenuAction::RenameSession(session), cx);
