@@ -891,7 +891,11 @@ impl Workspace {
     /// The attached client follows a renamed session, so move our state over
     /// to the new name rather than reattaching.
     fn move_session_state(&mut self, from: &str, to: &str) {
-        if let Some(term) = self.terminals.remove(from) {
+        // Never replace another session's terminal: dropping it would
+        // detach that session's client.
+        if !self.terminals.contains_key(to)
+            && let Some(term) = self.terminals.remove(from)
+        {
             self.terminals.insert(to.to_string(), term);
         }
         if self.collapsed.remove(from) {
@@ -909,6 +913,11 @@ impl Workspace {
         match target {
             RenameTarget::Session(old) => {
                 if old == name {
+                    return;
+                }
+                if self.sessions.iter().any(|s| s.name == name) {
+                    self.error = Some(format!("There's already a session called {name:?}"));
+                    cx.notify();
                     return;
                 }
                 self.move_session_state(&old, &name);
