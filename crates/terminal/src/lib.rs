@@ -302,11 +302,15 @@ impl Terminal {
     /// device pixels.
     pub fn resize(&self, cols: usize, rows: usize, cell_width: u16, cell_height: u16) {
         let new = Size { cols: cols.max(2), rows: rows.max(2), cell_width, cell_height };
-        let mut size = lock(&self.size);
-        if *size == new {
-            return;
+        {
+            // Release `size` before locking `term`: the reader thread holds
+            // `term` while the listener locks `size` to answer size queries.
+            let mut size = lock(&self.size);
+            if *size == new {
+                return;
+            }
+            *size = new;
         }
-        *size = new;
         lock(&self.term).resize(new);
         let _ = self.resizer.send(pty_size(new));
         self.dirty.store(true, Ordering::Release);
