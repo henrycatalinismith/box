@@ -29,26 +29,38 @@ fn rgb(c: u32) -> Rgb {
     Rgb { r: (c >> 16) as u8, g: (c >> 8) as u8, b: c as u8 }
 }
 
-/// Default colour for an xterm-style colour index, including alacritty's
-/// named colours (256 = foreground, 257 = background, 258 = cursor, 259.. = dim).
+/// The current default colours. Read once and use `Colors::color` when
+/// looking up many colours, rather than locking for each.
+pub fn defaults() -> Colors {
+    *COLORS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Default colour for an xterm-style colour index.
 pub fn default_color(index: usize) -> Rgb {
-    let colors = *COLORS.read().unwrap_or_else(|e| e.into_inner());
-    match index {
-        0..=15 => rgb(colors.ansi[index]),
-        16..=231 => {
-            let i = index - 16;
-            let level = |v: usize| if v == 0 { 0 } else { (v * 40 + 55) as u8 };
-            Rgb { r: level(i / 36), g: level((i / 6) % 6), b: level(i % 6) }
+    defaults().color(index)
+}
+
+impl Colors {
+    /// Colour for an xterm-style colour index, including alacritty's named
+    /// colours (256 = foreground, 257 = background, 258 = cursor, 259.. = dim).
+    pub fn color(&self, index: usize) -> Rgb {
+        match index {
+            0..=15 => rgb(self.ansi[index]),
+            16..=231 => {
+                let i = index - 16;
+                let level = |v: usize| if v == 0 { 0 } else { (v * 40 + 55) as u8 };
+                Rgb { r: level(i / 36), g: level((i / 6) % 6), b: level(i % 6) }
+            }
+            232..=255 => {
+                let v = (8 + (index - 232) * 10) as u8;
+                Rgb { r: v, g: v, b: v }
+            }
+            257 => rgb(self.background),
+            259..=266 => {
+                let c = self.color(index - 259);
+                Rgb { r: c.r / 3 * 2, g: c.g / 3 * 2, b: c.b / 3 * 2 }
+            }
+            _ => rgb(self.foreground),
         }
-        232..=255 => {
-            let v = (8 + (index - 232) * 10) as u8;
-            Rgb { r: v, g: v, b: v }
-        }
-        257 => rgb(colors.background),
-        259..=266 => {
-            let c = default_color(index - 259);
-            Rgb { r: c.r / 3 * 2, g: c.g / 3 * 2, b: c.b / 3 * 2 }
-        }
-        _ => rgb(colors.foreground),
     }
 }

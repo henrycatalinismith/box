@@ -403,12 +403,13 @@ impl Terminal {
         let rows = term.screen_lines();
         let content = term.renderable_content();
         let colors = content.colors;
+        let defaults = palette::defaults();
         let resolve = |c: Color| -> Rgb8 {
             match c {
                 Color::Spec(rgb) => rgb.into(),
-                Color::Named(n) => colors[n].unwrap_or_else(|| palette::default_color(n as usize)).into(),
+                Color::Named(n) => colors[n].unwrap_or_else(|| defaults.color(n as usize)).into(),
                 Color::Indexed(i) => colors[i as usize]
-                    .unwrap_or_else(|| palette::default_color(i as usize))
+                    .unwrap_or_else(|| defaults.color(i as usize))
                     .into(),
             }
         };
