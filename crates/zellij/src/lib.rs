@@ -367,6 +367,32 @@ pub fn action(session: &str, args: &[&str]) -> Result<()> {
     run_with_timeout(zellij().arg(session_flag(session)).arg("action").args(args), ACTION_TIMEOUT).map(|_| ())
 }
 
+/// Focus a pane that was just created. Zellij reports a new pane's id
+/// before it has added the pane to the tab, so focusing it straight away
+/// can silently do nothing; retry until a client is on it.
+pub fn focus_new_pane(session: &str, qualified_id: &str) -> Result<()> {
+    let Some((kind, id)) = qualified_id.rsplit_once('_') else { return Ok(()) };
+    let target = (kind == "plugin", id.parse::<u64>()?);
+    for _ in 0..20 {
+        action(session, &["focus-pane-id", qualified_id])?;
+        if client_panes(session)?.contains(&target) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Run an action as if issued from inside a terminal pane, so actions like
+/// `new-pane --near-current-pane` target that pane rather than the focused
+/// one. Returns the action's output.
+pub fn action_from_pane(session: &str, pane_id: u64, args: &[&str]) -> Result<String> {
+    run_with_timeout(
+        zellij().env("ZELLIJ_PANE_ID", pane_id.to_string()).arg(session_flag(session)).arg("action").args(args),
+        ACTION_TIMEOUT,
+    )
+}
+
 pub fn go_to_tab(session: &str, tab_id: u64) -> Result<()> {
     action(session, &["go-to-tab-by-id", &tab_id.to_string()])
 }

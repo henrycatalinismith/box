@@ -624,6 +624,12 @@ impl Workspace {
     /// Split the focused pane and focus the new one. Zellij can only split
     /// right or down, so left and up split and then move the new pane over.
     fn split(&mut self, direction: &str, cx: &mut Context<Self>) {
+        self.split_pane(None, direction, cx);
+    }
+
+    /// Split a pane in the active tab (the focused one if `pane_id` is
+    /// `None`) and focus the new pane.
+    fn split_pane(&mut self, pane_id: Option<u64>, direction: &str, cx: &mut Context<Self>) {
         let Some(session) = self.active.clone() else { return };
         let (split, then_move) = match direction {
             "right" | "down" => (direction, None),
@@ -631,15 +637,55 @@ impl Workspace {
             "up" => ("down", Some("up")),
             _ => return,
         };
+        let target = pane_id.and_then(|id| {
+            let (_, tab) = self.active_tab()?;
+            tab.panes.iter().find(|p| p.id == id && !p.is_plugin)
+        });
+        let cwd = match target {
+            Some(pane) => pane.pane_cwd.clone(),
+            None => self.focused_cwd(&session),
+        };
+        let target = target.map(|p| p.id);
         let mut new_pane = vec!["new-pane".to_string(), "--direction".into(), split.into()];
-        if let Some(cwd) = self.focused_cwd(&session) {
+        if let Some(cwd) = cwd {
             new_pane.extend(["--cwd".into(), cwd]);
+        }
+        self.freeze(cx);
+        if let Some(target) = target {
+            // Zellij places new panes by the user's focus, which a separate
+            // focus-pane-id doesn't reliably move first, so issue the split
+            // from the target pane itself.
+            new_pane.push("--near-current-pane".into());
+            let started = self.edits;
+            let freeze = self.frozen.as_ref().map(|f| f.id);
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let args: Vec<&str> = new_pane.iter().map(String::as_str).collect();
+                        let created = zellij::action_from_pane(&session, target, &args)?;
+                        let created = created.trim();
+                        if !created.is_empty() {
+                            zellij::focus_new_pane(&session, created)?;
+                        }
+                        if let Some(dir) = then_move {
+                            zellij::action(&session, &["move-pane", dir])?;
+                        }
+                        zellij::list_sessions()
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.layout_pending = false;
+                    this.settle(freeze, result, started, cx);
+                });
+            })
+            .detach();
+            return;
         }
         let mut actions = vec![new_pane];
         if let Some(dir) = then_move {
             actions.push(vec!["move-pane".into(), dir.into()]);
         }
-        self.freeze(cx);
         self.run_actions(&session, actions, cx);
     }
 
@@ -2262,6 +2308,24 @@ fn icon_button(id: String, label: &'static str) -> gpui::Stateful<gpui::Div> {
         .child(label)
 }
 
+const SPLIT_RIGHT_ICON: &str = "\u{eb56}";
+const SPLIT_DOWN_ICON: &str = "\u{eb57}";
+const CLOSE_ICON: &str = "\u{ea76}";
+
+/// An `icon_button` showing a Nerd Font glyph.
+fn nerd_icon_button(id: String, icon: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(id))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(20.0))
+        .rounded_full()
+        .text_color(rgb(crate::config::theme().icon))
+        .hover(|d| d.bg(rgb(crate::config::theme().button_hover_bg)).text_color(rgb(crate::config::theme().icon_hover)))
+        .child(nerd_icon(icon))
+}
+
 /// The button that toggles the sidebar's activity view: an eye drawn as a
 /// lens outline around a pupil.
 fn eye_button(active: bool) -> gpui::Stateful<gpui::Div> {
@@ -2388,9 +2452,24 @@ impl Workspace {
             }))
             .when(self.active_tab().is_some(), |d| {
                 d.child(
-                    icon_button("pane-close".into(), "×")
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::CloseTab, cx))),
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            nerd_icon_button("pane-split-right".into(), SPLIT_RIGHT_ICON)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::SplitRight, cx))),
+                        )
+                        .child(
+                            nerd_icon_button("pane-split-down".into(), SPLIT_DOWN_ICON)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::SplitDown, cx))),
+                        )
+                        .child(
+                            nerd_icon_button("pane-close".into(), CLOSE_ICON)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::CloseTab, cx))),
+                        ),
                 )
             })
     }
@@ -2516,17 +2595,47 @@ impl Workspace {
                             .children(look.detail.map(|d| div().text_size(px(11.0)).text_color(rgb(crate::config::theme().muted_text)).child(d))),
                     )
                     .child(
-                        icon_button(format!("pane-close-{pane_id}"), "×")
+                        div()
+                            .flex()
                             .flex_none()
-                            .size(title_height.min(px(20.0)))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_pane(Some(qualified.clone()), cx);
-                            })),
+                            .items_center()
+                            .when(!pane.is_focused, |d| {
+                                d.invisible().group_hover(SharedString::from(format!("pane-box-{pane_id}")), |s| s.visible())
+                            })
+                            .child(
+                                nerd_icon_button(format!("pane-split-right-{pane_id}"), SPLIT_RIGHT_ICON)
+                                    .flex_none()
+                                    .size(title_height.min(px(20.0)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.split_pane(Some(pane_id), "right", cx);
+                                    })),
+                            )
+                            .child(
+                                nerd_icon_button(format!("pane-split-down-{pane_id}"), SPLIT_DOWN_ICON)
+                                    .flex_none()
+                                    .size(title_height.min(px(20.0)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.split_pane(Some(pane_id), "down", cx);
+                                    })),
+                            )
+                            .child(
+                                nerd_icon_button(format!("pane-close-{pane_id}"), CLOSE_ICON)
+                                    .flex_none()
+                                    .size(title_height.min(px(20.0)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_pane(Some(qualified.clone()), cx);
+                                    })),
+                            ),
                     );
                 let dim = self.pane_dim(pane.is_focused);
                 div()
+                    .group(SharedString::from(format!("pane-box-{pane_id}")))
                     .absolute()
                     .left(bounds.origin.x)
                     .top(bounds.origin.y)
