@@ -16,6 +16,26 @@ pub struct Palette {
     /// decides whether its toggle reads Hide or Show.
     pub sidebar_visible: bool,
     pub scroll: gpui::ScrollHandle,
+    /// When set, the palette asks whether to close a session whose tabs
+    /// still need attention.
+    pub close_confirm: Option<CloseConfirm>,
+}
+
+pub struct CloseConfirm {
+    pub session: String,
+    pub tabs: Vec<(u64, String, Reason)>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Reason {
+    Unseen,
+    Working,
+}
+
+pub enum Item<'a> {
+    Command(&'static Command),
+    Tab(u64, &'a str, Reason),
+    CloseSession,
 }
 
 #[derive(Clone, Debug)]
@@ -31,19 +51,50 @@ pub enum Outcome {
     Close,
     Run(CommandId),
     Rename(RenameTarget, String),
+    JumpToTab(String, u64),
+    CloseSession(String),
 }
 
 impl Palette {
     /// A rename prompt, starting with the current name.
     pub fn rename(target: RenameTarget, current: String) -> Self {
-        Self { query: current, selected: 0, rename: Some(target), sidebar_visible: true, scroll: Default::default() }
+        Self { query: current, rename: Some(target), sidebar_visible: true, ..Default::default() }
     }
 
-    pub fn results(&self) -> Vec<&'static Command> {
+    /// Asks before closing `session`, listing the tabs that need attention.
+    /// Starts on the Close Session row so Enter confirms.
+    pub fn close_confirm(session: String, tabs: Vec<(u64, String, Reason)>) -> Self {
+        let selected = tabs.len();
+        Self { selected, close_confirm: Some(CloseConfirm { session, tabs }), ..Default::default() }
+    }
+
+    pub fn results(&self) -> Vec<Item<'_>> {
         if self.rename.is_some() {
             return vec![];
         }
-        commands::filter(&self.query, self.sidebar_visible)
+        if let Some(confirm) = &self.close_confirm {
+            let q = self.query.to_lowercase();
+            let mut items: Vec<_> = confirm
+                .tabs
+                .iter()
+                .filter(|(_, name, _)| name.to_lowercase().contains(&q))
+                .map(|(id, name, reason)| Item::Tab(*id, name.as_str(), *reason))
+                .collect();
+            items.push(Item::CloseSession);
+            return items;
+        }
+        commands::filter(&self.query, self.sidebar_visible).into_iter().map(Item::Command).collect()
+    }
+
+    /// What picking the result at `index` does.
+    pub fn pick(&self, index: usize) -> Outcome {
+        let session = self.close_confirm.as_ref().map(|c| c.session.clone()).unwrap_or_default();
+        match self.results().get(index) {
+            Some(Item::Command(c)) => Outcome::Run(c.id),
+            Some(Item::Tab(id, _, _)) => Outcome::JumpToTab(session, *id),
+            Some(Item::CloseSession) => Outcome::CloseSession(session),
+            None => Outcome::Handled,
+        }
     }
 
     pub fn on_key_down(&mut self, event: &KeyDownEvent) -> Outcome {
@@ -59,12 +110,7 @@ impl Palette {
                     _ => Outcome::Handled,
                 };
             }
-            "enter" => {
-                return match results.get(self.selected) {
-                    Some(c) => Outcome::Run(c.id),
-                    None => Outcome::Handled,
-                };
-            }
+            "enter" => return self.pick(self.selected),
             "up" if !results.is_empty() => {
                 self.selected = (self.selected + results.len() - 1) % results.len();
                 self.scroll.scroll_to_item(self.selected);
@@ -107,6 +153,9 @@ impl Palette {
         self.query = query;
         self.selected = 0;
         self.scroll.scroll_to_item(0);
+        if self.close_confirm.is_some() && self.query.is_empty() {
+            self.selected = self.results().len() - 1;
+        }
     }
 }
 
@@ -127,7 +176,11 @@ pub fn render(
         .text_sm()
         .when(palette.rename.is_none(), |d| d.border_b_1().border_color(rgb(crate::config::theme().panel_border)))
         .when(palette.query.is_empty(), |d| {
-            let placeholder = if palette.rename.is_some() { "New name" } else { "Search commands" };
+            let placeholder = match (&palette.rename, &palette.close_confirm) {
+                (Some(_), _) => "New name".to_string(),
+                (_, Some(c)) => format!("Did you mean to close {}?", c.session),
+                _ => "Search commands".to_string(),
+            };
             d.child(caret()).child(div().text_color(rgb(crate::config::theme().muted_text)).child(placeholder))
         })
         .when(!palette.query.is_empty(), |d| {
@@ -147,34 +200,46 @@ pub fn render(
     if results.is_empty() {
         list = list.child(div().px_3().py_2().text_sm().text_color(rgb(crate::config::theme().muted_text)).child("No matching commands"));
     }
-    for (i, command) in results.iter().enumerate() {
+    for (i, item) in results.iter().enumerate() {
         let selected = i == palette.selected;
+        let theme = crate::config::theme();
+        let muted = rgb(if selected { theme.panel_selected_muted } else { theme.muted_text });
         let (hover, click) = (on_hover.clone(), on_click.clone());
+        let row = div()
+            .id(SharedString::from(format!("palette-{i}")))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3()
+            .py_1p5()
+            .rounded_lg()
+            .text_sm()
+            .text_color(rgb(theme.tab_text_bright))
+            .when(selected, |d| d.bg(rgb(theme.panel_selected_bg)));
+        let row = match item {
+            Item::Command(command) => row.child(command.name_when(palette.sidebar_visible)).children(
+                command.shortcut.map(|s| div().text_xs().text_color(muted).child(s.label())),
+            ),
+            Item::Tab(_, name, reason) => row
+                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.to_string()))
+                .child(div().flex_none().text_xs().text_color(muted).child(match reason {
+                    Reason::Unseen => "Unseen output",
+                    Reason::Working => "Working",
+                })),
+            Item::CloseSession => row.text_color(rgb(theme.error)).child("Close Session"),
+        };
+        let separate = matches!(item, Item::CloseSession) && i > 0;
+        let row = row
+            .on_hover(move |hovered, window, cx| {
+                if *hovered {
+                    hover(i, window, cx);
+                }
+            })
+            .on_click(move |_, window, cx| click(i, window, cx));
+        // One child per result, so scroll_to_item indices stay aligned.
         list = list.child(
-            div()
-                .id(SharedString::from(format!("palette-{i}")))
-                .flex()
-                .items_center()
-                .justify_between()
-                .px_3()
-                .py_1p5()
-                .rounded_lg()
-                .text_sm()
-                .text_color(rgb(crate::config::theme().tab_text_bright))
-                .when(selected, |d| d.bg(rgb(crate::config::theme().panel_selected_bg)))
-                .child(command.name_when(palette.sidebar_visible))
-                .children(command.shortcut.map(|s| {
-                    div()
-                        .text_xs()
-                        .text_color(rgb(if selected { crate::config::theme().panel_selected_muted } else { crate::config::theme().muted_text }))
-                        .child(s.label())
-                }))
-                .on_hover(move |hovered, window, cx| {
-                    if *hovered {
-                        hover(i, window, cx);
-                    }
-                })
-                .on_click(move |_, window, cx| click(i, window, cx)),
+            div().when(separate, |d| d.mt_1().pt_1p5().border_t_1().border_color(rgb(theme.panel_border))).child(row),
         );
     }
 

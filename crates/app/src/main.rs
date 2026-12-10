@@ -274,6 +274,9 @@ struct Workspace {
     palette: Option<Palette>,
     settings: Option<settings::Settings>,
     context_menu: Option<ContextMenu>,
+    /// Tabs whose current Done/Blocked state the user has looked at.
+    /// Cleared when the tab goes back to working.
+    seen: HashSet<(String, u64)>,
     /// Window title set by the program in the visible terminal.
     title: Option<String>,
     /// Where the terminal grid was last painted.
@@ -542,6 +545,7 @@ impl Workspace {
             palette: None,
             settings: None,
             context_menu: None,
+            seen: HashSet::new(),
             title: None,
             term_geometry: Rc::new(Cell::new(None)),
             mouse_button: None,
@@ -594,6 +598,7 @@ impl Workspace {
                     let name = first.name.clone();
                     self.activate(&name, cx);
                 }
+                self.update_seen();
             }
             Err(e) => self.error = Some(env::missing_zellij().unwrap_or_else(|| e.to_string())),
         }
@@ -648,6 +653,24 @@ impl Workspace {
         let session = self.sessions.iter().find(|s| s.name == session)?;
         let tab = session.tabs.iter().find(|t| t.active)?;
         tab.focused_pane()?.pane_cwd.clone()
+    }
+
+    /// Forget tabs that went back to working or disappeared, and mark the
+    /// tab on screen as seen.
+    fn update_seen(&mut self) {
+        let finished = |t: &zellij::Tab| {
+            matches!(t.activity(), Some(zellij::Activity::Done | zellij::Activity::Blocked))
+        };
+        let sessions = &self.sessions;
+        self.seen.retain(|(name, id)| {
+            sessions.iter().filter(|s| &s.name == name).flat_map(|s| &s.tabs).any(|t| t.id == *id && finished(t))
+        });
+        if let Some((session, tab)) = self.active_tab()
+            && finished(tab)
+        {
+            let key = (session.to_string(), tab.id);
+            self.seen.insert(key);
+        }
     }
 
     fn active_tab(&self) -> Option<(&str, &zellij::Tab)> {
@@ -1401,6 +1424,7 @@ impl Workspace {
                 tab.active = tab.id == tab_id;
             }
         }
+        self.update_seen();
         let session = session.to_string();
         cx.background_executor()
             .spawn(async move {
@@ -1571,7 +1595,7 @@ impl Workspace {
             MenuAction::RenameSession(session) => {
                 self.palette = Some(Palette::rename(RenameTarget::Session(session.clone()), session));
             }
-            MenuAction::CloseSession(session) => self.close_session(&session, cx),
+            MenuAction::CloseSession(session) => self.request_close_session(&session, cx),
             MenuAction::RenameTab { session, tab_id } => {
                 let current = self
                     .sessions
@@ -1679,6 +1703,34 @@ impl Workspace {
         self.activate(&name, cx);
     }
 
+    /// Closes the session, or asks first if any of its tabs have unseen
+    /// output or a working agent.
+    fn request_close_session(&mut self, session: &str, cx: &mut Context<Self>) {
+        use palette::Reason;
+        self.update_seen();
+        let reasons: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|s| s.name == session)
+            .flat_map(|s| &s.tabs)
+            .filter_map(|t| {
+                let reason = match t.activity()? {
+                    zellij::Activity::Working => Reason::Working,
+                    _ if self.seen.contains(&(session.to_string(), t.id)) => return None,
+                    zellij::Activity::Done | zellij::Activity::Blocked => Reason::Unseen,
+                };
+                Some((t.id, t.name.clone(), reason))
+            })
+            .collect();
+        if reasons.is_empty() {
+            self.close_session(session, cx);
+            return;
+        }
+        self.context_menu = None;
+        self.palette = Some(Palette::close_confirm(session.to_string(), reasons));
+        cx.notify();
+    }
+
     fn close_session(&mut self, session: &str, cx: &mut Context<Self>) {
         self.pending_sessions.remove(session);
         let session = session.to_string();
@@ -1783,8 +1835,20 @@ impl Workspace {
     fn run_palette_item(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(palette) = self.palette.take() else { return };
         cx.notify();
-        if let Some(command) = palette.results().get(index) {
-            self.run_command(command.id, cx);
+        self.apply_palette_outcome(palette.pick(index), cx);
+    }
+
+    fn apply_palette_outcome(&mut self, outcome: palette::Outcome, cx: &mut Context<Self>) {
+        if matches!(outcome, palette::Outcome::Handled) {
+            return;
+        }
+        self.palette = None;
+        match outcome {
+            palette::Outcome::Handled | palette::Outcome::Close => {}
+            palette::Outcome::Run(id) => self.run_command(id, cx),
+            palette::Outcome::Rename(target, name) => self.rename(target, name, cx),
+            palette::Outcome::JumpToTab(session, tab_id) => self.select_tab(&session, tab_id, cx),
+            palette::Outcome::CloseSession(session) => self.close_session(&session, cx),
         }
     }
 
@@ -1870,18 +1934,8 @@ impl Workspace {
         }
         if let Some(palette) = &mut self.palette {
             cx.stop_propagation();
-            match palette.on_key_down(event) {
-                palette::Outcome::Handled => {}
-                palette::Outcome::Close => self.palette = None,
-                palette::Outcome::Run(id) => {
-                    self.palette = None;
-                    self.run_command(id, cx);
-                }
-                palette::Outcome::Rename(target, name) => {
-                    self.palette = None;
-                    self.rename(target, name, cx);
-                }
-            }
+            let outcome = palette.on_key_down(event);
+            self.apply_palette_outcome(outcome, cx);
             cx.notify();
             return;
         }
