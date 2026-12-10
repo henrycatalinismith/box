@@ -168,26 +168,28 @@ fn zellij() -> Command {
     cmd
 }
 
-fn run(cmd: &mut Command) -> Result<String> {
-    let out = match cmd.output() {
-        Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            bail!("zellij isn't installed, or isn't on PATH")
-        }
-        Err(e) => return Err(e).context("failed to run zellij"),
-    };
+/// How long a query run on every poll may take. A session whose server
+/// stops responding would otherwise hold up the poll for every session.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long an action the user asked for (switching tabs, renaming) may
+/// take before it's given up on.
+const ACTION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Killing a session can take a while.
+const DELETE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Like `output`, but fails unless zellij exits successfully.
+fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<String> {
+    let out = output(cmd, timeout)?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// How long a query run on every poll may take. A session whose server
-/// stops responding would otherwise hold up the poll for every session.
-const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Like `run`, but kills zellij if it hasn't finished within `timeout`.
-fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<String> {
+/// Run zellij, killing it if it hasn't finished within `timeout`.
+fn output(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output> {
     let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -210,30 +212,39 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<String> {
     let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
     let deadline = Instant::now() + timeout;
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        let waited = child.try_wait();
+        if let Ok(Some(status)) = waited {
             break status;
         }
-        if Instant::now() >= deadline {
+        if waited.is_err() || Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            waited.context("failed to wait for zellij")?;
             bail!("zellij didn't respond within {}s", timeout.as_secs());
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
-    if !status.success() {
-        bail!("{}", String::from_utf8_lossy(&stderr).trim());
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
+/// `zellij list-sessions` output, one session per line. zellij exits with
+/// an error when there are no sessions, so a failure that prints nothing
+/// to stdout means none.
+fn session_lines(timeout: Duration) -> Result<String> {
+    let out = output(zellij().args(["list-sessions", "--no-formatting"]), timeout)?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.status.success() && !stdout.trim().is_empty() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
+    Ok(stdout)
 }
 
 pub fn list_sessions() -> Result<Vec<Session>> {
-    let out = match run(zellij().args(["list-sessions", "--no-formatting"])) {
-        Ok(out) => out,
-        Err(e) if e.to_string().contains("No active zellij sessions") => return Ok(vec![]),
-        Err(e) => return Err(e),
-    };
+    let out = session_lines(QUERY_TIMEOUT)?;
     // Exited sessions are resurrectable but not running; skip them.
     let names: Vec<String> = out
         .lines()
@@ -257,11 +268,7 @@ pub fn list_sessions() -> Result<Vec<Session>> {
 
 /// Names of every session, including exited ones that can be resurrected.
 pub fn session_names() -> Result<Vec<String>> {
-    let out = match run(zellij().args(["list-sessions", "--no-formatting"])) {
-        Ok(out) => out,
-        Err(e) if e.to_string().contains("No active zellij sessions") => return Ok(vec![]),
-        Err(e) => return Err(e),
-    };
+    let out = session_lines(ACTION_TIMEOUT)?;
     Ok(out.lines().filter_map(|line| line.split_whitespace().next().map(str::to_string)).collect())
 }
 
@@ -329,7 +336,7 @@ fn client_panes(session: &str) -> Result<Vec<(bool, u64)>> {
 }
 
 pub fn action(session: &str, args: &[&str]) -> Result<()> {
-    run(zellij().args(["--session", session, "action"]).args(args)).map(|_| ())
+    run_with_timeout(zellij().args(["--session", session, "action"]).args(args), ACTION_TIMEOUT).map(|_| ())
 }
 
 pub fn go_to_tab(session: &str, tab_id: u64) -> Result<()> {
@@ -338,7 +345,7 @@ pub fn go_to_tab(session: &str, tab_id: u64) -> Result<()> {
 
 /// Kill a session if it's running and delete it so it can't be resurrected.
 pub fn delete_session(session: &str) -> Result<()> {
-    run(zellij().args(["delete-session", "--force", session])).map(|_| ())
+    run_with_timeout(zellij().args(["delete-session", "--force", session]), DELETE_TIMEOUT).map(|_| ())
 }
 
 /// Every tab gets a one-row compact bar along the bottom. box hides it
