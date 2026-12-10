@@ -31,6 +31,13 @@ impl Default for Config {
 
 static CURRENT: RwLock<Option<Config>> = RwLock::new(None);
 
+/// Why the file couldn't be applied, if it couldn't.
+static ERROR: RwLock<Option<String>> = RwLock::new(None);
+
+pub fn error() -> Option<String> {
+    ERROR.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub fn get() -> Config {
     CURRENT.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
 }
@@ -49,14 +56,29 @@ pub fn modified() -> Option<SystemTime> {
     std::fs::metadata(path()?).and_then(|m| m.modified()).ok()
 }
 
-/// Read the file and apply it. Missing settings keep their defaults.
+/// Read the file and apply it. Missing settings keep their defaults. If
+/// the file can't be read or parsed, the current settings are kept and
+/// the error is available from `error()`.
 pub fn load() {
-    let config = match path().map(std::fs::read_to_string) {
-        Some(Ok(text)) => parse(&text).unwrap_or_else(|e| {
-            eprintln!("couldn't read ~/.config/box/config.kdl: {e}");
+    let result = match path().map(std::fs::read_to_string) {
+        Some(Ok(text)) => parse(&text),
+        Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(Config::default()),
+    };
+    let config = match result {
+        Ok(config) => {
+            *ERROR.write().unwrap_or_else(|e| e.into_inner()) = None;
+            config
+        }
+        Err(e) => {
+            let message = format!("~/.config/box/config.kdl: {e}");
+            eprintln!("{message}");
+            *ERROR.write().unwrap_or_else(|e| e.into_inner()) = Some(message);
+            if CURRENT.read().unwrap_or_else(|e| e.into_inner()).is_some() {
+                return;
+            }
             Config::default()
-        }),
-        _ => Config::default(),
+        }
     };
     terminal::set_colors(config.theme.terminal);
     if let Err(e) = zellij::set_theme(config.theme.name) {
@@ -69,12 +91,19 @@ pub fn load() {
 /// included) as it was, and apply the result.
 pub fn set(key: &str, value: KdlValue) -> Result<(), String> {
     let path = path().ok_or("HOME isn't set")?;
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.to_string()),
+    };
     let out = edit(&text, key, value)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, out).map_err(|e| e.to_string())?;
+    // Write a temporary file and rename it over the config so the file
+    // watcher never sees it half-written.
+    let tmp = path.with_extension("kdl.tmp");
+    std::fs::write(&tmp, out).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| e.to_string())?;
     load();
     Ok(())
 }

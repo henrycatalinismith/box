@@ -1440,6 +1440,9 @@ impl Workspace {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = if self.activity_view { self.render_activity_list(cx) } else { self.render_session_list(cx) };
+        if let Some(err) = crate::config::error() {
+            list = list.child(div().p_2().text_xs().text_color(rgb(crate::config::theme().error)).child(err));
+        }
         if let Some(err) = &self.error {
             list = list.child(div().p_2().text_xs().text_color(rgb(crate::config::theme().error)).child(err.clone()));
         }
