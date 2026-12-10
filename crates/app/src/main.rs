@@ -71,6 +71,14 @@ const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
 const RESIZE_REFRESH_DELAY: Duration = Duration::from_millis(150);
 const CLICK_REFRESH_DELAY: Duration = Duration::from_millis(50);
+/// How long the terminal must go without output after a layout change
+/// before the frozen frame is replaced.
+const LAYOUT_SETTLE: Duration = Duration::from_millis(50);
+/// Longest a layout change keeps the frame frozen.
+const LAYOUT_FREEZE_MAX: Duration = Duration::from_millis(400);
+/// A grid resize this soon after a freeze ends is part of the same layout
+/// change (title rows were added or removed), so it freezes too.
+const LAYOUT_FOLLOW_UP: Duration = Duration::from_millis(1000);
 /// Space between neighbouring pane boxes.
 const PANE_GAP: f32 = 4.0;
 /// Small enough that the corners don't clip pane content, which comes
@@ -222,6 +230,22 @@ struct Workspace {
     layout_pending: bool,
     /// Height kept free of grid rows for pane titles.
     reserved_y: Pixels,
+    /// The frame shown while a split, close or resize settles.
+    frozen: Option<Frozen>,
+    freezes: u64,
+    last_output: Instant,
+    last_unfreeze: Option<Instant>,
+}
+
+/// A frame held on screen while zellij lays panes out again, so the
+/// intermediate states aren't shown. The session list stays as it was,
+/// keeping chrome in place, until the new one arrives and output settles.
+struct Frozen {
+    id: u64,
+    snapshot: Arc<terminal::Snapshot>,
+    since: Instant,
+    /// The session list fetched after the change, applied on unfreezing.
+    sessions: Option<(anyhow::Result<Vec<Session>>, u64)>,
 }
 
 impl Workspace {
@@ -250,6 +274,9 @@ impl Workspace {
                     this.handle_exited_client(cx);
                     this.handle_ui_events(cx);
                     let mut dirty = this.active_terminal().is_some_and(|t| t.take_dirty());
+                    if dirty {
+                        this.last_output = Instant::now();
+                    }
                     let frame = (this.started.elapsed().as_millis() / SPINNER_INTERVAL.as_millis()) as usize;
                     if frame != this.spinner_frame {
                         this.spinner_frame = frame;
@@ -353,13 +380,17 @@ impl Workspace {
             refresh_pending: false,
             layout_pending: false,
             reserved_y: px(0.0),
+            frozen: None,
+            freezes: 0,
+            last_output: Instant::now(),
+            last_unfreeze: None,
         }
     }
 
     /// Apply a session list fetched after edit number `started`. A list
     /// fetched before a later edit is dropped, since it would undo it.
     fn apply_sessions(&mut self, result: anyhow::Result<Vec<Session>>, started: u64, cx: &mut Context<Self>) {
-        if started != self.edits {
+        if started != self.edits || self.frozen.is_some() {
             return;
         }
         match result {
@@ -406,6 +437,7 @@ impl Workspace {
     fn run_actions(&mut self, session: &str, actions: Vec<Vec<String>>, cx: &mut Context<Self>) {
         let session = session.to_string();
         let started = self.edits;
+        let freeze = self.frozen.as_ref().map(|f| f.id);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -419,7 +451,7 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.layout_pending = false;
-                this.apply_sessions(result, started, cx);
+                this.settle(freeze, result, started, cx);
             });
         })
         .detach();
@@ -457,7 +489,7 @@ impl Workspace {
         if let Some(dir) = then_move {
             actions.push(vec!["move-pane".into(), dir.into()]);
         }
-        self.layout_pending = true;
+        self.freeze(cx);
         self.run_actions(&session, actions, cx);
     }
 
@@ -476,8 +508,7 @@ impl Workspace {
         let terminals = tab.panes.iter().filter(|p| !p.is_plugin && !p.is_suppressed).count();
         let (session, tab_id) = (session.to_string(), tab.id);
         if terminals > 1 {
-            self.layout_pending = true;
-            cx.notify();
+            self.freeze(cx);
             let mut args = vec!["close-pane".to_string()];
             args.extend(pane_id.map(|id| ["--pane-id".to_string(), id]).into_iter().flatten());
             self.run_action(&session, args, cx);
@@ -679,6 +710,64 @@ impl Workspace {
         Some((x.clamp(r.x, r.x + r.cols.max(1) - 1), y.clamp(r.y, r.y + r.rows.max(1) - 1)))
     }
 
+    /// Hold the current frame on screen until the layout change about to
+    /// be made has settled. A change made while frozen extends the freeze.
+    fn freeze(&mut self, cx: &mut Context<Self>) {
+        self.freezes += 1;
+        let id = self.freezes;
+        if let Some(frozen) = &mut self.frozen {
+            frozen.id = id;
+            frozen.sessions = None;
+            return;
+        }
+        let Some(term) = self.active_terminal() else { return };
+        self.frozen = Some(Frozen { id, snapshot: Arc::new(term.snapshot()), since: Instant::now(), sessions: None });
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let Ok(done) = this.update(cx, |this, cx| {
+                    let Some(frozen) = &this.frozen else { return true };
+                    let settled = frozen.sessions.is_some() && this.last_output.elapsed() >= LAYOUT_SETTLE;
+                    if settled || frozen.since.elapsed() >= LAYOUT_FREEZE_MAX {
+                        this.unfreeze(cx);
+                        return true;
+                    }
+                    false
+                }) else {
+                    break;
+                };
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Show the live terminal again, with the session list fetched after
+    /// the change. If it hasn't arrived, chrome waits for it.
+    fn unfreeze(&mut self, cx: &mut Context<Self>) {
+        let Some(frozen) = self.frozen.take() else { return };
+        self.last_unfreeze = Some(Instant::now());
+        match frozen.sessions {
+            Some((result, started)) => self.apply_sessions(result, started, cx),
+            None => {
+                self.layout_pending = true;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Apply a session list fetched after a layout change, or keep it
+    /// until the freeze it belongs to ends.
+    fn settle(&mut self, freeze: Option<u64>, result: anyhow::Result<Vec<Session>>, started: u64, cx: &mut Context<Self>) {
+        match &mut self.frozen {
+            Some(frozen) if Some(frozen.id) == freeze => frozen.sessions = Some((result, started)),
+            Some(_) => {}
+            None => self.apply_sessions(result, started, cx),
+        }
+    }
+
     /// Pane positions only arrive with the session poll, so fetch them
     /// again shortly after the grid changes size rather than waiting.
     fn refresh_after_resize(&mut self, cx: &mut Context<Self>) {
@@ -686,9 +775,13 @@ impl Workspace {
         if size == self.grid_size || self.refresh_pending {
             return;
         }
-        if self.grid_size.is_some() {
+        let follow_up = self.frozen.is_some() || self.last_unfreeze.is_some_and(|t| t.elapsed() < LAYOUT_FOLLOW_UP);
+        if follow_up {
+            self.freeze(cx);
+        } else if self.grid_size.is_some() {
             self.layout_pending = true;
         }
+        let freeze = self.frozen.as_ref().map(|f| f.id);
         self.grid_size = size;
         self.refresh_pending = true;
         cx.spawn(async move |this, cx| {
@@ -698,7 +791,7 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 this.refresh_pending = false;
                 this.layout_pending = false;
-                this.apply_sessions(result, started, cx);
+                this.settle(freeze, result, started, cx);
                 this.refresh_after_resize(cx);
             });
         })
@@ -2157,6 +2250,7 @@ impl Render for Workspace {
                     self.reserved_y,
                     self.hidden_rows(),
                     self.active_tab().and_then(|(_, tab)| tab.bottom_bar()).map(|p| p.pane_y),
+                    self.frozen.as_ref().map(|f| f.snapshot.clone()),
                 ))
                 .child({
                     let (focus, entity) = (self.focus.clone(), cx.entity());

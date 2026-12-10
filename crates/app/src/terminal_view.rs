@@ -348,7 +348,8 @@ fn paint_row(
 /// `regions`, only cells inside them are painted, each at its own offset,
 /// leaving the rest (zellij's pane frames) for native chrome. Regions
 /// that don't fit the grid are stale, from before a resize, so the whole
-/// visible grid is painted.
+/// visible grid is painted. With `frozen`, that snapshot is painted
+/// instead of the terminal's current contents.
 pub fn terminal_element(
     term: Arc<Terminal>,
     focused: bool,
@@ -357,6 +358,7 @@ pub fn terminal_element(
     reserved_y: Pixels,
     hidden_rows: usize,
     bar_row: Option<usize>,
+    frozen: Option<Arc<Snapshot>>,
 ) -> impl IntoElement {
     canvas(
         move |bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
@@ -373,9 +375,9 @@ pub fn terminal_element(
                 cols: cols.max(2),
                 rows: rows.max(2),
             }));
-            (term.snapshot(), cw, lh, Fonts::current())
+            (frozen.clone().unwrap_or_else(|| Arc::new(term.snapshot())), cw, lh, Fonts::current())
         },
-        move |bounds, (snap, cw, lh, fonts): (Snapshot, Pixels, Pixels, Fonts), window, cx| {
+        move |bounds, (snap, cw, lh, fonts): (Arc<Snapshot>, Pixels, Pixels, Fonts), window, cx| {
             let origin = bounds.origin;
             let visible_rows = snap.rows.saturating_sub(hidden_rows).min(bar_row.unwrap_or(usize::MAX));
             let whole = Region {
