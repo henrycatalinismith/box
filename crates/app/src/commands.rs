@@ -52,9 +52,15 @@ const fn ctrl_shift(key: &'static str) -> Shortcut {
 impl Shortcut {
     pub fn matches(&self, ks: &Keystroke) -> bool {
         let m = &ks.modifiers;
-        ks.key.eq_ignore_ascii_case(self.key)
+        // macOS reports ⌘⇧] as "}" with shift cleared.
+        let (key, shift) = match ks.key.as_str() {
+            "}" => ("]", true),
+            "{" => ("[", true),
+            k => (k, m.shift),
+        };
+        key.eq_ignore_ascii_case(self.key)
             && m.platform == self.cmd
-            && m.shift == self.shift
+            && shift == self.shift
             && m.control == self.ctrl
             && !m.alt
     }
@@ -87,29 +93,31 @@ pub struct Command {
     pub id: CommandId,
     pub name: &'static str,
     pub shortcut: Option<Shortcut>,
+    /// A second shortcut that also triggers the command but isn't displayed.
+    pub alt: Option<Shortcut>,
 }
 
 pub const COMMANDS: &[Command] = &[
-    Command { id: CommandId::NewTab, name: "New Tab", shortcut: Some(cmd("t")) },
-    Command { id: CommandId::NewSession, name: "New Session", shortcut: Some(cmd("n")) },
+    Command { id: CommandId::NewTab, name: "New Tab", shortcut: Some(cmd("t")), alt: None },
+    Command { id: CommandId::NewSession, name: "New Session", shortcut: Some(cmd("n")), alt: None },
     // Closes the focused pane, and the tab with it if that was its last pane.
-    Command { id: CommandId::CloseTab, name: "Close Tab", shortcut: Some(cmd("w")) },
-    Command { id: CommandId::Paste, name: "Paste", shortcut: Some(cmd("v")) },
-    Command { id: CommandId::SplitRight, name: "Split Pane Right", shortcut: Some(cmd_shift("right")) },
-    Command { id: CommandId::SplitLeft, name: "Split Pane Left", shortcut: Some(cmd_shift("left")) },
-    Command { id: CommandId::SplitDown, name: "Split Pane Down", shortcut: Some(cmd_shift("down")) },
-    Command { id: CommandId::SplitUp, name: "Split Pane Up", shortcut: Some(cmd_shift("up")) },
-    Command { id: CommandId::NextTab, name: "Next Tab", shortcut: Some(ctrl("tab")) },
-    Command { id: CommandId::PreviousTab, name: "Previous Tab", shortcut: Some(ctrl_shift("tab")) },
-    Command { id: CommandId::RenameSession, name: "Rename Session", shortcut: None },
-    Command { id: CommandId::RenameTab, name: "Rename Tab", shortcut: None },
-    Command { id: CommandId::RenamePane, name: "Rename Pane", shortcut: None },
+    Command { id: CommandId::CloseTab, name: "Close Tab", shortcut: Some(cmd("w")), alt: None },
+    Command { id: CommandId::Paste, name: "Paste", shortcut: Some(cmd("v")), alt: None },
+    Command { id: CommandId::SplitRight, name: "Split Pane Right", shortcut: Some(cmd_shift("right")), alt: None },
+    Command { id: CommandId::SplitLeft, name: "Split Pane Left", shortcut: Some(cmd_shift("left")), alt: None },
+    Command { id: CommandId::SplitDown, name: "Split Pane Down", shortcut: Some(cmd_shift("down")), alt: None },
+    Command { id: CommandId::SplitUp, name: "Split Pane Up", shortcut: Some(cmd_shift("up")), alt: None },
+    Command { id: CommandId::NextTab, name: "Next Tab", shortcut: Some(ctrl("tab")), alt: Some(cmd_shift("]")) },
+    Command { id: CommandId::PreviousTab, name: "Previous Tab", shortcut: Some(ctrl_shift("tab")), alt: Some(cmd_shift("[")) },
+    Command { id: CommandId::RenameSession, name: "Rename Session", shortcut: None, alt: None },
+    Command { id: CommandId::RenameTab, name: "Rename Tab", shortcut: None, alt: None },
+    Command { id: CommandId::RenamePane, name: "Rename Pane", shortcut: None, alt: None },
     // Named for what it does now; see Command::name_when.
-    Command { id: CommandId::ToggleSidebar, name: "Hide Sidebar", shortcut: Some(cmd("/")) },
-    Command { id: CommandId::ToggleActivity, name: "Toggle Activity View", shortcut: Some(cmd(".")) },
-    Command { id: CommandId::CommandPalette, name: "Command Palette", shortcut: Some(cmd_shift("p")) },
-    Command { id: CommandId::Settings, name: "Settings", shortcut: Some(cmd(",")) },
-    Command { id: CommandId::Restart, name: "Restart Box", shortcut: None },
+    Command { id: CommandId::ToggleSidebar, name: "Hide Sidebar", shortcut: Some(cmd("/")), alt: None },
+    Command { id: CommandId::ToggleActivity, name: "Toggle Activity View", shortcut: Some(cmd(".")), alt: None },
+    Command { id: CommandId::CommandPalette, name: "Command Palette", shortcut: Some(cmd_shift("p")), alt: None },
+    Command { id: CommandId::Settings, name: "Settings", shortcut: Some(cmd(",")), alt: None },
+    Command { id: CommandId::Restart, name: "Restart Box", shortcut: None, alt: None },
 ];
 
 impl Command {
@@ -126,7 +134,7 @@ impl Command {
 pub fn for_keystroke(ks: &Keystroke) -> Option<CommandId> {
     COMMANDS
         .iter()
-        .find(|c| c.shortcut.is_some_and(|s| s.matches(ks)))
+        .find(|c| c.shortcut.into_iter().chain(c.alt).any(|s| s.matches(ks)))
         .map(|c| c.id)
 }
 
@@ -209,6 +217,18 @@ mod tests {
         assert_eq!(names("nt")[0], "New Tab");
         assert_eq!(names("pt")[0], "Previous Tab");
         assert_eq!(names("ns")[0], "New Session");
+    }
+
+    #[test]
+    fn cmd_shift_brackets_cycle_tabs() {
+        for (k, id) in [
+            ("cmd-shift-]", CommandId::NextTab),
+            ("cmd-}", CommandId::NextTab),
+            ("cmd-shift-[", CommandId::PreviousTab),
+            ("cmd-{", CommandId::PreviousTab),
+        ] {
+            assert_eq!(for_keystroke(&Keystroke::parse(k).unwrap()), Some(id), "{k}");
+        }
     }
 
     #[test]
