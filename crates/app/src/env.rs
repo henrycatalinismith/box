@@ -42,6 +42,16 @@ fn posix_locale(apple: &str) -> Option<String> {
     (!lang.is_empty() && !region.is_empty()).then(|| format!("{lang}_{region}.UTF-8"))
 }
 
+/// A message for when zellij can't be found, or None if it can.
+pub fn missing_zellij() -> Option<String> {
+    (!on_path("zellij")).then(|| {
+        format!(
+            "zellij isn't installed, or isn't on PATH. Box looked in: {}",
+            env::var("PATH").unwrap_or_default().replace(':', ", ")
+        )
+    })
+}
+
 fn on_path(program: &str) -> bool {
     has_program(&env::var_os("PATH").unwrap_or_default(), program)
 }

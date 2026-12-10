@@ -388,7 +388,7 @@ impl Workspace {
                     self.activate(&name, cx);
                 }
             }
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => self.error = Some(env::missing_zellij().unwrap_or_else(|| e.to_string())),
         }
         // A tab may have become busy; the update loop needs to start
         // animating its spinner.
@@ -806,7 +806,7 @@ impl Workspace {
                     self.terminals.insert(name.to_string(), Arc::new(t));
                 }
                 Err(e) => {
-                    self.error = Some(format!("attach {name}: {e}"));
+                    self.error = Some(env::missing_zellij().unwrap_or_else(|| format!("attach {name}: {e}")));
                     self.pending_sessions.remove(name);
                     return;
                 }
