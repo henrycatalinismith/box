@@ -1,5 +1,5 @@
-//! Draws box-drawing (U+2500–257F) and block element (U+2580–259F)
-//! characters as rectangles instead of font glyphs.
+//! Draws box-drawing (U+2500–257F), block element (U+2580–259F) and
+//! Powerline (U+E0B0–E0BF) characters as shapes instead of font glyphs.
 //!
 //! Font glyphs for these rarely fill the cell exactly once the line height
 //! is taller than the font's own, so pane borders and TUI frames show gaps
@@ -188,8 +188,40 @@ fn arc(c: char) -> Option<(f32, f32)> {
     })
 }
 
+/// Powerline (U+E0B0–E0BF) shapes.
+#[derive(Clone, Copy)]
+enum Powerline {
+    /// A polygon with corners as fractions of the cell, filled or as an
+    /// open stroke.
+    Polygon(&'static [(f32, f32)], bool),
+    /// A half-ellipse with its flat side on the left (false) or right
+    /// (true) edge of the cell, filled or as an outline.
+    HalfCircle(bool, bool),
+}
+
+fn powerline(c: char) -> Option<Powerline> {
+    use Powerline::{HalfCircle, Polygon};
+    Some(match c {
+        '\u{E0B0}' => Polygon(&[(0.0, 0.0), (1.0, 0.5), (0.0, 1.0)], true),
+        '\u{E0B1}' => Polygon(&[(0.0, 0.0), (1.0, 0.5), (0.0, 1.0)], false),
+        '\u{E0B2}' => Polygon(&[(1.0, 0.0), (0.0, 0.5), (1.0, 1.0)], true),
+        '\u{E0B3}' => Polygon(&[(1.0, 0.0), (0.0, 0.5), (1.0, 1.0)], false),
+        '\u{E0B4}' => HalfCircle(false, true),
+        '\u{E0B5}' => HalfCircle(false, false),
+        '\u{E0B6}' => HalfCircle(true, true),
+        '\u{E0B7}' => HalfCircle(true, false),
+        '\u{E0B8}' => Polygon(&[(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)], true),
+        '\u{E0B9}' | '\u{E0BF}' => Polygon(&[(0.0, 0.0), (1.0, 1.0)], false),
+        '\u{E0BA}' => Polygon(&[(1.0, 0.0), (1.0, 1.0), (0.0, 1.0)], true),
+        '\u{E0BB}' | '\u{E0BD}' => Polygon(&[(1.0, 0.0), (0.0, 1.0)], false),
+        '\u{E0BC}' => Polygon(&[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], true),
+        '\u{E0BE}' => Polygon(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)], true),
+        _ => return None,
+    })
+}
+
 pub fn is_drawn(c: char) -> bool {
-    arc(c).is_some() || lines(c).is_some() || blocks(c).is_some()
+    arc(c).is_some() || lines(c).is_some() || blocks(c).is_some() || powerline(c).is_some()
 }
 
 /// Paint `c` filling `cell` in `color`. Returns false if `c` isn't one of
@@ -222,6 +254,39 @@ pub fn paint(c: char, cell: Bounds<Pixels>, color: Hsla, window: &mut Window) ->
             point(px(xm), px(ym + dy * k)),
         );
         path.line_to(point(px(xm), px(ye)));
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+        return true;
+    }
+
+    if let Some(shape) = powerline(c) {
+        let p = |x: f32, y: f32| point(px(x), px(y));
+        let path = match shape {
+            Powerline::Polygon(corners, filled) => {
+                let mut path = if filled { PathBuilder::fill() } else { PathBuilder::stroke(px(light)) };
+                let points: Vec<_> = corners.iter().map(|&(fx, fy)| p(x0 + fx * (x1 - x0), y0 + fy * (y1 - y0))).collect();
+                path.add_polygon(&points, filled);
+                path
+            }
+            Powerline::HalfCircle(flat_right, filled) => {
+                let mut path = if filled { PathBuilder::fill() } else { PathBuilder::stroke(px(light)) };
+                // An outline is inset by half its stroke so it stays in the cell.
+                let inset = if filled { 0.0 } else { light / 2.0 };
+                let (edge, far) = if flat_right { (x1, x0 + inset) } else { (x0, x1 - inset) };
+                let (top, bottom) = (y0 + inset, y1 - inset);
+                let ym = (top + bottom) / 2.0;
+                let k = 0.552_284_8;
+                let (rx, ry) = (far - edge, (bottom - top) / 2.0);
+                path.move_to(p(edge, top));
+                path.cubic_bezier_to(p(far, ym), p(edge + k * rx, top), p(far, ym - k * ry));
+                path.cubic_bezier_to(p(edge, bottom), p(far, ym + k * ry), p(edge + k * rx, bottom));
+                if filled {
+                    path.close();
+                }
+                path
+            }
+        };
         if let Ok(path) = path.build() {
             window.paint_path(path, color);
         }
@@ -307,5 +372,7 @@ mod tests {
         assert!(('\u{2580}'..='\u{259F}').all(is_drawn));
         assert!(!is_drawn('a'));
         assert!(!is_drawn('╱'));
+        assert!(('\u{E0B0}'..='\u{E0BF}').all(is_drawn));
+        assert!(!is_drawn('\u{E0C0}'));
     }
 }
