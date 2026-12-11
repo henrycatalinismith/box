@@ -2422,16 +2422,16 @@ impl Workspace {
                                 .invisible()
                                 .group_hover(group, |s| s.visible())
                                 .child(
-                                    icon_button(format!("new-tab-{name}"), "+", "New Tab", None)
+                                    nerd_icon_button(format!("new-tab-{name}"), ADD_ICON, "New Tab", None)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.new_tab(&new_tab_name, cx);
                                         })),
                                 )
                                 .child(
-                                    icon_button(
+                                    nerd_icon_button(
                                         format!("collapse-{name}"),
-                                        if collapsed { "›" } else { "⌄" },
+                                        if collapsed { CHEVRON_RIGHT_ICON } else { CHEVRON_DOWN_ICON },
                                         if collapsed { "Expand" } else { "Collapse" },
                                         None,
                                     )
@@ -2846,9 +2846,12 @@ fn icon_button(id: String, label: &'static str, tooltip: impl Into<SharedString>
 const SPLIT_RIGHT_ICON: &str = "\u{eb56}";
 const SPLIT_DOWN_ICON: &str = "\u{eb57}";
 const CLOSE_ICON: &str = "\u{ea76}";
+const ADD_ICON: &str = "\u{ea60}";
+const CHEVRON_DOWN_ICON: &str = "\u{eab4}";
+const CHEVRON_RIGHT_ICON: &str = "\u{eab6}";
 
 /// An `icon_button` showing a Nerd Font glyph.
-fn nerd_icon_button(id: String, icon: &'static str, tooltip: &'static str, command: Option<CommandId>) -> gpui::Stateful<gpui::Div> {
+fn nerd_icon_button(id: String, icon: &'static str, tooltip: impl Into<SharedString>, command: Option<CommandId>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))
         .with_tooltip(tooltip, command)
