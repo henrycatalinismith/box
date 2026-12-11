@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 pub mod events;
+mod watch;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
@@ -353,10 +354,11 @@ pub fn list_sessions() -> Result<Vec<Session>> {
 }
 
 /// A session list and how long zellij took to list the sessions,
-/// without reading their tabs.
+/// without reading their tabs. `took` is None when the names were
+/// already known (see `poll_sessions_where`).
 pub struct Listing {
     pub sessions: Vec<Session>,
-    pub took: Duration,
+    pub took: Option<Duration>,
 }
 
 /// Like `list_sessions`, but only reads the tabs of sessions `read`
@@ -365,11 +367,33 @@ pub struct Listing {
 /// processes talking to it, so this keeps a poll's cost down when there
 /// are many sessions.
 pub fn list_sessions_where(read: impl Fn(&str) -> bool + Sync) -> Result<Listing> {
+    let (names, took) = list_names()?;
+    Ok(read_sessions(names, Some(took), read))
+}
+
+/// Like `list_sessions_where`, but for polling: reuses the last listing's
+/// names while no session seems to have started, stopped or been
+/// renamed since, instead of running `zellij list-sessions` again.
+pub fn poll_sessions_where(read: impl Fn(&str) -> bool + Sync) -> Result<Listing> {
+    match watch::cached_names() {
+        Some(names) => Ok(read_sessions(names, None, read)),
+        None => list_sessions_where(read),
+    }
+}
+
+/// The running sessions' names, and how long listing them took.
+fn list_names() -> Result<(Vec<String>, Duration)> {
+    watch::listing();
     let start = Instant::now();
     let out = session_lines(QUERY_TIMEOUT)?;
     let took = start.elapsed();
     // Exited sessions are resurrectable but not running; skip them.
     let names = running_sessions(&out);
+    watch::listed(&names);
+    Ok((names, took))
+}
+
+fn read_sessions(names: Vec<String>, took: Option<Duration>, read: impl Fn(&str) -> bool + Sync) -> Listing {
     events::retain(&names);
     // Each query is a separate zellij process talking to the server, so
     // query every session at once rather than one after another.
@@ -398,7 +422,7 @@ pub fn list_sessions_where(read: impl Fn(&str) -> bool + Sync) -> Result<Listing
             })
             .collect()
     });
-    Ok(Listing { sessions, took })
+    Listing { sessions, took }
 }
 
 /// The sessions named, with the tabs their plugins last pushed. Sessions

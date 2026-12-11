@@ -535,7 +535,7 @@ impl Workspace {
                         };
                         last_read.get(name).is_none_or(|t| t.elapsed() >= every)
                     };
-                    let result = cx.background_executor().spawn(async move { zellij::list_sessions_where(due) }).await;
+                    let result = cx.background_executor().spawn(async move { zellij::poll_sessions_where(due) }).await;
                     let Ok(()) = this.update(cx, |this, cx| {
                         let result = result.map(|listing| {
                             this.note_poll(&listing);
@@ -700,8 +700,9 @@ impl Workspace {
                 self.failed_reads.remove(&s.name);
             }
         }
-        self.slow_listings =
-            if listing.took >= SLOW_LISTING { (self.slow_listings.0 + 1, listing.took) } else { (0, listing.took) };
+        if let Some(took) = listing.took {
+            self.slow_listings = if took >= SLOW_LISTING { (self.slow_listings.0 + 1, took) } else { (0, took) };
+        }
     }
 
     /// Whether a session's server has stopped answering.
