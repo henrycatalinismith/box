@@ -466,7 +466,7 @@ pub fn terminal_element(
                         paint_row(&snap, row, r.x..r.x + r.cols, x, y, cw, lh, &fonts, window, cx);
                     }
                     if region.dim > 0.0 {
-                        window.paint_quad(fill(region.bounds(origin, cw, lh), gpui::black().opacity(region.dim)));
+                        window.paint_quad(fill(region.bounds(origin, cw, lh), gpui::Hsla::from(gpui::rgb(crate::config::theme().pane_dim_color)).opacity(region.dim)));
                     }
                 });
             }

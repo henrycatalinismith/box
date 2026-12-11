@@ -3221,7 +3221,7 @@ impl Workspace {
                             .child(title),
                     )
                     .when(dim > 0.0, |d| {
-                        d.child(div().absolute().inset_0().rounded(px(PANE_CHROME_RADIUS)).bg(gpui::black().opacity(dim)))
+                        d.child(div().absolute().inset_0().rounded(px(PANE_CHROME_RADIUS)).bg(gpui::Hsla::from(rgb(crate::config::theme().pane_dim_color)).opacity(dim)))
                     })
                     .into_any_element()
             })

@@ -538,9 +538,10 @@ const LAYOUT: &str = "layout {
 const THEMES: &[(&str, &str)] = &[
     ("black", include_str!("../assets/black.kdl")),
     ("darkstar", include_str!("../assets/darkstar.kdl")),
+    ("lightstar", include_str!("../assets/lightstar.kdl")),
 ];
 
-static THEME: std::sync::Mutex<&str> = std::sync::Mutex::new("black");
+static THEME: std::sync::Mutex<&str> = std::sync::Mutex::new("darkstar");
 
 /// Switch to one of box's themes. Running sessions pick it up when zellij
 /// notices its config file changed.

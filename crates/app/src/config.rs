@@ -25,7 +25,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { font_family: "Menlo".into(), font_size: 13.0, theme: &theme::BLACK }
+        Self { font_family: "Menlo".into(), font_size: 13.0, theme: &theme::DARKSTAR }
     }
 }
 

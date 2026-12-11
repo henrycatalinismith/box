@@ -13,10 +13,13 @@ pub struct Theme {
     pub pane_bg: u32,
     pub pane_border: u32,
     pub focused_pane_border: u32,
-    /// How much to darken unfocused panes in tabs with several panes,
-    /// from 0 (not at all) to 1 (black).
+    /// What dimmed panes fade towards: black on dark themes, the pane
+    /// background on light ones.
+    pub pane_dim_color: u32,
+    /// How much to dim unfocused panes in tabs with several panes,
+    /// from 0 (not at all) to 1 (solid `pane_dim_color`).
     pub unfocused_pane_dim: f32,
-    /// How much to darken every pane while the command palette or a rename
+    /// How much to dim every pane while the command palette or a rename
     /// prompt is open.
     pub overlay_pane_dim: f32,
     /// Session names and secondary tab details.
@@ -83,6 +86,7 @@ pub const BLACK: Theme = Theme {
     pane_bg: 0x18181b,
     pane_border: 0x27272c,
     focused_pane_border: 0x3f3f46,
+    pane_dim_color: 0x000000,
     unfocused_pane_dim: 0.25,
     overlay_pane_dim: 0.5,
     muted_text: 0x71717a,
@@ -126,6 +130,7 @@ pub const DARKSTAR: Theme = Theme {
     pane_bg: 0x05181d,
     pane_border: 0x12292f,
     focused_pane_border: 0x204a56,
+    pane_dim_color: 0x000000,
     unfocused_pane_dim: 0.25,
     overlay_pane_dim: 0.5,
     muted_text: 0x87979c,
@@ -154,7 +159,51 @@ pub const DARKSTAR: Theme = Theme {
     badge_fg: 0xe8f4f7,
 };
 
-pub const THEMES: [&Theme; 2] = [&BLACK, &DARKSTAR];
+pub const LIGHTSTAR: Theme = Theme {
+    name: "lightstar",
+    terminal: Colors {
+        foreground: 0x1b282d,
+        background: 0xf4f8f1,
+        ansi: [
+            0x65747a, 0xe40018, 0x517e03, 0x906c04, 0x0676ba, 0xdb0381, 0x0a7f78, 0x38474b, 0x526165, 0xad000f,
+            0x3c5d03, 0x6c5000, 0x00588d, 0xa60060, 0x025f5a, 0x1b282d,
+        ],
+    },
+    window_bg: 0xe9f3f0,
+    selected_tab_bg: 0xbcd6df,
+    pane_bg: 0xf4f8f1,
+    pane_border: 0xd6e3e0,
+    focused_pane_border: 0x9fbcc6,
+    pane_dim_color: 0xf4f8f1,
+    unfocused_pane_dim: 0.35,
+    overlay_pane_dim: 0.6,
+    muted_text: 0x65747a,
+    tab_text: 0x38474b,
+    tab_text_bright: 0x1b282d,
+    accent: 0x0676ba,
+    error: 0xad000f,
+    icon: 0x65747a,
+    icon_hover: 0x1b282d,
+    button_hover_bg: 0xd3e4e6,
+    panel_bg: 0xf4f8f1,
+    panel_border: 0xbcd6df,
+    panel_selected_bg: 0xbcd6df,
+    panel_selected_muted: 0x38474b,
+    panel_match: 0x0676ba,
+    panel_selected_match: 0x00588d,
+    badge_bg_red: 0xc8323c,
+    badge_bg_orange: 0xc0601e,
+    badge_bg_yellow: 0xa07a08,
+    badge_bg_green: 0x517e03,
+    badge_bg_teal: 0x0a7f78,
+    badge_bg_blue: 0x0676ba,
+    badge_bg_purple: 0x7a58b0,
+    badge_bg_pink: 0xc0207a,
+    badge_bg_gray: 0x7f979f,
+    badge_fg: 0xffffff,
+};
+
+pub const THEMES: [&Theme; 3] = [&BLACK, &DARKSTAR, &LIGHTSTAR];
 
 pub fn by_name(name: &str) -> Option<&'static Theme> {
     THEMES.into_iter().find(|t| t.name == name)
