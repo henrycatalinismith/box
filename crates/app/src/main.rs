@@ -260,6 +260,9 @@ struct Workspace {
     terminals: HashMap<String, Arc<Terminal>>,
     /// Why the last session poll failed; cleared by the next one that works.
     poll_error: Option<String>,
+    /// When the poll last read each session's tabs. Sessions other than
+    /// the one on screen are only read every `BACKGROUND_POLL_INTERVAL`.
+    last_read: HashMap<String, Instant>,
     /// An action the user asked for failed. Shown for a while, then cleared.
     error: Option<String>,
     sidebar_width: f32,
@@ -466,18 +469,36 @@ impl Workspace {
 
         // Poll the session list: every second while the window is active,
         // every few seconds in the background. Checked each second so
-        // coming back to the window refreshes within a second.
+        // coming back to the window refreshes within a second. Only the
+        // session on screen has its tabs read every time; the others are
+        // read every few seconds, since each one costs three zellij
+        // processes talking to its server.
         cx.spawn(async move |this, cx| {
             let mut last_poll: Option<Instant> = None;
             loop {
-                let Ok((active, started)) = this.read_with(cx, |this, _| (this.window_active, this.edits)) else {
+                let Ok((active, started, shown, last_read)) = this.read_with(cx, |this, _| {
+                    (this.window_active, this.edits, this.active.clone(), this.last_read.clone())
+                }) else {
                     break;
                 };
                 let interval = if active { POLL_INTERVAL } else { BACKGROUND_POLL_INTERVAL };
                 if last_poll.is_none_or(|t| t.elapsed() >= interval) {
                     last_poll = Some(Instant::now());
-                    let result = cx.background_executor().spawn(async { zellij::list_sessions() }).await;
-                    let Ok(()) = this.update(cx, |this, cx| this.apply_sessions(result, started, cx)) else {
+                    let due = move |name: &str| {
+                        shown.as_deref() == Some(name)
+                            || last_read.get(name).is_none_or(|t| t.elapsed() >= BACKGROUND_POLL_INTERVAL)
+                    };
+                    let result = cx.background_executor().spawn(async move { zellij::list_sessions_where(due) }).await;
+                    let Ok(()) = this.update(cx, |this, cx| {
+                        if let Ok(sessions) = &result {
+                            let now = Instant::now();
+                            this.last_read.retain(|name, _| sessions.iter().any(|s| &s.name == name));
+                            for s in sessions.iter().filter(|s| !s.skipped) {
+                                this.last_read.insert(s.name.clone(), now);
+                            }
+                        }
+                        this.apply_sessions(result, started, cx)
+                    }) else {
                         break;
                     };
                 }
@@ -558,6 +579,7 @@ impl Workspace {
             collapsed: HashSet::new(),
             terminals: HashMap::new(),
             poll_error: None,
+            last_read: HashMap::new(),
             error: None,
             sidebar_width: window_state::load()
                 .and_then(|s| s.sidebar_width)
@@ -610,14 +632,15 @@ impl Workspace {
                 self.poll_error = None;
                 self.pending_sessions.retain(|name| !sessions.iter().any(|s| &s.name == name));
                 // Keep the last tabs we saw for a session that couldn't be
-                // read this time, rather than showing it empty.
-                for session in sessions.iter_mut().filter(|s| s.stale) {
+                // read this time, or wasn't asked for, rather than showing
+                // it empty.
+                for session in sessions.iter_mut().filter(|s| s.stale || s.skipped) {
                     if let Some(old) = self.sessions.iter().find(|s| s.name == session.name) {
                         session.tabs = old.tabs.clone();
                     }
                 }
                 for name in &self.pending_sessions {
-                    sessions.push(Session { name: name.clone(), tabs: vec![], stale: false });
+                    sessions.push(Session { name: name.clone(), tabs: vec![], stale: false, skipped: false });
                 }
                 // zellij's listing order isn't stable, so keep sessions in the
                 // order we first saw them and append new ones at the end.
@@ -1834,7 +1857,7 @@ impl Workspace {
         if let Some(t) = template {
             self.pending_templates.insert(name.clone(), t.path);
         }
-        self.sessions.push(Session { name: name.clone(), tabs: vec![], stale: false });
+        self.sessions.push(Session { name: name.clone(), tabs: vec![], stale: false, skipped: false });
         self.pending_sessions.insert(name.clone());
         self.edits += 1;
         self.activate(&name, cx);

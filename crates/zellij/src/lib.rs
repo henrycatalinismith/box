@@ -12,6 +12,9 @@ pub struct Session {
     /// Its tabs couldn't be read this time (e.g. the server didn't answer
     /// in time), so `tabs` is empty rather than accurate.
     pub stale: bool,
+    /// Its tabs weren't asked for this time (see `list_sessions_where`),
+    /// so `tabs` is empty rather than accurate.
+    pub skipped: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -344,22 +347,35 @@ fn session_lines(timeout: Duration) -> Result<String> {
 }
 
 pub fn list_sessions() -> Result<Vec<Session>> {
+    list_sessions_where(|_| true)
+}
+
+/// Like `list_sessions`, but only reads the tabs of sessions `read`
+/// accepts. The others come back with `skipped` set and no tabs. Every
+/// session is a separate zellij server, and each read is three zellij
+/// processes talking to it, so this keeps a poll's cost down when there
+/// are many sessions.
+pub fn list_sessions_where(read: impl Fn(&str) -> bool + Sync) -> Result<Vec<Session>> {
     let out = session_lines(QUERY_TIMEOUT)?;
     // Exited sessions are resurrectable but not running; skip them.
     let names = running_sessions(&out);
     // Each query is a separate zellij process talking to the server, so
     // query every session at once rather than one after another.
+    let read = &read;
     Ok(std::thread::scope(|scope| {
         let handles: Vec<_> = names
             .iter()
-            .map(|name| scope.spawn(move || list_tabs(name)))
+            .map(|name| read(name).then(|| scope.spawn(move || list_tabs(name))))
             .collect();
         names
             .iter()
             .zip(handles)
-            .map(|(name, handle)| {
-                let tabs = handle.join().ok().and_then(Result::ok);
-                Session { name: name.clone(), stale: tabs.is_none(), tabs: tabs.unwrap_or_default() }
+            .map(|(name, handle)| match handle {
+                Some(handle) => {
+                    let tabs = handle.join().ok().and_then(Result::ok);
+                    Session { name: name.clone(), stale: tabs.is_none(), skipped: false, tabs: tabs.unwrap_or_default() }
+                }
+                None => Session { name: name.clone(), tabs: vec![], stale: false, skipped: true },
             })
             .collect()
     }))
