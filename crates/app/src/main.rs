@@ -71,6 +71,17 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How long an error from a failed action stays in the sidebar.
 const ERROR_DURATION: Duration = Duration::from_secs(8);
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Failed reads in a row after which a session is shown as not
+/// responding. A read gives up after 2 s, so this is about 6 s of silence.
+const STUCK_AFTER: u32 = 3;
+/// How often a session that isn't responding is tried again.
+const STUCK_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// Listing the sessions normally takes a few tens of milliseconds. When
+/// it keeps taking longer than this, a server is usually stuck and
+/// holding up every zellij command.
+const SLOW_LISTING: Duration = Duration::from_secs(1);
+/// Slow listings in a row before the sidebar says so.
+const SLOW_LISTINGS: u32 = 3;
 const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
 const RESIZE_REFRESH_DELAY: Duration = Duration::from_millis(150);
 const CLICK_REFRESH_DELAY: Duration = Duration::from_millis(50);
@@ -266,6 +277,12 @@ struct Workspace {
     /// When the poll last read each session's tabs. Sessions other than
     /// the one on screen are only read every `BACKGROUND_POLL_INTERVAL`.
     last_read: HashMap<String, Instant>,
+    /// How many reads of each session have failed in a row. A session at
+    /// `STUCK_AFTER` is shown as not responding.
+    failed_reads: HashMap<String, u32>,
+    /// How many polls in a row zellij took longer than `SLOW_LISTING`
+    /// just to list the sessions, and how long the last one took.
+    slow_listings: (u32, Duration),
     /// An action the user asked for failed. Shown for a while, then cleared.
     error: Option<String>,
     sidebar_width: f32,
@@ -475,12 +492,15 @@ impl Workspace {
         // coming back to the window refreshes within a second. Only the
         // session on screen has its tabs read every time; the others are
         // read every few seconds, since each one costs three zellij
-        // processes talking to its server.
+        // processes talking to its server. A session that has stopped
+        // answering is only tried every `STUCK_POLL_INTERVAL`.
         cx.spawn(async move |this, cx| {
             let mut last_poll: Option<Instant> = None;
             loop {
-                let Ok((active, started, shown, last_read)) = this.read_with(cx, |this, _| {
-                    (this.window_active, this.edits, this.active.clone(), this.last_read.clone())
+                let Ok((active, started, shown, last_read, stuck)) = this.read_with(cx, |this, _| {
+                    let stuck: HashSet<String> =
+                        this.sessions.iter().filter(|s| this.is_stuck(&s.name)).map(|s| s.name.clone()).collect();
+                    (this.window_active, this.edits, this.active.clone(), this.last_read.clone(), stuck)
                 }) else {
                     break;
                 };
@@ -488,18 +508,21 @@ impl Workspace {
                 if last_poll.is_none_or(|t| t.elapsed() >= interval) {
                     last_poll = Some(Instant::now());
                     let due = move |name: &str| {
-                        shown.as_deref() == Some(name)
-                            || last_read.get(name).is_none_or(|t| t.elapsed() >= BACKGROUND_POLL_INTERVAL)
+                        let every = if stuck.contains(name) {
+                            STUCK_POLL_INTERVAL
+                        } else if shown.as_deref() == Some(name) {
+                            Duration::ZERO
+                        } else {
+                            BACKGROUND_POLL_INTERVAL
+                        };
+                        last_read.get(name).is_none_or(|t| t.elapsed() >= every)
                     };
                     let result = cx.background_executor().spawn(async move { zellij::list_sessions_where(due) }).await;
                     let Ok(()) = this.update(cx, |this, cx| {
-                        if let Ok(sessions) = &result {
-                            let now = Instant::now();
-                            this.last_read.retain(|name, _| sessions.iter().any(|s| &s.name == name));
-                            for s in sessions.iter().filter(|s| !s.skipped) {
-                                this.last_read.insert(s.name.clone(), now);
-                            }
-                        }
+                        let result = result.map(|listing| {
+                            this.note_poll(&listing);
+                            listing.sessions
+                        });
                         this.apply_sessions(result, started, cx)
                     }) else {
                         break;
@@ -584,6 +607,8 @@ impl Workspace {
             terminals: HashMap::new(),
             poll_error: None,
             last_read: HashMap::new(),
+            failed_reads: HashMap::new(),
+            slow_listings: (0, Duration::ZERO),
             error: None,
             sidebar_width: window_state::load()
                 .and_then(|s| s.sidebar_width)
@@ -623,6 +648,45 @@ impl Workspace {
             tab_shifts: HashMap::new(),
             diff_stats: HashMap::new(),
         }
+    }
+
+    /// Record what a poll found out about zellij's health: when each
+    /// session was read, which reads failed, and how long listing took.
+    fn note_poll(&mut self, listing: &zellij::Listing) {
+        let now = Instant::now();
+        let listed = |name: &String| listing.sessions.iter().any(|s| &s.name == name);
+        self.last_read.retain(|name, _| listed(name));
+        self.failed_reads.retain(|name, _| listed(name));
+        for s in listing.sessions.iter().filter(|s| !s.skipped) {
+            self.last_read.insert(s.name.clone(), now);
+            if s.stale {
+                *self.failed_reads.entry(s.name.clone()).or_default() += 1;
+            } else {
+                self.failed_reads.remove(&s.name);
+            }
+        }
+        self.slow_listings =
+            if listing.took >= SLOW_LISTING { (self.slow_listings.0 + 1, listing.took) } else { (0, listing.took) };
+    }
+
+    /// Whether a session's server has stopped answering.
+    fn is_stuck(&self, session: &str) -> bool {
+        self.failed_reads.get(session).is_some_and(|&n| n >= STUCK_AFTER)
+    }
+
+    /// A note for the sidebar when zellij keeps being slow to list the
+    /// sessions. A server that has stopped accepting connections slows
+    /// down every zellij command, and zellij then lists its session as
+    /// exited, so it can't be pointed out by name.
+    fn slow_zellij_note(&self) -> Option<String> {
+        let (count, took) = self.slow_listings;
+        (count >= SLOW_LISTINGS).then(|| {
+            format!(
+                "Zellij is slow to respond ({:.1} s to list sessions). A session's server may be stuck: look for \
+                 one `zellij ls` lists as exited whose server is still running.",
+                took.as_secs_f32()
+            )
+        })
     }
 
     /// Apply a session list fetched after edit number `started`. A list
@@ -1590,6 +1654,10 @@ impl Workspace {
                 this.edits += 1;
                 if this.tab_switches == 0 {
                     let started = this.edits;
+                    let result = result.map(|listing| {
+                        this.note_poll(&listing);
+                        listing.sessions
+                    });
                     this.apply_sessions(result, started, cx);
                 }
             });
@@ -2475,7 +2543,19 @@ impl Workspace {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(crate::config::theme().muted_text))
                     .group(SharedString::from(format!("session-row-{name}")))
-                    .child(session.name.clone())
+                    .child(
+                        div().flex().items_center().gap_2().child(session.name.clone()).when(
+                            self.is_stuck(&session.name),
+                            |d| {
+                                d.child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::NORMAL)
+                                        .text_color(rgb(crate::config::theme().error))
+                                        .child("not responding"),
+                                )
+                            },
+                        ),
+                    )
                     .map(|row| {
                         let group = SharedString::from(format!("session-row-{name}"));
                         let new_tab_name = session.name.clone();
@@ -2584,7 +2664,7 @@ impl Workspace {
         if let Some(err) = crate::config::error() {
             list = list.child(div().p_2().text_xs().text_color(rgb(crate::config::theme().error)).child(err));
         }
-        for err in self.poll_error.iter().chain(&self.error) {
+        for err in self.poll_error.iter().chain(&self.slow_zellij_note()).chain(&self.error) {
             list = list.child(div().p_2().text_xs().text_color(rgb(crate::config::theme().error)).child(err.clone()));
         }
 

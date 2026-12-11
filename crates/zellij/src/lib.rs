@@ -347,7 +347,14 @@ fn session_lines(timeout: Duration) -> Result<String> {
 }
 
 pub fn list_sessions() -> Result<Vec<Session>> {
-    list_sessions_where(|_| true)
+    list_sessions_where(|_| true).map(|l| l.sessions)
+}
+
+/// A session list and how long zellij took to list the sessions,
+/// without reading their tabs.
+pub struct Listing {
+    pub sessions: Vec<Session>,
+    pub took: Duration,
 }
 
 /// Like `list_sessions`, but only reads the tabs of sessions `read`
@@ -355,14 +362,16 @@ pub fn list_sessions() -> Result<Vec<Session>> {
 /// session is a separate zellij server, and each read is three zellij
 /// processes talking to it, so this keeps a poll's cost down when there
 /// are many sessions.
-pub fn list_sessions_where(read: impl Fn(&str) -> bool + Sync) -> Result<Vec<Session>> {
+pub fn list_sessions_where(read: impl Fn(&str) -> bool + Sync) -> Result<Listing> {
+    let start = Instant::now();
     let out = session_lines(QUERY_TIMEOUT)?;
+    let took = start.elapsed();
     // Exited sessions are resurrectable but not running; skip them.
     let names = running_sessions(&out);
     // Each query is a separate zellij process talking to the server, so
     // query every session at once rather than one after another.
     let read = &read;
-    Ok(std::thread::scope(|scope| {
+    let sessions = std::thread::scope(|scope| {
         let handles: Vec<_> = names
             .iter()
             .map(|name| read(name).then(|| scope.spawn(move || list_tabs(name))))
@@ -378,7 +387,8 @@ pub fn list_sessions_where(read: impl Fn(&str) -> bool + Sync) -> Result<Vec<Ses
                 None => Session { name: name.clone(), tabs: vec![], stale: false, skipped: true },
             })
             .collect()
-    }))
+    });
+    Ok(Listing { sessions, took })
 }
 
 /// Names of the running sessions in `list-sessions` output. Exited
