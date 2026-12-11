@@ -1,0 +1,193 @@
+//! Push updates from each session, instead of polling it.
+//!
+//! Box's plugin (`plugin/` in the repo) runs inside each session's zellij
+//! server. Box keeps a `zellij pipe` open to it per session, and the
+//! plugin writes the session's tabs, panes and client focus down the pipe
+//! whenever they change. Until a session's pipe is up, or if it can't be
+//! opened, the session is polled as before.
+
+use std::collections::{HashMap, HashSet};
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+use crate::{Pane, Tab, assemble, session_flag, zellij};
+
+/// How long to wait before opening a session's pipe again after it closed.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+
+const PIPE_NAME: &str = "box-events";
+
+static PLUGIN: OnceLock<PathBuf> = OnceLock::new();
+static ON_CHANGE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static SUBSCRIPTIONS: Mutex<Option<HashMap<String, Subscription>>> = Mutex::new(None);
+/// Sessions seen running the plugin in the background, from its config.
+/// Others, started before it was there, would have `zellij pipe` launch
+/// it as a floating pane instead, which gets no events, so they're polled.
+static LOADED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+struct Subscription {
+    child: Arc<Mutex<Option<Child>>>,
+    /// The session's tabs, once the plugin has sent them.
+    tabs: Arc<Mutex<Option<Vec<Tab>>>>,
+    /// When the pipe closed, if it has.
+    closed: Arc<Mutex<Option<Instant>>>,
+}
+
+#[derive(Deserialize)]
+struct Update {
+    tabs: Vec<Tab>,
+    panes: Vec<Pane>,
+    clients: Vec<(bool, u64)>,
+}
+
+/// Turn push updates on, using the plugin at `wasm`. It's copied to
+/// box's zellij directory and granted the permissions it asks for, so
+/// zellij doesn't prompt for them. `on_change` is called, from another
+/// thread, whenever a session's tabs change.
+pub fn enable(wasm: &Path, on_change: impl Fn() + Send + Sync + 'static) -> Result<()> {
+    let home = std::env::var_os("HOME").context("HOME isn't set")?;
+    let home = Path::new(&home);
+    let dir = home.join("Library/Application Support/box/zellij/plugins");
+    std::fs::create_dir_all(&dir)?;
+    let installed = dir.join("box-events.wasm");
+    let bytes = std::fs::read(wasm).with_context(|| format!("reading {}", wasm.display()))?;
+    if std::fs::read(&installed).ok().as_deref() != Some(&bytes[..]) {
+        let tmp = installed.with_extension("wasm.tmp");
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, &installed)?;
+    }
+    grant(&home.join("Library/Caches/org.Zellij-Contributors.Zellij/permissions.kdl"), &installed)?;
+    // Pipes a Box that crashed left open. They ignore SIGTERM.
+    let _ = std::process::Command::new("pkill")
+        .args(["-9", "-f", "--", &format!("--name {PIPE_NAME} -- subscribe")])
+        .status();
+    let _ = PLUGIN.set(installed);
+    let _ = ON_CHANGE.set(Box::new(on_change));
+    Ok(())
+}
+
+/// Close every session's pipe. They outlive Box otherwise.
+pub fn close_all() {
+    retain(&[]);
+}
+
+/// Add the plugin to zellij's cache of granted permissions.
+fn grant(cache: &Path, plugin: &Path) -> Result<()> {
+    let key = format!("{:?}", plugin.to_string_lossy());
+    let old = std::fs::read_to_string(cache).unwrap_or_default();
+    if old.lines().any(|l| l.trim_end().trim_end_matches('{').trim_end() == key) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(cache.parent().context("no cache dir")?)?;
+    let mut new = old;
+    if !new.is_empty() && !new.ends_with('\n') {
+        new.push('\n');
+    }
+    new.push_str(&format!("{key} {{\n    ReadApplicationState\n    ReadCliPipes\n}}\n"));
+    std::fs::write(cache, new)?;
+    Ok(())
+}
+
+/// Note whether a session polled as `tabs` runs the plugin in the
+/// background, which is what lets it push.
+pub(crate) fn note_polled(session: &str, tabs: &[Tab]) {
+    let loaded = tabs.iter().flat_map(|t| &t.panes).any(|p| {
+        p.is_plugin && !p.is_floating && p.plugin_url.as_deref().is_some_and(|u| u.ends_with("box-events.wasm"))
+    });
+    let mut set = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    let set = set.get_or_insert_with(HashSet::new);
+    if loaded {
+        set.insert(session.to_string());
+    } else {
+        set.remove(session);
+    }
+}
+
+/// The session's tabs as last pushed by its plugin, or None if push
+/// updates aren't available for it (yet). Opens the session's pipe if
+/// it isn't open.
+pub(crate) fn tabs(session: &str) -> Option<Vec<Tab>> {
+    let plugin = PLUGIN.get()?;
+    if !LOADED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(session)) {
+        return None;
+    }
+    let mut subs = SUBSCRIPTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let subs = subs.get_or_insert_with(HashMap::new);
+    if let Some(sub) = subs.get(session) {
+        match *sub.closed.lock().unwrap_or_else(|e| e.into_inner()) {
+            None => return sub.tabs.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            Some(at) if at.elapsed() < RETRY_AFTER => return None,
+            Some(_) => {}
+        }
+    }
+    subs.insert(session.to_string(), subscribe(session, plugin));
+    None
+}
+
+/// Close the pipes of sessions not in `names`, e.g. ones that were
+/// killed or renamed.
+pub(crate) fn retain(names: &[String]) {
+    let mut subs = SUBSCRIPTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(subs) = subs.as_mut() else { return };
+    subs.retain(|name, sub| {
+        let keep = names.contains(name);
+        if !keep && let Some(mut child) = sub.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        keep
+    });
+}
+
+fn subscribe(session: &str, plugin: &Path) -> Subscription {
+    let sub = Subscription {
+        child: Arc::new(Mutex::new(None)),
+        tabs: Arc::new(Mutex::new(None)),
+        closed: Arc::new(Mutex::new(None)),
+    };
+    let (child_slot, tabs, closed) = (sub.child.clone(), sub.tabs.clone(), sub.closed.clone());
+    let session = session.to_string();
+    let url = format!("file:{}", plugin.to_string_lossy());
+    std::thread::spawn(move || {
+        use std::os::unix::process::CommandExt;
+        let spawned = zellij()
+            .arg(session_flag(&session))
+            // With a payload, rather than stdin, the pipe stays open for as
+            // long as the plugin holds it.
+            .args(["pipe", "--plugin", &url, "--name", PIPE_NAME, "--", "subscribe"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
+        if let Ok(mut child) = spawned {
+            let stdout = child.stdout.take();
+            *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+            for line in stdout.map(std::io::BufReader::new).into_iter().flat_map(|r| r.lines()) {
+                let Ok(line) = line else { break };
+                let Ok(update) = serde_json::from_str::<Update>(&line) else { continue };
+                if update.tabs.is_empty() {
+                    continue;
+                }
+                let new = assemble(update.tabs, update.panes, &update.clients);
+                *tabs.lock().unwrap_or_else(|e| e.into_inner()) = Some(new);
+                if let Some(on_change) = ON_CHANGE.get() {
+                    on_change();
+                }
+            }
+            if let Some(mut child) = child_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        *tabs.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *closed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    });
+    sub
+}

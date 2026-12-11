@@ -8,6 +8,9 @@ set -eu
 
 cd "$(dirname "$0")/.."
 cargo build --release -p box
+# The zellij plugin needs rustup's toolchain for its wasm target, which
+# Homebrew's Rust lacks.
+(cd plugin && PATH="$(dirname "$(rustup which rustc)"):$PATH" cargo build --release --target wasm32-wasip1)
 
 app=target/release/Box.app
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -n 1)
@@ -16,6 +19,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/box "$app/Contents/MacOS/box"
 cp assets/Box.icns "$app/Contents/Resources/Box.icns"
+cp plugin/target/wasm32-wasip1/release/box-events.wasm "$app/Contents/Resources/box-events.wasm"
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

@@ -487,13 +487,31 @@ impl Workspace {
         })
         .detach();
 
+        // Sessions push changes to their tabs through box's plugin (see
+        // `zellij::events`), which are applied as they come. Sessions
+        // without it are polled.
+        let (changed_tx, mut changed_rx) = futures::channel::mpsc::unbounded::<()>();
+        if let Some(wasm) = plugin_path()
+            && let Err(e) = zellij::events::enable(&wasm, move || {
+                let _ = changed_tx.unbounded_send(());
+            })
+        {
+            eprintln!("box: push updates unavailable: {e:#}");
+        }
+        cx.on_app_quit(|_, _| {
+            zellij::events::close_all();
+            async {}
+        })
+        .detach();
+
         // Poll the session list: every second while the window is active,
         // every few seconds in the background. Checked each second so
         // coming back to the window refreshes within a second. Only the
         // session on screen has its tabs read every time; the others are
         // read every few seconds, since each one costs three zellij
         // processes talking to its server. A session that has stopped
-        // answering is only tried every `STUCK_POLL_INTERVAL`.
+        // answering is only tried every `STUCK_POLL_INTERVAL`. Sessions
+        // that push their changes are never read this way.
         cx.spawn(async move |this, cx| {
             let mut last_poll: Option<Instant> = None;
             loop {
@@ -528,7 +546,24 @@ impl Workspace {
                         break;
                     };
                 }
-                cx.background_executor().timer(POLL_INTERVAL).await;
+                let timer = cx.background_executor().timer(POLL_INTERVAL);
+                if let futures::future::Either::Left((Some(()), _)) =
+                    futures::future::select(changed_rx.next(), timer).await
+                {
+                    while changed_rx.try_recv().is_ok() {}
+                    let Ok(()) = this.update(cx, |this, cx| {
+                        let names: Vec<String> = this
+                            .sessions
+                            .iter()
+                            .filter(|s| !this.pending_sessions.contains(&s.name))
+                            .map(|s| s.name.clone())
+                            .collect();
+                        let sessions = zellij::pushed_sessions(&names);
+                        this.apply_sessions(Ok(sessions), this.edits, cx)
+                    }) else {
+                        break;
+                    };
+                }
             }
         })
         .detach();
@@ -3815,6 +3850,15 @@ fn install_menus(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Box's zellij plugin: in the bundle's resources, or where
+/// `plugin/` builds it when running from the repo.
+fn plugin_path() -> Option<std::path::PathBuf> {
+    let bundled = std::env::current_exe().ok()?.parent()?.parent()?.join("Resources/box-events.wasm");
+    let built = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugin/target/wasm32-wasip1/release/box-events.wasm");
+    [bundled, built].into_iter().find(|p| p.exists())
 }
 
 fn main() {

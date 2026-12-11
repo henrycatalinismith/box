@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+pub mod events;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
     pub name: String,
@@ -368,20 +370,28 @@ pub fn list_sessions_where(read: impl Fn(&str) -> bool + Sync) -> Result<Listing
     let took = start.elapsed();
     // Exited sessions are resurrectable but not running; skip them.
     let names = running_sessions(&out);
+    events::retain(&names);
     // Each query is a separate zellij process talking to the server, so
     // query every session at once rather than one after another.
     let read = &read;
     let sessions = std::thread::scope(|scope| {
         let handles: Vec<_> = names
             .iter()
-            .map(|name| read(name).then(|| scope.spawn(move || list_tabs(name))))
+            .map(|name| match events::tabs(name) {
+                Some(tabs) => Some(Ok(tabs)),
+                None => read(name).then(|| Err(scope.spawn(move || list_tabs(name)))),
+            })
             .collect();
         names
             .iter()
             .zip(handles)
             .map(|(name, handle)| match handle {
-                Some(handle) => {
+                Some(Ok(tabs)) => Session { name: name.clone(), stale: false, skipped: false, tabs },
+                Some(Err(handle)) => {
                     let tabs = handle.join().ok().and_then(Result::ok);
+                    if let Some(tabs) = &tabs {
+                        events::note_polled(name, tabs);
+                    }
                     Session { name: name.clone(), stale: tabs.is_none(), skipped: false, tabs: tabs.unwrap_or_default() }
                 }
                 None => Session { name: name.clone(), tabs: vec![], stale: false, skipped: true },
@@ -389,6 +399,18 @@ pub fn list_sessions_where(read: impl Fn(&str) -> bool + Sync) -> Result<Listing
             .collect()
     });
     Ok(Listing { sessions, took })
+}
+
+/// The sessions named, with the tabs their plugins last pushed. Sessions
+/// without push updates come back `skipped`. Starts no zellij processes.
+pub fn pushed_sessions(names: &[String]) -> Vec<Session> {
+    names
+        .iter()
+        .map(|name| match events::tabs(name) {
+            Some(tabs) => Session { name: name.clone(), tabs, stale: false, skipped: false },
+            None => Session { name: name.clone(), tabs: vec![], stale: false, skipped: true },
+        })
+        .collect()
 }
 
 /// Names of the running sessions in `list-sessions` output. Exited
@@ -441,10 +463,15 @@ pub fn list_tabs(session: &str) -> Result<Vec<Tab>> {
         let focused = focused.join().unwrap_or_else(|_| bail!("listing clients panicked"));
         (tabs, panes, focused)
     });
-    let (mut panes, focused) = (panes?, focused?);
+    Ok(assemble(serde_json::from_str(&tabs?)?, panes?, &focused?))
+}
+
+/// Put each pane in its tab, with focus taken from the panes the
+/// session's clients are on.
+fn assemble(mut tabs: Vec<Tab>, mut panes: Vec<Pane>, focused: &[(bool, u64)]) -> Vec<Tab> {
     // Zellij can leave `is_focused` set on a pane after focus moves away
     // from it, so trust the panes its clients are on in their tabs.
-    for (is_plugin, id) in &focused {
+    for (is_plugin, id) in focused {
         let Some(tab_id) = panes.iter().find(|p| p.id == *id && p.is_plugin == *is_plugin).map(|p| p.tab_id) else {
             continue;
         };
@@ -452,12 +479,11 @@ pub fn list_tabs(session: &str) -> Result<Vec<Tab>> {
             p.is_focused = focused.contains(&(p.is_plugin, p.id));
         }
     }
-    let mut tabs: Vec<Tab> = serde_json::from_str(&tabs?)?;
     tabs.sort_by_key(|t| t.position);
     for tab in &mut tabs {
         tab.panes = panes.iter().filter(|p| p.tab_id == tab.id).cloned().collect();
     }
-    Ok(tabs)
+    tabs
 }
 
 pub fn list_panes(session: &str) -> Result<Vec<Pane>> {
@@ -591,6 +617,14 @@ fn write_config() -> Result<std::path::PathBuf> {
     let layout = dir.join("layout.kdl");
     write_if_changed(&layout, LAYOUT)?;
     let config = dir.join("config.kdl");
+    // Box's plugin, which pushes each session's changes to Box (see
+    // `events`), runs in the background of every session.
+    let plugin = dir.join("plugins/box-events.wasm");
+    let load_plugins = if plugin.exists() {
+        format!("load_plugins {{\n    {:?}\n}}\n", format!("file:{}", plugin.to_string_lossy()))
+    } else {
+        String::new()
+    };
     write_if_changed(
         &config,
         &format!(
@@ -602,6 +636,7 @@ fn write_config() -> Result<std::path::PathBuf> {
              show_release_notes false\n\
              web_sharing \"on\"\n\
              theme {theme:?}\n\
+             {load_plugins}\
              {kdl}",
             layout.to_string_lossy()
         ),
