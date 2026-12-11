@@ -253,6 +253,8 @@ fn landing_index(i: usize, from: usize, to: usize) -> usize {
 
 struct Workspace {
     focus: FocusHandle,
+    sidebar_view: gpui::Entity<SidebarView>,
+    terminal_pane: gpui::Entity<TerminalPane>,
     /// Given to every terminal so it can wake the update loop.
     wake: terminal::Wake,
     /// Whether the window is the key window; polling slows down when not.
@@ -468,10 +470,11 @@ impl Workspace {
                     }
                     this.handle_exited_client(cx);
                     this.handle_ui_events(cx);
-                    let mut dirty = this.active_terminal().is_some_and(|t| t.take_dirty());
-                    if dirty {
+                    let output = this.active_terminal().is_some_and(|t| t.take_dirty());
+                    if output {
                         this.last_output = Instant::now();
                     }
+                    let mut dirty = false;
                     let frame = (this.started.elapsed().as_millis() / SPINNER_INTERVAL.as_millis()) as usize;
                     if frame != this.spinner_frame {
                         this.spinner_frame = frame;
@@ -479,6 +482,10 @@ impl Workspace {
                     }
                     if dirty {
                         cx.notify();
+                    } else if output {
+                        // Only the terminal changed: redraw without
+                        // re-rendering the sidebar.
+                        this.terminal_pane.update(cx, |_, cx| cx.notify());
                     }
                 }) else {
                     break;
@@ -628,8 +635,18 @@ impl Workspace {
         })
         .detach();
 
+        // The sidebar shows workspace state, so it re-renders whenever the
+        // workspace is notified. Terminal output notifies `terminal_pane`
+        // instead, which redraws the window without that.
+        let this = cx.weak_entity();
+        let sidebar_view = cx.new(|_| SidebarView { workspace: this.clone() });
+        let terminal_pane = cx.new(|_| TerminalPane { workspace: this });
+        cx.observe_self(|this, cx| this.sidebar_view.update(cx, |_, cx| cx.notify())).detach();
+
         Self {
             focus: cx.focus_handle(),
+            sidebar_view,
+            terminal_pane,
             wake,
             window_active: true,
             sessions: vec![],
@@ -2695,6 +2712,79 @@ impl Workspace {
         list
     }
 
+    /// The terminal area: the terminal, with pane chrome and resize
+    /// handles over it. Rendered by `TerminalPane`.
+    fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let focused = self.focus.is_focused(window);
+        if self.pane_regions().is_some() {
+            self.update_pane_boxes(window);
+        }
+        let regions = self.painted_regions();
+        let has_regions = regions.is_some();
+        let chrome = self.has_pane_frames();
+        // Keep the grid's size while a layout change is pending.
+        if regions.is_some() {
+            self.reserved_y = self.reserved_height();
+        } else if !chrome {
+            self.reserved_y = px(0.0);
+        }
+        match self.active_terminal() {
+            Some(term) => div()
+                .size_full()
+                .when(!chrome, |d| {
+                    d.px_1()
+                        .pb_1()
+                        // Half a terminal line of space below the pane title.
+                        .pt(px((crate::config::get().font_size * terminal_view::LINE_HEIGHT / 2.0).round()))
+                })
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_terminal_mouse_down))
+                .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_terminal_mouse_down))
+                .on_mouse_down(MouseButton::Right, cx.listener(Self::on_terminal_mouse_down))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_terminal_mouse_up))
+                .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_terminal_mouse_up))
+                .on_mouse_up(MouseButton::Right, cx.listener(Self::on_terminal_mouse_up))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_terminal_mouse_up))
+                .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_terminal_mouse_up))
+                .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_terminal_mouse_up))
+                .on_mouse_move(cx.listener(Self::on_terminal_mouse_move))
+                .on_scroll_wheel(cx.listener(Self::on_terminal_scroll))
+                .relative()
+                .children(if regions.is_some() { self.render_pane_chrome(cx) } else { vec![] })
+                .child(terminal_view::terminal_element(
+                    term.clone(),
+                    focused,
+                    self.term_geometry.clone(),
+                    regions,
+                    self.reserved_y,
+                    self.hidden_rows(),
+                    self.active_tab().and_then(|(_, tab)| tab.bottom_bar()).map(|p| p.pane_y),
+                    self.frozen.as_ref().map(|f| f.snapshot.clone()),
+                    self.overlay_dim(),
+                ))
+                .child({
+                    let (focus, entity) = (self.focus.clone(), cx.entity());
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx)
+                        },
+                    )
+                    .absolute()
+                    .size_full()
+                })
+                .children(if has_regions { self.render_pane_handles(cx) } else { vec![] })
+                .into_any_element(),
+            None => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(crate::config::theme().muted_text))
+                .child("No zellij session")
+                .into_any_element(),
+        }
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = if self.activity_view { self.render_activity_list(cx) } else { self.render_session_list(cx) };
         if let Some(err) = crate::config::error() {
@@ -3573,9 +3663,39 @@ impl Focusable for Workspace {
     }
 }
 
+/// The sidebar, as a view of its own so GPUI can reuse its last frame
+/// (see `AnyView::cached`) when only the terminal changed. It re-renders
+/// whenever the workspace is notified.
+struct SidebarView {
+    workspace: gpui::WeakEntity<Workspace>,
+}
+
+impl Render for SidebarView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.workspace
+            .update(cx, |ws, cx| ws.render_sidebar(cx).into_any_element())
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
+/// The terminal and the chrome drawn over it, as a view of its own so
+/// terminal output can redraw it by notifying it rather than the
+/// workspace, which would re-render the sidebar too.
+struct TerminalPane {
+    workspace: gpui::WeakEntity<Workspace>,
+}
+
+impl Render for TerminalPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.workspace.upgrade() {
+            Some(ws) => ws.update(cx, |ws, cx| ws.render_main(window, cx)),
+            None => div().into_any_element(),
+        }
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focused = self.focus.is_focused(window);
         if let Some(p) = &mut self.palette
             && p.menu == Some(palette::Menu::Picker(palette::Setting::Font))
             && p.fonts.is_empty()
@@ -3613,73 +3733,9 @@ impl Render for Workspace {
                 false
             }
         };
-        if self.pane_regions().is_some() {
-            self.update_pane_boxes(window);
-        }
-        let regions = self.painted_regions();
-        let has_regions = regions.is_some();
         let chrome = self.has_pane_frames();
-        // Keep the grid's size while a layout change is pending.
-        if regions.is_some() {
-            self.reserved_y = self.reserved_height();
-        } else if !chrome {
-            self.reserved_y = px(0.0);
-        }
-        let main = match self.active_terminal() {
-            Some(term) => div()
-                .size_full()
-                .when(!chrome, |d| {
-                    d.px_1()
-                        .pb_1()
-                        // Half a terminal line of space below the pane title.
-                        .pt(px((crate::config::get().font_size * terminal_view::LINE_HEIGHT / 2.0).round()))
-                })
-                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_terminal_mouse_down))
-                .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_terminal_mouse_down))
-                .on_mouse_down(MouseButton::Right, cx.listener(Self::on_terminal_mouse_down))
-                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_terminal_mouse_up))
-                .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_terminal_mouse_up))
-                .on_mouse_up(MouseButton::Right, cx.listener(Self::on_terminal_mouse_up))
-                .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_terminal_mouse_up))
-                .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_terminal_mouse_up))
-                .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_terminal_mouse_up))
-                .on_mouse_move(cx.listener(Self::on_terminal_mouse_move))
-                .on_scroll_wheel(cx.listener(Self::on_terminal_scroll))
-                .relative()
-                .children(if regions.is_some() { self.render_pane_chrome(cx) } else { vec![] })
-                .child(terminal_view::terminal_element(
-                    term.clone(),
-                    focused,
-                    self.term_geometry.clone(),
-                    regions,
-                    self.reserved_y,
-                    self.hidden_rows(),
-                    self.active_tab().and_then(|(_, tab)| tab.bottom_bar()).map(|p| p.pane_y),
-                    self.frozen.as_ref().map(|f| f.snapshot.clone()),
-                    self.overlay_dim(),
-                ))
-                .child({
-                    let (focus, entity) = (self.focus.clone(), cx.entity());
-                    gpui::canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, cx| {
-                            window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx)
-                        },
-                    )
-                    .absolute()
-                    .size_full()
-                })
-                .children(if has_regions { self.render_pane_handles(cx) } else { vec![] })
-                .into_any_element(),
-            None => div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(crate::config::theme().muted_text))
-                .child("No zellij session")
-                .into_any_element(),
-        };
+        let main = gpui::AnyView::from(self.terminal_pane.clone()).into_any_element();
+        let sidebar_view = gpui::AnyView::from(self.sidebar_view.clone());
 
         div()
             .track_focus(&self.focus)
@@ -3725,7 +3781,10 @@ impl Render for Workspace {
             )
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.drop_pane_edge(cx)))
             .when(openness > 0.0, |d| {
-                let sidebar = self.render_sidebar(cx);
+                // Cached: frames caused only by terminal output reuse the
+                // sidebar's last layout and paint.
+                let sidebar =
+                    sidebar_view.cached(gpui::StyleRefinement::default().w(px(self.sidebar_width)).h_full().flex_none());
                 if sliding {
                     // Slide the sidebar out past the window edge rather than
                     // squashing it.
