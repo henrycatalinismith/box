@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 /// Must run before any threads start, because it calls `env::set_var`.
 pub fn fix_launch_environment() {
+    raise_open_file_limit();
     if !on_path("zellij")
         && let Some(path) = login_shell_path()
     {
@@ -22,6 +23,30 @@ pub fn fix_launch_environment() {
         // Without a UTF-8 locale zellij and shells mangle non-ASCII text.
         let lang = user_locale().unwrap_or_else(|| "en_US.UTF-8".into());
         unsafe { env::set_var("LANG", lang) };
+    }
+}
+
+/// The most files a process may open on macOS (`OPEN_MAX`), and so the
+/// highest soft limit setrlimit accepts.
+const MAX_OPEN_FILES: libc::rlim_t = 10240;
+
+/// GUI apps get launchd's soft limit of 256 open files, and so does every
+/// zellij server box starts, since they inherit it. A server with many
+/// panes and plugins can run into that, and when it does it stops
+/// accepting connections and every zellij command, from any session,
+/// waits on it. Raise the limit for box and everything it starts.
+fn raise_open_file_limit() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit and setrlimit only read and write `limit`.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return;
+        }
+        let target = limit.rlim_max.min(MAX_OPEN_FILES);
+        if limit.rlim_cur < target {
+            limit.rlim_cur = target;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
     }
 }
 
