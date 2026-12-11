@@ -250,6 +250,9 @@ struct Workspace {
     /// Bumped whenever the app changes `sessions` itself, so a session
     /// list fetched before the change doesn't undo it.
     edits: u64,
+    /// Tab switches sent to zellij that haven't finished. Session lists
+    /// are ignored meanwhile, as they may still show the old tab.
+    tab_switches: usize,
     /// Sessions the app has started that zellij may not list yet.
     pending_sessions: HashSet<String>,
     /// Session template files for pending sessions, used when they're
@@ -573,6 +576,7 @@ impl Workspace {
             window_active: true,
             sessions: vec![],
             edits: 0,
+            tab_switches: 0,
             pending_sessions: HashSet::new(),
             pending_templates: HashMap::new(),
             active: None,
@@ -624,7 +628,7 @@ impl Workspace {
     /// Apply a session list fetched after edit number `started`. A list
     /// fetched before a later edit is dropped, since it would undo it.
     fn apply_sessions(&mut self, result: anyhow::Result<Vec<Session>>, started: u64, cx: &mut Context<Self>) {
-        if started != self.edits || self.frozen.is_some() {
+        if started != self.edits || self.frozen.is_some() || self.tab_switches > 0 {
             return;
         }
         match result {
@@ -1555,8 +1559,11 @@ impl Workspace {
 
     fn select_tab(&mut self, session: &str, tab_id: u64, cx: &mut Context<Self>) {
         self.activate(session, cx);
-        // Optimistically mark the tab active until the next poll confirms it.
+        // Optimistically mark the tab active. Polls are ignored until the
+        // switch has happened (see `apply_sessions`), so one that read the
+        // session just before can't put the old tab back.
         self.edits += 1;
+        self.tab_switches += 1;
         if let Some(s) = self.sessions.iter_mut().find(|s| s.name == session) {
             for tab in &mut s.tabs {
                 tab.active = tab.id == tab_id;
@@ -1564,11 +1571,30 @@ impl Workspace {
         }
         self.update_seen();
         let session = session.to_string();
-        cx.background_executor()
-            .spawn(async move {
-                let _ = zellij::go_to_tab(&session, tab_id);
-            })
-            .detach();
+        cx.spawn(async move |this, cx| {
+            let (switched, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let switched = zellij::go_to_tab(&session, tab_id);
+                    let shown = session.clone();
+                    (switched, zellij::list_sessions_where(move |name| name == shown))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.tab_switches -= 1;
+                if let Err(e) = switched {
+                    this.show_error(format!("Couldn't switch tabs: {e}"), cx);
+                }
+                // Show what zellij has now, whether or not the switch
+                // worked, unless another switch is still on its way.
+                this.edits += 1;
+                if this.tab_switches == 0 {
+                    let started = this.edits;
+                    this.apply_sessions(result, started, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Move a tab from one index to another within its session.
