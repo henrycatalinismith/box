@@ -1,0 +1,106 @@
+#!/bin/bash
+# A stand-in for lazygit, drawn from fixed text.
+
+. "$(dirname "$0")/_ui.sh"
+
+green=98c379
+red=e06c75
+blue=61afef
+yellow=e5c07b
+muted=7f848e
+text=dcdfe4
+
+# box ROW COL HEIGHT WIDTH TITLE COLOUR: a rounded frame with a title.
+frame() {
+	local r=$1 c=$2 h=$3 w=$4 t=$5 colour=$6 i line
+	line=$(printf '%*s' $((w - 4 - ${#t})) '' | sed 's/ /─/g')
+	at "$r" "$c"
+	printf '%s╭─%s%s%s─%s╮' "$(fg "$colour")" "$bold" "$t" "$reset$(fg "$colour")" "$line"
+	for ((i = 1; i < h - 1; i++)); do
+		at $((r + i)) "$c"
+		printf '│'
+		at $((r + i)) $((c + w - 1))
+		printf '│'
+	done
+	line=$(printf '%*s' $((w - 2)) '' | sed 's/ /─/g')
+	at $((r + h - 1)) "$c"
+	printf '╰%s╯%s' "$line" "$reset"
+}
+
+# put ROW COL TEXT...: text inside a frame.
+put() {
+	at "$1" "$2"
+	shift 2
+	printf '%s%s' "$*" "$reset"
+}
+
+draw() {
+	clear_screen
+	local left=$((cols * 2 / 5)) h=$(((rows - 1) / 5)) right
+	right=$((cols - left))
+	frame 1 1 3 "$left" "[1] Status" "$muted"
+	put 2 3 "$(fg $green)box$(fg $text) → $(fg $green)main$(fg $muted) ✓"
+	frame 4 1 $((h + 3)) "$left" "[2] Files" "$green"
+	put 5 3 "$(fg $text)▼ crates/app/src"
+	put 6 3 "$(bg 2c313a)  $(fg $red) M$(fg $text) main.rs$(eol)"
+	at 6 "$left"
+	printf '%s│%s' "$(fg $green)" "$reset"
+	put 7 3 "  $(fg $red) M$(fg $text) window_state.rs"
+	put 8 3 "$(fg $green)??$(fg $text) docs/demo/"
+	frame $((h + 7)) 1 $((h + 1)) "$left" "[3] Branches" "$muted"
+	put $((h + 8)) 3 "$(fg $muted)*  $(fg $green)main"
+	put $((h + 9)) 3 "$(fg $muted)2d $(fg $text)sidebar-collapse"
+	put $((h + 10)) 3 "$(fg $muted)5d $(fg $text)busy-spinner"
+	local cr=$((2 * h + 8))
+	frame $cr 1 $((rows - cr)) "$left" "[4] Commits" "$muted"
+	local i=1 sha msg
+	while read -r sha msg; do
+		((cr + i < rows - 1)) || break
+		put $((cr + i)) 3 "$(fg $yellow)$sha $(fg $text)${msg:0:$((left - 14))}"
+		((i++))
+	done <<'EOF'
+5e1c0a9 Keep tab labels still while spinners turn
+c83d27e Remember the sidebar width
+91b04f2 Show question alerts in the sidebar
+4fa6e13 Suspend and resume launcher tabs
+a7203bd Draw pane chrome over zellij frames
+0be95c1 Reload config.kdl when it changes
+e44d1a8 Rename sessions from the sidebar
+EOF
+	frame 1 $((left + 1)) $((rows - 1)) "$right" "Unstaged changes" "$muted"
+	i=1
+	local line
+	while IFS= read -r line; do
+		((i < rows - 2)) || break
+		case $line in
+		@@*) put $((1 + i)) $((left + 3)) "$(fg $blue)$line" ;;
+		+*) put $((1 + i)) $((left + 3)) "$(fg $green)$line" ;;
+		-*) put $((1 + i)) $((left + 3)) "$(fg $red)$line" ;;
+		*) put $((1 + i)) $((left + 3)) "$(fg $text)$line" ;;
+		esac
+		((i++))
+	done <<'EOF'
+diff --git a/crates/app/src/main.rs b/crates/app/src/main.rs
+@@ -2184,9 +2184,13 @@ fn tab_row(
+     let busy = tab.is_busy();
+-    let label = if busy {
+-        format!("{} {}", spinner(frame), name)
+-    } else {
+-        name.to_string()
+-    };
++    // A fixed-width slot, so the name doesn't
++    // shift as the spinner animates.
++    let slot = div().w(px(14.)).flex_none();
++    let slot = match busy {
++        true => slot.child(spinner(frame)),
++        false => slot,
++    };
++    let label = name.to_string();
+     row.child(slot).child(label)
+EOF
+	at "$rows" 1
+	printf '%sCommit: %sc%s | Stash: %ss%s | Push: %sP%s | Keybindings: %s?%s' \
+		"$(fg $muted)" "$(fg $blue)" "$(fg $muted)" "$(fg $blue)" "$(fg $muted)" "$(fg $blue)" "$(fg $muted)" "$(fg $blue)" "$reset"
+}
+
+run

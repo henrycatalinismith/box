@@ -1,0 +1,72 @@
+#!/bin/bash
+# A stand-in for `cargo`, printing a fixed build and test run.
+#
+# Usage: cargo test|run
+
+. "$(dirname "$0")/_ui.sh"
+
+green=98c379
+yellow=e5c07b
+blue=61afef
+muted=7f848e
+
+ok() { printf '%s %s%s\n' "$1" "$(fg $green)ok" "$reset"; }
+
+test_run() {
+	printf '%s   Compiling%s procinfo v0.1.0 (~/src/box/crates/procinfo)\n' "$(fg $green)$bold" "$reset"
+	printf '%s   Compiling%s zellij v0.1.0 (~/src/box/crates/zellij)\n' "$(fg $green)$bold" "$reset"
+	printf '%s   Compiling%s box v0.4.0 (~/src/box/crates/app)\n' "$(fg $green)$bold" "$reset"
+	printf '%s    Finished%s `test` profile [unoptimized + debuginfo] target(s) in 6.41s\n' "$(fg $green)$bold" "$reset"
+	printf '%s     Running%s unittests src/lib.rs (target/debug/deps/zellij-3f0c)\n\n' "$(fg $green)$bold" "$reset"
+	printf 'running 9 tests\n'
+	ok "test tests::activity_ranks_agent_panes ..."
+	ok "test tests::attach_passes_session_name_positionally ..."
+	ok "test tests::detects_suspended_command_panes ..."
+	ok "test tests::exited_sessions_are_skipped_by_status_not_name ..."
+	ok "test tests::finds_the_compact_bar_along_the_bottom ..."
+	ok "test tests::move_tab_steps_towards_target ..."
+	ok "test tests::session_templates_skip_invalid_files ..."
+	ok "test tests::tab_bar_is_added_to_session_templates ..."
+	printf '\ntest result: %sok%s. 9 passed; 0 failed; 0 ignored; finished in 0.02s\n\n' "$(fg $green)" "$reset"
+	printf '%s[Finished running. Exit status: 0]%s\n' "$(fg $muted)" "$reset"
+}
+
+server_run() {
+	printf '%s    Finished%s `dev` profile [unoptimized + debuginfo] target(s) in 0.21s\n' "$(fg $green)$bold" "$reset"
+	printf '%s     Running%s `target/debug/api`\n' "$(fg $green)$bold" "$reset"
+	local t
+	while read -r t level msg; do
+		case $level in
+		INFO) level="$(fg $green) INFO" ;;
+		WARN) level="$(fg $yellow) WARN" ;;
+		*) level="$(fg $blue)DEBUG" ;;
+		esac
+		printf '%s%s%s %s%s %s\n' "$(fg $muted)" "$t" "$reset" "$level" "$reset" "$msg"
+	done <<'EOF'
+09:41:02.118 INFO listening on 127.0.0.1:8080
+09:41:05.442 INFO GET /health 200 0.4ms
+09:41:07.901 DEBUG pool: 4 idle, 0 busy
+09:41:12.336 INFO POST /v1/sessions 201 12.8ms
+09:41:12.590 INFO GET /v1/sessions/7f3a 200 3.1ms
+09:41:18.024 WARN slow query: list_tabs took 412ms
+09:41:21.775 INFO GET /health 200 0.3ms
+EOF
+}
+
+draw() {
+	clear_screen
+	case $1 in
+	run) server_run ;;
+	*) test_run ;;
+	esac
+}
+
+mode=${1:-test}
+hide_cursor
+draw "$mode"
+# Print once: scrollback keeps it across resizes, like a real build.
+trap - WINCH
+while :; do
+	sleep 1 &
+	wait $!
+done

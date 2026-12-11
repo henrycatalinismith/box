@@ -1,0 +1,19 @@
+layout {
+    cwd "dotfiles"
+    default_tab_template {
+        children
+        pane size=1 borderless=true {
+            plugin location="compact-bar"
+        }
+    }
+    tab focus=true {
+        pane command="opencode" {
+            args "idle" "Tidy up zsh startup"
+        }
+    }
+    tab {
+        pane command="zsh" {
+            args "~/dotfiles" "chezmoi diff" "(no changes)"
+        }
+    }
+}

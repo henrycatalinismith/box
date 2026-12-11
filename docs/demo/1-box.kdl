@@ -1,0 +1,32 @@
+layout {
+    cwd "src/box"
+    default_tab_template {
+        children
+        pane size=1 borderless=true {
+            plugin location="compact-bar"
+        }
+    }
+    tab focus=true {
+        pane split_direction="vertical" {
+            pane size="58%" focus=true command="opencode" {
+                args "question" "Remember collapsed sessions"
+            }
+            pane {
+                pane size="62%" command="cargo" {
+                    args "test"
+                }
+                pane command="zsh" {
+                    args "~/src/box" "git status --short" " M crates/app/src/main.rs\\n M crates/app/src/window_state.rs\\n?? docs/demo/"
+                }
+            }
+        }
+    }
+    tab {
+        pane command="opencode" {
+            args "busy" "Steady tab spinners"
+        }
+    }
+    tab {
+        pane command="lazygit"
+    }
+}

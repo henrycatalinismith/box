@@ -1,0 +1,24 @@
+#!/bin/bash
+# A stand-in for an interactive shell, showing a fixed prompt.
+#
+# Usage: zsh DIR [COMMAND OUTPUT...]
+
+. "$(dirname "$0")/_ui.sh"
+
+dir=$1
+shift
+
+prompt() { printf '%s%s%s %s❯%s ' "$(fg 61afef)$bold" "$dir" "$reset" "$(fg c678dd)" "$reset"; }
+
+clear_screen
+while [ $# -gt 0 ]; do
+	prompt
+	printf '%s\n' "$1"
+	[ -n "${2:-}" ] && printf '%b\n' "$2"
+	shift 2 2>/dev/null || shift
+done
+prompt
+while :; do
+	sleep 1 &
+	wait $!
+done

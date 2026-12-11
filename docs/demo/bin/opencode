@@ -1,0 +1,145 @@
+#!/bin/bash
+# A stand-in for opencode's TUI, drawn from fixed text.
+#
+# Usage: opencode busy|question|idle "Thread title"
+
+. "$(dirname "$0")/_ui.sh"
+
+mode=$1
+thread=$2
+
+panel=${DEMO_PANEL:-1e1e1e}
+text=eeeeee
+muted=808080
+peach=fab283
+blue=5c9cf5
+purple=9d7cd8
+green=7fd88f
+red=e06c75
+yellow=e5c07b
+
+# A line of the conversation, indented past opencode's gutter.
+say() { printf '  %s%s%s\n' "$(fg $text)" "$1" "$reset"; }
+note() { printf '  %s%s%s\n' "$(fg $muted)" "$1" "$reset"; }
+tool() { printf '  %s%s %s%s%s %s%s\n' "$(fg $muted)" "$1" "$(fg $text)" "$2" "$(fg $muted)" "$3" "$reset"; }
+
+# A user message: a coloured bar down the left of a panel.
+user() {
+	local line
+	printf '  %s%s┃%s\n' "$(bg $panel)" "$(fg $blue)" "$(eol)$reset"
+	for line in "$@"; do
+		printf '  %s%s┃  %s%s%s\n' "$(bg $panel)" "$(fg $blue)" "$(fg $text)" "$line" "$(eol)$reset"
+	done
+	printf '  %s%s┃%s\n' "$(bg $panel)" "$(fg $blue)" "$(eol)$reset"
+}
+
+header() {
+	local right="18,204  9% (\$0.31)"
+	at 1 1
+	printf '%s%s┃ %s# %s%s' "$(bg $panel)" "$(fg $muted)" "$(fg $text)$bold" "$thread" "$reset$(bg $panel)"
+	eol
+	at 1 $((cols - ${#right} - 1))
+	printf '%s%s%s' "$(fg $muted)" "$right" "$reset"
+	printf '\n\n'
+}
+
+conversation() {
+	case $thread in
+	"Remember collapsed sessions")
+		user "Collapsed sessions in the sidebar come back expanded after a" \
+			"restart. Can you make Box remember them?"
+		echo
+		tool "→" "Read" "crates/app/src/window_state.rs"
+		tool "→" "Read" "crates/app/src/main.rs [offset=600, limit=60]"
+		tool "✱" "Grep" "\"collapsed\" (4 matches)"
+		echo
+		say "The sidebar keeps collapsed sessions in a HashSet on the"
+		say "workspace, but nothing writes it out, so it starts empty on"
+		say "every launch. window.kdl already holds the sidebar width, and"
+		say "config.kdl holds settings you edit by hand."
+		;;
+	*)
+		user "Tab spinners jitter when the sidebar is narrow. Keep the" \
+			"label from shifting while the spinner animates."
+		echo
+		tool "→" "Read" "crates/app/src/main.rs [offset=2160, limit=80]"
+		tool "←" "Edit" "crates/app/src/main.rs"
+		printf '    %s+12%s %s-4%s\n' "$(fg $green)" "$reset" "$(fg $red)" "$reset"
+		tool "$" "cargo test -p box" ""
+		note "  test result: ok. 64 passed; 0 failed"
+		echo
+		say "The spinner now sits in a fixed-width slot, so the tab name"
+		say "stays put. Checking the narrowest sidebar width next."
+		;;
+	esac
+}
+
+# The prompt box, the agent and model under it, and the footer.
+prompt() {
+	local top=$((rows - 6)) hint
+	at $top 1
+	printf '  %s%s┃%s' "$(bg $panel)" "$(fg $peach)" "$(eol)"
+	at $((top + 1)) 1
+	printf '  %s%s┃  %s%s' "$(bg $panel)" "$(fg $peach)" "$(fg $muted)" "$1$(eol)"
+	at $((top + 2)) 1
+	printf '  %s%s┃%s' "$(bg $panel)" "$(fg $peach)" "$(eol)"
+	at $((top + 3)) 1
+	printf '  %s%s┃  %sBuild  %sClaude Opus 4.5 %sAnthropic%s' "$(bg $panel)" "$(fg $peach)" "$(fg $peach)" "$(fg $text)" "$(fg $muted)" "$(eol)$reset"
+	at $((top + 5)) 3
+	printf '%s' "$2"
+	hint="ctrl+p commands"
+	at $((top + 5)) $((cols - ${#hint} - 1))
+	printf '%s%s%s' "$(fg $muted)" "$hint" "$reset"
+}
+
+question() {
+	local top=$((rows - 13)) bar
+	bar="$(bg $panel)$(fg $yellow)┃$reset$(bg $panel)"
+	at $top 1
+	printf '  %s  %s%sQuestion%s' "$bar" "$(fg $yellow)" "$bold" "$reset$(bg $panel)$(eol)"
+	at $((top + 1)) 1
+	printf '  %s  %sWhere should Box keep the collapsed sessions?%s' "$bar" "$(fg $text)" "$(eol)"
+	at $((top + 2)) 1
+	printf '  %s%s' "$bar" "$(eol)"
+	at $((top + 3)) 1
+	printf '  %s  %s› 1. window.kdl%s' "$bar" "$(fg $peach)$bold" "$reset$(bg $panel)$(eol)"
+	at $((top + 4)) 1
+	printf '  %s       %sNext to the sidebar width, restored with the window%s' "$bar" "$(fg $muted)" "$(eol)"
+	at $((top + 5)) 1
+	printf '  %s    %s2. config.kdl%s' "$bar" "$(fg $text)" "$(eol)"
+	at $((top + 6)) 1
+	printf '  %s       %sA setting you can edit by hand%s' "$bar" "$(fg $muted)" "$(eol)"
+	at $((top + 7)) 1
+	printf '  %s    %s3. Type your own answer%s' "$bar" "$(fg $text)" "$(eol)"
+	at $((top + 8)) 1
+	printf '  %s%s' "$bar" "$(eol)"
+	at $((top + 9)) 1
+	printf '  %s  %s↑↓ select  enter submit  esc dismiss%s' "$bar" "$(fg $muted)" "$(eol)$reset"
+	at $((top + 11)) 3
+	printf '%s~/src/box%s:%smain%s' "$(fg $muted)" "$reset" "$(fg $purple)" "$reset"
+}
+
+draw() {
+	clear_screen
+	header
+	conversation
+	case $mode in
+	question)
+		question
+		;;
+	busy)
+		prompt "" "$(fg $peach)■■■■$(fg $muted)⬝⬝⬝⬝  esc $(fg $muted)interrupt$reset"
+		;;
+	*)
+		prompt "Ask anything…" "$(fg $muted)~/src/box$reset"
+		;;
+	esac
+}
+
+title "OC | $thread"
+case $mode in
+question) status blocked question "Where should Box keep the collapsed sessions?" ;;
+busy) status working ;;
+*) status idle ;;
+esac
+run
