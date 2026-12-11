@@ -2998,11 +2998,17 @@ impl Workspace {
             .children(look.map(|look| {
                 div()
                     .flex()
-                    .items_baseline()
+                    .items_center()
                     .gap_1p5()
                     .child(nerd_icon(look.icon))
-                    .child(look.name)
-                    .children(look.detail.map(|d| div().text_size(px(11.0)).text_color(rgb(crate::config::theme().muted_text)).child(d)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_1p5()
+                            .child(look.name)
+                            .children(look.detail.map(|d| div().text_size(px(11.0)).text_color(rgb(crate::config::theme().muted_text)).child(d))),
+                    )
             }))
             .when(self.active_tab().is_some(), |d| {
                 d.child(
@@ -3140,13 +3146,20 @@ impl Workspace {
                     .child(
                         div()
                             .flex()
-                            .items_baseline()
+                            .items_center()
                             .gap_1p5()
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .child(nerd_icon(look.icon))
-                            .child(look.name)
-                            .children(look.detail.map(|d| div().text_size(px(11.0)).text_color(rgb(crate::config::theme().muted_text)).child(d))),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_1p5()
+                                    .overflow_hidden()
+                                    .child(look.name)
+                                    .children(look.detail.map(|d| div().text_size(px(11.0)).text_color(rgb(crate::config::theme().muted_text)).child(d))),
+                            ),
                     )
                     .child(
                         div()
@@ -3231,7 +3244,7 @@ impl Workspace {
                 .pr_0p5()
                 .text_xs()
                 .text_color(rgb(crate::config::theme().tab_text_bright))
-                .child(div().flex().items_baseline().gap_1p5().child(nerd_icon(icon)).child(name))
+                .child(div().flex().items_center().gap_1p5().child(nerd_icon(icon).top(px(0.5))).child(name))
                 .child(
                     nerd_icon_button("palette-close".into(), CLOSE_ICON, "Close", Some(close_command))
                         .flex_none()
