@@ -266,7 +266,52 @@ pub fn region_at(regions: &[Region], origin: Point<Pixels>, cw: Pixels, lh: Pixe
     regions.iter().copied().min_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
-/// Paint the cells of `row` from `cols` at `y`.
+/// Paint the backgrounds of the cells of `row` from `cols` at `y`, merging
+/// neighbouring cells of the same colour.
+#[allow(clippy::too_many_arguments)]
+fn paint_row_backgrounds(
+    snap: &Snapshot,
+    row: usize,
+    cols: std::ops::Range<usize>,
+    origin_x: Pixels,
+    y: Pixels,
+    cw: Pixels,
+    lh: Pixels,
+    window: &mut Window,
+) {
+    let cells = &snap.cells[row];
+    let end = cols.end.min(cells.len());
+    let mut run: Option<(usize, usize, Rgb8)> = None;
+    let mut flush = |run: Option<(usize, usize, Rgb8)>, window: &mut Window| {
+        if let Some((start, stop, bg)) = run {
+            let x = origin_x + cw * start as f32;
+            window.paint_quad(fill(Bounds::new(point(x, y), size(cw * (stop - start) as f32, lh)), color(bg)));
+        }
+    };
+    let mut col = cols.start;
+    while col < end {
+        let Some(c) = &cells[col] else {
+            col += 1;
+            continue;
+        };
+        let stop = col + if c.wide { 2 } else { 1 };
+        let bg = c.style.bg;
+        match run {
+            Some((start, prev, prev_bg)) if prev == col && prev_bg == bg => run = Some((start, stop, bg)),
+            _ => {
+                flush(run.take(), window);
+                if bg != snap.default_bg {
+                    run = Some((col, stop, bg));
+                }
+            }
+        }
+        col = stop;
+    }
+    flush(run, window);
+}
+
+/// Paint the cells of `row` from `cols` at `y`, over backgrounds already
+/// painted by `paint_row_backgrounds`.
 #[allow(clippy::too_many_arguments)]
 fn paint_row(
     snap: &Snapshot,
@@ -291,9 +336,6 @@ fn paint_row(
         let x = origin_x + cw * col as f32;
         if box_drawing::is_drawn(first.ch) {
             let cell = Bounds::new(point(x, y), size(cw, lh));
-            if first.style.bg != snap.default_bg {
-                window.paint_quad(fill(cell, color(first.style.bg)));
-            }
             box_drawing::paint(first.ch, cell, color(first.style.fg), window);
             col += 1;
             continue;
@@ -326,9 +368,6 @@ fn paint_row(
             }
         }
 
-        if style.bg != snap.default_bg {
-            window.paint_quad(fill(Bounds::new(point(x, y), size(cw * width as f32, lh)), color(style.bg)));
-        }
         // Blank text only needs painting for its underline or strikethrough.
         if text.trim().is_empty() && style.underline == Underline::None && !style.strikeout {
             continue;
@@ -415,6 +454,13 @@ pub fn terminal_element(
                     window.paint_quad(fill(region.bounds(origin, cw, lh), color(snap.default_bg)));
                     let r = region.rect;
                     let x = origin.x + region.offset_x;
+                    // Every background goes down before any glyph, so icons
+                    // wider than their cell aren't covered by the next
+                    // cell's background.
+                    for row in r.y..r.y + r.rows {
+                        let y = region.cell_origin(origin, cw, lh, 0, row).y;
+                        paint_row_backgrounds(&snap, row, r.x..r.x + r.cols, x, y, cw, lh, window);
+                    }
                     for row in r.y..r.y + r.rows {
                         let y = region.cell_origin(origin, cw, lh, 0, row).y;
                         paint_row(&snap, row, r.x..r.x + r.cols, x, y, cw, lh, &fonts, window, cx);
