@@ -1,8 +1,12 @@
 //! Command palette state, keyboard handling and rendering.
 
-use gpui::{Div, KeyDownEvent, MouseButton, SharedString, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Div, KeyDownEvent, MouseButton, SharedString, div, prelude::*, px, rgb};
+
+use kdl::KdlValue;
 
 use crate::commands::{self, Command, CommandId};
+use crate::config::{self, Config, MAX_FONT_SIZE, MIN_FONT_SIZE};
+use crate::theme::THEMES;
 
 
 #[derive(Default)]
@@ -23,6 +27,137 @@ pub struct Palette {
     pub all_selected: bool,
     /// When set, the palette picks the session template for a new session.
     pub templates: Option<Vec<zellij::SessionTemplate>>,
+    /// When set, the palette is the settings menu or one of its pickers.
+    pub menu: Option<Menu>,
+    /// Installed monospace fonts, for the font picker.
+    pub fonts: Vec<SharedString>,
+    /// The saved value when a picker opened, which gets a checkmark.
+    pub current: Option<Choice>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Setting {
+    Theme,
+    Font,
+    FontSize,
+}
+
+const SETTINGS: [Setting; 3] = [Setting::Theme, Setting::Font, Setting::FontSize];
+
+impl Setting {
+    pub fn label(self) -> &'static str {
+        match self {
+            Setting::Theme => "Theme",
+            Setting::Font => "Font",
+            Setting::FontSize => "Font Size",
+        }
+    }
+
+    fn value(self) -> String {
+        let config = config::get();
+        match self {
+            Setting::Theme => config.theme.name.into(),
+            Setting::Font => config.font_family.to_string(),
+            Setting::FontSize => format!("{}", config.font_size),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Setting::Theme => "\u{f03d8}",
+            Setting::Font => "\u{f0284}",
+            Setting::FontSize => "\u{f027f}",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Menu {
+    Settings,
+    Picker(Setting),
+}
+
+impl Menu {
+    pub fn title(self) -> &'static str {
+        match self {
+            Menu::Settings => "Settings",
+            Menu::Picker(s) => s.label(),
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Menu::Settings => "\u{f013}",
+            Menu::Picker(s) => s.icon(),
+        }
+    }
+}
+
+/// A value a settings picker can choose.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Choice {
+    Theme(&'static str),
+    Font(SharedString),
+    Size(f32),
+}
+
+impl Choice {
+    fn label(&self) -> String {
+        match self {
+            Choice::Theme(name) => (*name).into(),
+            Choice::Font(name) => name.to_string(),
+            Choice::Size(size) => format!("{size}"),
+        }
+    }
+
+    fn current(setting: Setting) -> Choice {
+        let config = config::get();
+        match setting {
+            Setting::Theme => Choice::Theme(config.theme.name),
+            Setting::Font => Choice::Font(config.font_family),
+            Setting::FontSize => Choice::Size(config.font_size),
+        }
+    }
+
+    /// Applies the choice to `config`, for previewing it.
+    pub fn apply(&self, config: &mut Config) {
+        match self {
+            Choice::Theme(name) => config.theme = crate::theme::by_name(name).unwrap_or(config.theme),
+            Choice::Font(name) => config.font_family = name.clone(),
+            Choice::Size(size) => config.font_size = size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+        }
+    }
+
+    /// Saves the choice to the config file.
+    pub fn save(&self) -> Result<(), String> {
+        match self {
+            Choice::Theme(name) => config::set("theme", KdlValue::String((*name).into())),
+            Choice::Font(name) => config::set("font-family", KdlValue::String(name.to_string())),
+            Choice::Size(size) => {
+                let value = if size.fract() == 0.0 { KdlValue::Integer(*size as i128) } else { KdlValue::Float(*size as f64) };
+                config::set("font-size", value)
+            }
+        }
+    }
+}
+
+/// Installed font families whose letters are all the same width.
+pub fn monospace_fonts(window: &gpui::Window) -> Vec<SharedString> {
+    let text = window.text_system();
+    let mut names = text.all_font_names();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup();
+    names
+        .into_iter()
+        .filter(|name| !name.starts_with('.') && !name.contains("Emoji") && name != "Symbols Nerd Font Mono")
+        .filter(|name| {
+            let id = text.resolve_font(&gpui::font(name.clone()));
+            let width = |c| text.advance(id, px(16.0), c).ok().map(|s| s.width);
+            let i = width('i');
+            i.is_some_and(|w| w > px(0.0)) && ['m', 'W', '0', '.'].iter().all(|&c| width(c) == i)
+        })
+        .map(SharedString::from)
+        .collect()
 }
 
 pub struct CloseConfirm {
@@ -70,6 +205,8 @@ pub enum Item<'a> {
     CloseSession,
     BlankSession,
     Template(&'a zellij::SessionTemplate),
+    Setting(Setting),
+    Choice(Choice),
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +225,10 @@ pub enum Outcome {
     JumpToTab(String, u64),
     ConfirmClose(CloseTarget),
     NewSession(Option<zellij::SessionTemplate>),
+    OpenPicker(Setting),
+    /// Leave a picker for the settings menu.
+    Back(Setting),
+    Choose(Choice),
 }
 
 impl Palette {
@@ -109,9 +250,81 @@ impl Palette {
         Self { templates: Some(templates), ..Default::default() }
     }
 
+    /// The settings menu, starting on `selected`.
+    pub fn settings(selected: Option<Setting>) -> Self {
+        let selected = selected.and_then(|s| SETTINGS.iter().position(|&x| x == s)).unwrap_or(0);
+        Self { menu: Some(Menu::Settings), selected, ..Default::default() }
+    }
+
+    /// A picker for `setting`, starting on its current value. The font
+    /// picker starts empty if `fonts` is; see `set_fonts`.
+    pub fn picker(setting: Setting, fonts: Vec<SharedString>) -> Self {
+        let mut palette = Self { menu: Some(Menu::Picker(setting)), current: Some(Choice::current(setting)), ..Default::default() };
+        palette.set_fonts(fonts);
+        palette
+    }
+
+    pub fn set_fonts(&mut self, fonts: Vec<SharedString>) {
+        self.fonts = fonts;
+        let current = self.current.clone();
+        self.selected = self.choices().iter().position(|c| Some(c) == current.as_ref()).unwrap_or(0);
+        self.scroll.scroll_to_item(self.selected);
+    }
+
+    fn choices(&self) -> Vec<Choice> {
+        let q = self.query.to_lowercase();
+        let all: Vec<Choice> = match self.menu {
+            Some(Menu::Picker(Setting::Theme)) => THEMES.iter().map(|t| Choice::Theme(t.name)).collect(),
+            Some(Menu::Picker(Setting::Font)) => self.fonts.iter().cloned().map(Choice::Font).collect(),
+            Some(Menu::Picker(Setting::FontSize)) => {
+                let mut sizes: Vec<f32> = (MIN_FONT_SIZE as u32..=MAX_FONT_SIZE as u32).map(|s| s as f32).collect();
+                if let Some(Choice::Size(s)) = self.current
+                    && s.fract() != 0.0
+                {
+                    sizes.push(s);
+                    sizes.sort_by(f32::total_cmp);
+                }
+                sizes.into_iter().map(Choice::Size).collect()
+            }
+            _ => vec![],
+        };
+        all.into_iter().filter(|c| c.label().to_lowercase().contains(&q)).collect()
+    }
+
+    /// The picker choice under the selection.
+    pub fn highlighted_choice(&self) -> Option<Choice> {
+        match self.menu {
+            Some(Menu::Picker(_)) => self.choices().into_iter().nth(self.selected),
+            _ => None,
+        }
+    }
+
+    /// The icon and name in the palette's title bar.
+    pub fn header(&self) -> (&'static str, &'static str) {
+        if let Some(menu) = self.menu {
+            return (menu.icon(), menu.title());
+        }
+        match (&self.rename, &self.close_confirm) {
+            (Some(RenameTarget::Session(_)), _) => ("\u{f03eb}", "Rename Session"),
+            (Some(RenameTarget::Tab { .. }), _) => ("\u{f03eb}", "Rename Tab"),
+            (Some(RenameTarget::Pane { .. }), _) => ("\u{f03eb}", "Rename Pane"),
+            (_, Some(c)) => ("\u{f0026}", c.target.label()),
+            _ if self.templates.is_some() => ("\u{f0415}", "New Session"),
+            _ => ("\u{f0633}", "Command Palette"),
+        }
+    }
+
     pub fn results(&self) -> Vec<Item<'_>> {
         if self.rename.is_some() {
             return vec![];
+        }
+        match self.menu {
+            Some(Menu::Settings) => {
+                let q = self.query.to_lowercase();
+                return SETTINGS.into_iter().filter(|s| s.label().to_lowercase().contains(&q)).map(Item::Setting).collect();
+            }
+            Some(Menu::Picker(_)) => return self.choices().into_iter().map(Item::Choice).collect(),
+            None => {}
         }
         if let Some(templates) = &self.templates {
             let q = self.query.to_lowercase();
@@ -145,6 +358,8 @@ impl Palette {
             Some(Item::CloseSession) => target.map_or(Outcome::Handled, Outcome::ConfirmClose),
             Some(Item::BlankSession) => Outcome::NewSession(None),
             Some(Item::Template(template)) => Outcome::NewSession(Some((*template).clone())),
+            Some(Item::Setting(s)) => Outcome::OpenPicker(*s),
+            Some(Item::Choice(c)) => Outcome::Choose(c.clone()),
             None => Outcome::Handled,
         }
     }
@@ -157,7 +372,12 @@ impl Palette {
         match ks.key.as_str() {
             "a" if m.platform && !m.control && !m.alt && !m.shift => self.all_selected = !self.query.is_empty(),
             "backspace" if all_selected => self.set_query(String::new()),
-            "escape" => return Outcome::Close,
+            "escape" => {
+                return match self.menu {
+                    Some(Menu::Picker(s)) => Outcome::Back(s),
+                    _ => Outcome::Close,
+                };
+            }
             "enter" if self.rename.is_some() => {
                 let name = self.query.trim();
                 return match (&self.rename, name.is_empty()) {
@@ -188,8 +408,10 @@ impl Palette {
                 self.set_query(q);
             }
             _ if m.platform || m.control => {
-                if commands::for_keystroke(ks) == Some(CommandId::CommandPalette) {
-                    return Outcome::Close;
+                match commands::for_keystroke(ks) {
+                    Some(CommandId::CommandPalette) => return Outcome::Close,
+                    Some(CommandId::Settings) if self.menu.is_some() => return Outcome::Close,
+                    _ => {}
                 }
             }
             _ => {
@@ -215,8 +437,10 @@ impl Palette {
 }
 
 /// The palette panel. `on_hover` and `on_click` receive a result index.
+/// It's drawn like a floating pane, under `title`.
 pub fn render(
     palette: &Palette,
+    title: AnyElement,
     on_hover: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static,
     on_click: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Div {
@@ -235,6 +459,10 @@ pub fn render(
                 (Some(_), _) => "New name".to_string(),
                 (_, Some(c)) => c.target.question(),
                 _ if palette.templates.is_some() => "New session".to_string(),
+                _ if palette.menu == Some(Menu::Settings) => "Search settings".to_string(),
+                _ if palette.menu == Some(Menu::Picker(Setting::Theme)) => "Search themes".to_string(),
+                _ if palette.menu == Some(Menu::Picker(Setting::Font)) => "Search fonts".to_string(),
+                _ if palette.menu == Some(Menu::Picker(Setting::FontSize)) => "Font size".to_string(),
                 _ => "Search commands".to_string(),
             };
             d.child(caret()).child(div().text_color(rgb(crate::config::theme().muted_text)).child(placeholder))
@@ -259,7 +487,14 @@ pub fn render(
         .flex_col()
         .gap_0p5();
     if results.is_empty() {
-        let empty = if palette.templates.is_some() { "No matching sessions" } else { "No matching commands" };
+        let empty = match palette.menu {
+            Some(Menu::Settings) => "No matching settings",
+            Some(Menu::Picker(Setting::Font)) if palette.fonts.is_empty() => "Loading fonts…",
+            Some(Menu::Picker(Setting::Font)) => "No matching monospace fonts",
+            Some(Menu::Picker(_)) => "No matches",
+            None if palette.templates.is_some() => "No matching sessions",
+            None => "No matching commands",
+        };
         list = list.child(div().px_3().py_2().text_sm().text_color(rgb(crate::config::theme().muted_text)).child(empty));
     }
     for (i, item) in results.iter().enumerate() {
@@ -306,6 +541,16 @@ pub fn render(
             Item::Template(template) => {
                 row.child(highlighted(&template.name, substring_range(&palette.query, &template.name).into_iter().collect(), accent))
             }
+            Item::Setting(setting) => row
+                .child(highlighted(setting.label(), substring_range(&palette.query, setting.label()).into_iter().collect(), accent))
+                .child(div().text_xs().text_color(muted).child(format!("{}  ›", setting.value()))),
+            Item::Choice(choice) => {
+                let label = choice.label();
+                let ranges = substring_range(&palette.query, &label).into_iter().collect();
+                row.when_some(if let Choice::Font(f) = choice { Some(f.clone()) } else { None }, |d, f| d.font_family(f))
+                    .child(highlighted(&label, ranges, accent))
+                    .when(palette.current.as_ref() == Some(choice), |d| d.child(div().text_xs().text_color(muted).child("✓")))
+            }
         };
         let separate = matches!(item, Item::CloseSession) && i > 0;
         let row = row
@@ -321,17 +566,19 @@ pub fn render(
         );
     }
 
+    let theme = crate::config::theme();
     div()
         .w(px(500.0))
         .flex()
         .flex_col()
-        .bg(rgb(crate::config::theme().panel_bg))
+        .bg(rgb(theme.pane_bg))
         .border_1()
-        .border_color(rgb(crate::config::theme().panel_border))
-        .rounded_xl()
+        .border_color(rgb(theme.focused_pane_border))
+        .rounded(px(crate::PANE_CHROME_RADIUS))
         .shadow_lg()
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(title)
         .child(input)
         .when(palette.rename.is_none(), |d| d.child(list))
 }

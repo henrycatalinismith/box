@@ -90,6 +90,17 @@ pub fn load() {
     *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = Some(config);
 }
 
+/// Apply a change without saving it, to preview it. `load()` undoes it.
+pub fn preview(change: impl FnOnce(&mut Config)) {
+    let mut config = get();
+    change(&mut config);
+    terminal::set_colors(config.theme.terminal);
+    if let Err(e) = zellij::set_theme(config.theme.name) {
+        eprintln!("couldn't set the zellij theme: {e}");
+    }
+    *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = Some(config);
+}
+
 /// Change one setting in the file, keeping the rest of it (comments
 /// included) as it was, and apply the result.
 pub fn set(key: &str, value: KdlValue) -> Result<(), String> {

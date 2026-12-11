@@ -7,7 +7,6 @@ mod fonts;
 mod keys;
 mod mouse;
 mod palette;
-mod settings;
 mod terminal_view;
 mod theme;
 mod window_state;
@@ -285,7 +284,10 @@ struct Workspace {
     /// The sidebar lists agent tabs by activity instead of by session.
     activity_view: bool,
     palette: Option<Palette>,
-    settings: Option<settings::Settings>,
+    /// Installed monospace fonts, found when the font picker first opens.
+    fonts: Vec<SharedString>,
+    /// The picker choice currently previewed, if it isn't saved.
+    previewing: Option<palette::Choice>,
     context_menu: Option<ContextMenu>,
     /// Tabs whose current Done/Blocked state the user has looked at.
     /// Cleared when the tab goes back to working.
@@ -571,7 +573,8 @@ impl Workspace {
             hovered_tab: None,
             activity_view: false,
             palette: None,
-            settings: None,
+            fonts: Vec::new(),
+            previewing: None,
             context_menu: None,
             seen: HashSet::new(),
             worked: HashSet::new(),
@@ -1990,17 +1993,29 @@ impl Workspace {
     }
 
     fn toggle_settings(&mut self, cx: &mut Context<Self>) {
-        self.palette = None;
         self.context_menu = None;
-        self.settings = match self.settings.take() {
+        self.palette = match self.palette.as_ref().and_then(|p| p.menu) {
             Some(_) => None,
-            None => Some(settings::Settings::new(vec![])),
+            None => Some(Palette::settings(None)),
         };
         cx.notify();
     }
 
+    /// Shows the settings picker's highlighted choice, or undoes the
+    /// preview once the picker is gone.
+    fn sync_preview(&mut self) {
+        let choice = self.palette.as_ref().and_then(|p| p.highlighted_choice());
+        if choice == self.previewing {
+            return;
+        }
+        match &choice {
+            Some(c) => config::preview(|config| c.apply(config)),
+            None => config::load(),
+        }
+        self.previewing = choice;
+    }
+
     fn toggle_palette(&mut self, cx: &mut Context<Self>) {
-        self.settings = None;
         self.palette = match self.palette {
             Some(_) => None,
             None => Some(Palette { sidebar_visible: self.sidebar_visible, ..Palette::default() }),
@@ -2040,6 +2055,15 @@ impl Workspace {
                 }
             }
             palette::Outcome::NewSession(template) => self.start_session(template, cx),
+            palette::Outcome::OpenPicker(setting) => self.palette = Some(Palette::picker(setting, self.fonts.clone())),
+            palette::Outcome::Back(setting) => self.palette = Some(Palette::settings(Some(setting))),
+            palette::Outcome::Choose(choice) => {
+                if let Err(e) = choice.save() {
+                    eprintln!("couldn't save the setting: {e}");
+                    config::load();
+                }
+                self.previewing = None;
+            }
         }
     }
 
@@ -2113,14 +2137,6 @@ impl Workspace {
                 self.context_menu = None;
                 cx.notify();
             }
-            return;
-        }
-        if let Some(settings) = &mut self.settings {
-            cx.stop_propagation();
-            if let settings::Outcome::Close = settings.on_key_down(event) {
-                self.settings = None;
-            }
-            cx.notify();
             return;
         }
         if let Some(palette) = &mut self.palette {
@@ -3199,66 +3215,36 @@ impl Workspace {
             .collect()
     }
 
-    /// The open settings panel over a full-window backdrop that closes it
-    /// on click.
-    fn render_settings(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let settings = self.settings.as_ref()?;
-        let this = cx.entity().downgrade();
-        let close = div()
-            .id("settings-close")
-            .with_tooltip_shortcut("Close", Some("Esc".into()))
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(24.0))
-            .text_xs()
-            .rounded_full()
-            .text_color(rgb(crate::config::theme().icon))
-            .hover(|d| d.bg(rgb(crate::config::theme().button_hover_bg)).text_color(rgb(crate::config::theme().icon_hover)))
-            .child(nerd_icon(CLOSE_ICON))
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(mut s) = this.settings.take() {
-                    s.apply(settings::Change::Select(0));
-                }
-                cx.notify();
-            }));
-        let panel = settings::render(settings, close.into_any_element(), move |change, _, cx| {
-            let _ = this.update(cx, |this, cx| {
-                if let Some(s) = &mut this.settings {
-                    s.apply(change);
-                    cx.notify();
-                }
-            });
-        });
-        Some(
-            div()
-                .id("settings-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .justify_center()
-                .items_start()
-                .pt(px(80.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        if let Some(mut s) = this.settings.take() {
-                            s.apply(settings::Change::Select(0));
-                        }
-                        cx.notify();
-                    }),
-                )
-                .child(panel),
-        )
-    }
-
     /// The open palette over a full-window backdrop that closes it on click.
     fn render_palette(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let palette = self.palette.as_ref()?;
         let (hover_this, click_this) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let (icon, name) = palette.header();
+        let close_command = if palette.menu.is_some() { CommandId::Settings } else { CommandId::CommandPalette };
+        let title = div()
+                .h(px(PANE_TITLE_HEIGHT))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pl_2()
+                .pr_0p5()
+                .text_xs()
+                .text_color(rgb(crate::config::theme().tab_text_bright))
+                .child(div().flex().items_baseline().gap_1p5().child(nerd_icon(icon)).child(name))
+                .child(
+                    nerd_icon_button("palette-close".into(), CLOSE_ICON, "Close", Some(close_command))
+                        .flex_none()
+                        .size(px(20.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.palette = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
         let panel = palette::render(
             palette,
+            title,
             move |i, _, cx| {
                 let _ = hover_this.update(cx, |this, cx| {
                     if let Some(p) = &mut this.palette
@@ -3412,11 +3398,16 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        if let Some(s) = &mut self.settings
-            && s.fonts.is_empty()
+        if let Some(p) = &mut self.palette
+            && p.menu == Some(palette::Menu::Picker(palette::Setting::Font))
+            && p.fonts.is_empty()
         {
-            s.fonts = settings::monospace_fonts(window);
+            if self.fonts.is_empty() {
+                self.fonts = palette::monospace_fonts(window);
+            }
+            p.set_fonts(self.fonts.clone());
         }
+        self.sync_preview();
         // Shown in Mission Control and the Window menu; the titlebar itself
         // is hidden.
         let title = match &self.title {
@@ -3619,7 +3610,6 @@ impl Render for Workspace {
             )
             .children(self.render_marked_text())
             .children(self.render_palette(cx))
-            .children(self.render_settings(cx))
             .children(self.context_menu.as_ref().map(|menu| {
                 let this = cx.entity().downgrade();
                 context_menu::render(menu, move |action, _, cx| {
