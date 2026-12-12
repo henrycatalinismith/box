@@ -747,6 +747,15 @@ pub fn reap_orphans() {
     }
 }
 
+/// Kill this process's attach clients, so a client stuck on an
+/// unresponsive server doesn't outlive Box.
+pub fn kill_clients() {
+    let Ok(config) = config_path() else { return };
+    let pattern = format!("^zellij --config {} ", regex_escape(&config.to_string_lossy()));
+    let parent = std::process::id().to_string();
+    let _ = Command::new("pkill").args(["-9", "-P", &parent, "-f", "--", &pattern]).status();
+}
+
 fn regex_escape(s: &str) -> String {
     s.chars().fold(String::new(), |mut out, c| {
         if "\\.+*?()|[]{}^$".contains(c) {
