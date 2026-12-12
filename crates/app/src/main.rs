@@ -2,6 +2,7 @@ mod box_drawing;
 mod commands;
 mod config;
 mod context_menu;
+mod dock;
 mod env;
 mod fonts;
 mod keys;
@@ -321,6 +322,8 @@ struct Workspace {
     /// Tabs whose current Done/Blocked state the user has looked at.
     /// Cleared when the tab goes back to working.
     seen: HashSet<(String, u64)>,
+    /// Whether the dock icon currently shows the unseen-activity dot.
+    dock_badge: bool,
     /// Agent tabs that worked and haven't been looked at since, so going
     /// idle counts as done rather than just idle.
     worked: HashSet<(String, u64)>,
@@ -707,6 +710,7 @@ impl Workspace {
             previewing: None,
             context_menu: None,
             seen: HashSet::new(),
+            dock_badge: false,
             worked: HashSet::new(),
             worked_titles: HashMap::new(),
             title: None,
@@ -971,6 +975,13 @@ impl Workspace {
             let key = (session.to_string(), tab.id);
             self.worked.remove(&key);
             self.seen.insert(key);
+        }
+        let unseen = self.sessions.iter().any(|s| {
+            s.tabs.iter().any(|t| finished(self, &s.name, t) && !self.seen.contains(&(s.name.clone(), t.id)))
+        });
+        if unseen != self.dock_badge {
+            self.dock_badge = unseen;
+            dock::set_badge(unseen);
         }
     }
 
