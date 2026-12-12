@@ -25,8 +25,8 @@ pub struct Palette {
     pub close_confirm: Option<CloseConfirm>,
     /// Whether the whole query is selected, so typing replaces it.
     pub all_selected: bool,
-    /// When set, the palette picks the session template for a new session.
-    pub templates: Option<Vec<zellij::SessionTemplate>>,
+    /// When set, the palette picks the project for a new session.
+    pub projects: Option<Vec<zellij::Project>>,
     /// When set, the palette is the settings menu or one of its pickers.
     pub menu: Option<Menu>,
     /// Installed monospace fonts, for the font picker.
@@ -207,7 +207,7 @@ pub enum Item<'a> {
     Tab(u64, &'a str, Reason),
     CloseSession,
     BlankSession,
-    Template(&'a zellij::SessionTemplate),
+    Project(&'a zellij::Project),
     Setting(Setting),
     Choice(Choice),
 }
@@ -227,7 +227,7 @@ pub enum Outcome {
     Rename(RenameTarget, String),
     JumpToTab(String, u64),
     ConfirmClose(CloseTarget),
-    NewSession(Option<zellij::SessionTemplate>),
+    NewSession(Option<zellij::Project>),
     OpenPicker(Setting),
     /// Leave a picker for the settings menu.
     Back(Setting),
@@ -248,9 +248,9 @@ impl Palette {
         Self { selected, close_confirm: Some(CloseConfirm { session, target, tabs }), ..Default::default() }
     }
 
-    /// Picks the template for a new session, starting on Blank Session.
-    pub fn session_picker(templates: Vec<zellij::SessionTemplate>) -> Self {
-        Self { templates: Some(templates), ..Default::default() }
+    /// Picks the project for a new session, starting on Blank Session.
+    pub fn session_picker(projects: Vec<zellij::Project>) -> Self {
+        Self { projects: Some(projects), ..Default::default() }
     }
 
     /// The settings menu, starting on `selected`.
@@ -312,7 +312,7 @@ impl Palette {
             (Some(RenameTarget::Tab { .. }), _) => ("\u{f03eb}", "Rename Tab"),
             (Some(RenameTarget::Pane { .. }), _) => ("\u{f03eb}", "Rename Pane"),
             (_, Some(c)) => ("\u{f0026}", c.target.label()),
-            _ if self.templates.is_some() => ("\u{f0415}", "New Session"),
+            _ if self.projects.is_some() => ("\u{f0415}", "New Session"),
             _ => ("\u{f0633}", "Command Palette"),
         }
     }
@@ -329,12 +329,12 @@ impl Palette {
             Some(Menu::Picker(_)) => return self.choices().into_iter().map(Item::Choice).collect(),
             None => {}
         }
-        if let Some(templates) = &self.templates {
+        if let Some(projects) = &self.projects {
             let q = self.query.to_lowercase();
             let blank = "blank session".contains(&q).then_some(Item::BlankSession);
             return blank
                 .into_iter()
-                .chain(templates.iter().filter(|t| t.name.to_lowercase().contains(&q)).map(Item::Template))
+                .chain(projects.iter().filter(|t| t.name.to_lowercase().contains(&q)).map(Item::Project))
                 .collect();
         }
         if let Some(confirm) = &self.close_confirm {
@@ -360,7 +360,7 @@ impl Palette {
             Some(Item::Tab(id, _, _)) => Outcome::JumpToTab(session, *id),
             Some(Item::CloseSession) => target.map_or(Outcome::Handled, Outcome::ConfirmClose),
             Some(Item::BlankSession) => Outcome::NewSession(None),
-            Some(Item::Template(template)) => Outcome::NewSession(Some((*template).clone())),
+            Some(Item::Project(project)) => Outcome::NewSession(Some((*project).clone())),
             Some(Item::Setting(s)) => Outcome::OpenPicker(*s),
             Some(Item::Choice(c)) => Outcome::Choose(c.clone()),
             None => Outcome::Handled,
@@ -461,7 +461,7 @@ pub fn render(
             let placeholder = match (&palette.rename, &palette.close_confirm) {
                 (Some(_), _) => "New name".to_string(),
                 (_, Some(c)) => c.target.question(),
-                _ if palette.templates.is_some() => "New session".to_string(),
+                _ if palette.projects.is_some() => "New session".to_string(),
                 _ if palette.menu == Some(Menu::Settings) => "Search settings".to_string(),
                 _ if matches!(palette.menu, Some(Menu::Picker(Setting::Theme(_)))) => "Search themes".to_string(),
                 _ if palette.menu == Some(Menu::Picker(Setting::Font)) => "Search fonts".to_string(),
@@ -495,7 +495,7 @@ pub fn render(
             Some(Menu::Picker(Setting::Font)) if palette.fonts.is_empty() => "Loading fonts…",
             Some(Menu::Picker(Setting::Font)) => "No matching monospace fonts",
             Some(Menu::Picker(_)) => "No matches",
-            None if palette.templates.is_some() => "No matching sessions",
+            None if palette.projects.is_some() => "No matching sessions",
             None => "No matching commands",
         };
         list = list.child(div().px_3().py_2().text_sm().text_color(rgb(crate::config::theme().muted_text)).child(empty));
@@ -541,8 +541,8 @@ pub fn render(
             Item::BlankSession => {
                 row.child(highlighted("Blank Session", substring_range(&palette.query, "Blank Session").into_iter().collect(), accent))
             }
-            Item::Template(template) => {
-                row.child(highlighted(&template.name, substring_range(&palette.query, &template.name).into_iter().collect(), accent))
+            Item::Project(project) => {
+                row.child(highlighted(&project.name, substring_range(&palette.query, &project.name).into_iter().collect(), accent))
             }
             Item::Setting(setting) => row
                 .child(

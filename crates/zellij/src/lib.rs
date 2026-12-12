@@ -711,40 +711,40 @@ fn write_if_changed(path: &std::path::Path, contents: &str) -> Result<()> {
     Ok(())
 }
 
-/// A session template the user keeps in ~/.config/box/sessions: a zellij
-/// layout file that new sessions can be started from.
+/// A project the user keeps in ~/.config/box/projects: a zellij layout
+/// file that new sessions can be started from.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SessionTemplate {
+pub struct Project {
     /// The file name without `.kdl`.
     pub name: String,
     pub path: std::path::PathBuf,
 }
 
-/// The session templates in ~/.config/box/sessions, sorted by name. Files
+/// The projects in ~/.config/box/projects, sorted by name. Files
 /// that don't parse as KDL or have no top-level `layout` node are skipped.
-pub fn session_templates() -> Vec<SessionTemplate> {
+pub fn projects() -> Vec<Project> {
     let Some(home) = std::env::var_os("HOME") else { return vec![] };
-    templates_in(&std::path::Path::new(&home).join(".config/box/sessions"))
+    projects_in(&std::path::Path::new(&home).join(".config/box/projects"))
 }
 
-fn templates_in(dir: &std::path::Path) -> Vec<SessionTemplate> {
+fn projects_in(dir: &std::path::Path) -> Vec<Project> {
     let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
-    let mut templates: Vec<_> = entries
+    let mut projects: Vec<_> = entries
         .filter_map(|e| {
             let path = e.ok()?.path();
             if path.extension()? != "kdl" {
                 return None;
             }
             with_tab_bar(&std::fs::read_to_string(&path).ok()?)?;
-            Some(SessionTemplate { name: path.file_stem()?.to_string_lossy().into_owned(), path })
+            Some(Project { name: path.file_stem()?.to_string_lossy().into_owned(), path })
         })
         .collect();
-    templates.sort_by(|a, b| a.name.cmp(&b.name));
-    templates
+    projects.sort_by(|a, b| a.name.cmp(&b.name));
+    projects
 }
 
-/// Names of the tabs in `session`'s template that have a pane with
-/// `start_suspended true`. Empty for sessions not started from a template.
+/// Names of the tabs in `session`'s project that have a pane with
+/// `start_suspended true`. Empty for sessions not started from a project.
 pub fn start_suspended_tabs(session: &str) -> std::collections::HashSet<String> {
     let Ok(config) = config_path() else { return Default::default() };
     let file = config.with_file_name("sessions").join(format!("{session}.kdl"));
@@ -818,19 +818,19 @@ fn regex_escape(s: &str) -> String {
 
 /// Command that attaches a client to `session` (creating it if needed).
 /// The layout only takes effect for new sessions; existing ones keep theirs.
-/// With `template`, a new session is started from that file instead.
+/// With `project`, a new session is started from that file instead.
 /// The name can't follow `--`: zellij reads anything after it as a command
 /// to run in the first pane.
-pub fn attach_command(session: &str, template: Option<&std::path::Path>) -> Result<Vec<String>> {
+pub fn attach_command(session: &str, project: Option<&std::path::Path>) -> Result<Vec<String>> {
     if session.starts_with('-') {
         bail!("can't attach to {session}: session names starting with - can't be passed to zellij attach");
     }
     let config = write_config()?;
     let mut argv = vec!["zellij".into(), "--config".into(), config.to_string_lossy().into_owned()];
-    match template {
+    match project {
         Some(path) => {
             let source = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-            let kdl = with_tab_bar(&source).with_context(|| format!("{} isn't a valid session template", path.display()))?;
+            let kdl = with_tab_bar(&source).with_context(|| format!("{} isn't a valid project", path.display()))?;
             let dir = config.with_file_name("sessions");
             std::fs::create_dir_all(&dir)?;
             let file = dir.join(format!("{session}.kdl"));
@@ -856,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_bar_is_added_to_session_templates() {
+    fn tab_bar_is_added_to_projects() {
         let out = with_tab_bar("layout {\n    tab name=\"a\" focus=true {\n        pane\n    }\n}\n").unwrap();
         assert!(out.contains("compact-bar"));
         assert!(out.contains("tab name=\"a\" focus=true"));
@@ -871,14 +871,14 @@ mod tests {
     }
 
     #[test]
-    fn session_templates_skip_invalid_files() {
+    fn projects_skip_invalid_files() {
         let dir = std::env::temp_dir().join(format!("box-sessions-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("b.kdl"), "layout {\n}\n").unwrap();
         std::fs::write(dir.join("a.kdl"), "layout {\n    tab\n}\n").unwrap();
         std::fs::write(dir.join("broken.kdl"), "layout {").unwrap();
         std::fs::write(dir.join("notes.txt"), "layout {\n}\n").unwrap();
-        let names: Vec<_> = templates_in(&dir).into_iter().map(|l| l.name).collect();
+        let names: Vec<_> = projects_in(&dir).into_iter().map(|l| l.name).collect();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(names, ["a", "b"]);
     }

@@ -269,9 +269,9 @@ struct Workspace {
     tab_switches: usize,
     /// Sessions the app has started that zellij may not list yet.
     pending_sessions: HashSet<String>,
-    /// Session template files for pending sessions, used when they're
+    /// Project files for pending sessions, used when they're
     /// first attached.
-    pending_templates: HashMap<String, std::path::PathBuf>,
+    pending_projects: HashMap<String, std::path::PathBuf>,
     active: Option<String>,
     collapsed: HashSet<String>,
     terminals: HashMap<String, Arc<Terminal>>,
@@ -361,7 +361,7 @@ struct Workspace {
     tab_shifts: HashMap<(String, u64), (f32, f32, Instant)>,
     /// Unstaged `(added, removed)` line counts for lazygit tabs, by cwd.
     diff_stats: HashMap<String, (usize, usize)>,
-    /// Per session, the names of tabs whose template starts them suspended.
+    /// Per session, the names of tabs whose project starts them suspended.
     /// Only these get a suspend button.
     start_suspended: HashMap<String, std::collections::HashSet<String>>,
 }
@@ -674,7 +674,7 @@ impl Workspace {
             edits: 0,
             tab_switches: 0,
             pending_sessions: HashSet::new(),
-            pending_templates: HashMap::new(),
+            pending_projects: HashMap::new(),
             active: None,
             collapsed: HashSet::new(),
             terminals: HashMap::new(),
@@ -793,7 +793,7 @@ impl Workspace {
                 sessions.sort_by_key(|s| known(&s.name).unwrap_or(usize::MAX));
                 self.sessions = sessions;
                 for s in &self.sessions {
-                    // A new session's template file may not be written yet,
+                    // A new session's project file may not be written yet,
                     // so only remember sessions that have one.
                     if !self.start_suspended.contains_key(&s.name) {
                         let tabs = zellij::start_suspended_tabs(&s.name);
@@ -1686,13 +1686,13 @@ impl Workspace {
         self.sessions.iter().find(|s| s.name == session)?.tabs.iter().find(|t| t.id == tab_id)
     }
 
-    /// Whether the tab's template starts it suspended, like a dev server
+    /// Whether the tab's project starts it suspended, like a dev server
     /// run on demand. Only these get a suspend button and a close prompt.
     fn is_suspendable(&self, session: &str, tab: &zellij::Tab) -> bool {
         tab.is_launcher() && self.start_suspended.get(session).is_some_and(|tabs| tabs.contains(&tab.name))
     }
 
-    /// Closes the tab, or asks first if its template starts it suspended,
+    /// Closes the tab, or asks first if its project starts it suspended,
     /// since those are easy to lose by accident.
     fn request_close_tab(&mut self, session: &str, tab_id: u64, cx: &mut Context<Self>) {
         let Some(tab) = self.find_tab(session, tab_id).filter(|t| self.is_suspendable(session, t)) else {
@@ -1740,8 +1740,8 @@ impl Workspace {
     fn activate(&mut self, name: &str, cx: &mut Context<Self>) {
         let dead = self.terminals.get(name).is_some_and(|t| t.has_exited());
         if dead || !self.terminals.contains_key(name) {
-            let template = self.pending_templates.remove(name);
-            let argv = match zellij::attach_command(name, template.as_deref()) {
+            let project = self.pending_projects.remove(name);
+            let argv = match zellij::attach_command(name, project.as_deref()) {
                 Ok(argv) => argv,
                 Err(e) => {
                     self.show_error(format!("attach {name}: {e}"), cx);
@@ -2092,30 +2092,30 @@ impl Workspace {
         }
     }
 
-    /// Start a new session, first asking which template to use if the user
-    /// has any in ~/.config/box/sessions. Templates whose session is
+    /// Start a new session, first asking which project to use if the user
+    /// has any in ~/.config/box/projects. Projects whose session is
     /// already running aren't offered.
     fn new_session(&mut self, cx: &mut Context<Self>) {
-        let templates = available_templates(zellij::session_templates(), |n| self.sessions.iter().any(|s| s.name == n));
-        if templates.is_empty() {
+        let projects = available_projects(zellij::projects(), |n| self.sessions.iter().any(|s| s.name == n));
+        if projects.is_empty() {
             self.start_session(None, cx);
             return;
         }
         self.context_menu = None;
-        self.palette = Some(Palette::session_picker(templates));
+        self.palette = Some(Palette::session_picker(projects));
         cx.notify();
     }
 
-    /// Start a session and switch to it. One from a template is named after
+    /// Start a session and switch to it. One from a project is named after
     /// it, and a blank one gets a generated name.
-    fn start_session(&mut self, template: Option<zellij::SessionTemplate>, cx: &mut Context<Self>) {
+    fn start_session(&mut self, project: Option<zellij::Project>, cx: &mut Context<Self>) {
         let taken = |n: &str| self.sessions.iter().any(|s| s.name == n);
-        let name = match &template {
-            Some(t) => template_session_name(&t.name, taken),
+        let name = match &project {
+            Some(t) => project_session_name(&t.name, taken),
             None => new_session_name(taken),
         };
-        if let Some(t) = template {
-            self.pending_templates.insert(name.clone(), t.path);
+        if let Some(t) = project {
+            self.pending_projects.insert(name.clone(), t.path);
         }
         self.sessions.push(Session { name: name.clone(), tabs: vec![], stale: false, skipped: false });
         self.pending_sessions.insert(name.clone());
@@ -2337,7 +2337,7 @@ impl Workspace {
                     self.close_pane_now(&session, Some(pane_id), cx);
                 }
             }
-            palette::Outcome::NewSession(template) => self.start_session(template, cx),
+            palette::Outcome::NewSession(project) => self.start_session(project, cx),
             palette::Outcome::OpenPicker(setting) => self.palette = Some(Palette::picker(setting, self.fonts.clone())),
             palette::Outcome::Back(setting) => self.palette = Some(Palette::settings(Some(setting))),
             palette::Outcome::Choose(choice) => {
@@ -3015,25 +3015,25 @@ impl Workspace {
     }
 }
 
-/// The templates whose session isn't already running.
-fn available_templates(
-    templates: Vec<zellij::SessionTemplate>,
+/// The projects whose session isn't already running.
+fn available_projects(
+    projects: Vec<zellij::Project>,
     taken: impl Fn(&str) -> bool,
-) -> Vec<zellij::SessionTemplate> {
-    templates.into_iter().filter(|t| !taken(&template_base_name(&t.name))).collect()
+) -> Vec<zellij::Project> {
+    projects.into_iter().filter(|t| !taken(&project_base_name(&t.name))).collect()
 }
 
-/// The session name for `template`, made safe to pass to zellij.
-fn template_base_name(template: &str) -> String {
-    let name: String = template.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+/// The session name for `project`, made safe to pass to zellij.
+fn project_base_name(project: &str) -> String {
+    let name: String = project.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
     let name = name.trim_start_matches('-');
     if name.is_empty() { "session".into() } else { name.into() }
 }
 
-/// The template's session name, or `name-2`, `name-3`… if a session with
+/// The project's session name, or `name-2`, `name-3`… if a session with
 /// that name started after the picker opened.
-fn template_session_name(template: &str, taken: impl Fn(&str) -> bool) -> String {
-    let name = template_base_name(template);
+fn project_session_name(project: &str, taken: impl Fn(&str) -> bool) -> String {
+    let name = project_base_name(project);
     (1..).map(|i| if i == 1 { name.to_string() } else { format!("{name}-{i}") }).find(|n| !taken(n)).unwrap()
 }
 
@@ -4143,7 +4143,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{available_templates, landing_index, resolve_activity, template_session_name};
+    use super::{available_projects, landing_index, resolve_activity, project_session_name};
     use zellij::Activity;
 
     #[test]
@@ -4157,17 +4157,17 @@ mod tests {
     }
 
     #[test]
-    fn template_sessions_are_named_after_the_template() {
-        assert_eq!(template_session_name("dotfiles", |_| false), "dotfiles");
-        assert_eq!(template_session_name("dotfiles", |n| n == "dotfiles" || n == "dotfiles-2"), "dotfiles-3");
-        assert_eq!(template_session_name("my template", |_| false), "my-template");
-        assert_eq!(template_session_name("-x", |_| false), "x");
+    fn project_sessions_are_named_after_the_project() {
+        assert_eq!(project_session_name("dotfiles", |_| false), "dotfiles");
+        assert_eq!(project_session_name("dotfiles", |n| n == "dotfiles" || n == "dotfiles-2"), "dotfiles-3");
+        assert_eq!(project_session_name("my project", |_| false), "my-project");
+        assert_eq!(project_session_name("-x", |_| false), "x");
     }
 
     #[test]
-    fn running_sessions_hide_their_templates() {
-        let t = |name: &str| zellij::SessionTemplate { name: name.into(), path: name.into() };
-        let left = available_templates(vec![t("box"), t("dotfiles"), t("my notes")], |n| n == "box" || n == "my-notes");
+    fn running_sessions_hide_their_projects() {
+        let t = |name: &str| zellij::Project { name: name.into(), path: name.into() };
+        let left = available_projects(vec![t("box"), t("dotfiles"), t("my notes")], |n| n == "box" || n == "my-notes");
         assert_eq!(left, vec![t("dotfiles")]);
     }
 
