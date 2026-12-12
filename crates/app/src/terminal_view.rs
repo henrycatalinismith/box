@@ -399,6 +399,7 @@ pub fn terminal_element(
     bar_row: Option<usize>,
     frozen: Option<Arc<Snapshot>>,
     dim: f32,
+    link: Option<Vec<(usize, std::ops::Range<usize>)>>,
 ) -> impl IntoElement {
     canvas(
         move |bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
@@ -464,6 +465,15 @@ pub fn terminal_element(
                     for row in r.y..r.y + r.rows {
                         let y = region.cell_origin(origin, cw, lh, 0, row).y;
                         paint_row(&snap, row, r.x..r.x + r.cols, x, y, cw, lh, &fonts, window, cx);
+                    }
+                    for (row, cols) in link.iter().flatten() {
+                        if !(r.y..r.y + r.rows).contains(row) || !r.contains(cols.start, *row) {
+                            continue;
+                        }
+                        let at = region.cell_origin(origin, cw, lh, cols.start, *row);
+                        let fg = snap.cells[*row][cols.start].as_ref().map_or(CURSOR, |c| c.style.fg);
+                        let line = Bounds::new(point(at.x, at.y + lh - px(2.0)), size(cw * cols.len() as f32, px(1.0)));
+                        window.paint_quad(fill(line, color(fg)));
                     }
                     if region.dim > 0.0 {
                         window.paint_quad(fill(region.bounds(origin, cw, lh), gpui::Hsla::from(gpui::rgb(crate::config::theme().pane_dim_color)).opacity(region.dim)));

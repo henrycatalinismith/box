@@ -5,6 +5,7 @@ mod context_menu;
 mod env;
 mod fonts;
 mod keys;
+mod links;
 mod mouse;
 mod palette;
 mod terminal_view;
@@ -330,6 +331,9 @@ struct Workspace {
     term_geometry: Rc<Cell<Option<terminal_view::Geometry>>>,
     /// Button held down over the terminal, for drag reports.
     mouse_button: Option<mouse::Button>,
+    /// The URL under the mouse while Cmd is held, underlined and opened
+    /// on click.
+    hovered_link: Option<links::Link>,
     /// Text being composed by macOS text input (a dead key, the accent
     /// picker or an IME), shown at the cursor until it's committed.
     marked_text: Option<String>,
@@ -694,6 +698,7 @@ impl Workspace {
             title: None,
             term_geometry: Rc::new(Cell::new(None)),
             mouse_button: None,
+            hovered_link: None,
             marked_text: None,
             scroll_lines: 0.0,
             started: Instant::now(),
@@ -1453,6 +1458,33 @@ impl Workspace {
         let x = ((position.x - g.origin.x) / g.cell_width).floor().max(0.0) as usize;
         let y = ((position.y - g.origin.y - region.offset_y) / g.line_height).floor().max(0.0) as usize;
         Some((x.clamp(r.x, r.x + r.cols.max(1) - 1), y.clamp(r.y, r.y + r.rows.max(1) - 1)))
+    }
+
+    /// The URL at a window position in the active terminal, if any.
+    fn link_at(&self, position: Point<Pixels>) -> Option<links::Link> {
+        let g = self.term_geometry.get()?;
+        let term = self.active_terminal()?;
+        let (col, row) = self.cell_at(position)?;
+        let regions = self.pane_regions().unwrap_or_default();
+        let rect = match terminal_view::region_at(&regions, g.origin, g.cell_width, g.line_height, position) {
+            Some(r) if r.bounds(g.origin, g.cell_width, g.line_height).contains(&position) => r.rect,
+            Some(_) => return None,
+            None => terminal_view::CellRect { x: 0, y: 0, cols: g.cols, rows: g.rows },
+        };
+        let whole = Bounds::new(g.origin, gpui::size(g.cell_width * g.cols as f32, g.line_height * g.rows as f32));
+        if regions.is_empty() && !whole.contains(&position) {
+            return None;
+        }
+        links::link_at(&term.snapshot(), rect, col, row)
+    }
+
+    /// Track the URL under the mouse while Cmd is held.
+    fn update_hovered_link(&mut self, position: Point<Pixels>, modifiers: &Modifiers, cx: &mut Context<Self>) {
+        let link = if modifiers.platform && self.mouse_button.is_none() { self.link_at(position) } else { None };
+        if link != self.hovered_link {
+            self.hovered_link = link;
+            self.terminal_pane.update(cx, |_, cx| cx.notify());
+        }
     }
 
     /// Hold the current frame on screen until the layout change about to
@@ -2283,6 +2315,14 @@ impl Workspace {
     fn on_terminal_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
         let Some(button) = to_mouse_button(event.button) else { return };
+        if button == mouse::Button::Left
+            && event.modifiers.platform
+            && let Some(link) = self.link_at(event.position)
+        {
+            cx.stop_propagation();
+            open_url(link.url);
+            return;
+        }
         self.mouse_button = Some(button);
         self.send_mouse(mouse::Event::Press(button), event.position, &event.modifiers);
         cx.stop_propagation();
@@ -2305,7 +2345,8 @@ impl Workspace {
         }
     }
 
-    fn on_terminal_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_terminal_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.update_hovered_link(event.position, &event.modifiers, cx);
         let held = event.pressed_button.and_then(to_mouse_button).filter(|_| self.mouse_button.is_some());
         self.send_mouse(mouse::Event::Move(held), event.position, &event.modifiers);
     }
@@ -2789,6 +2830,7 @@ impl Workspace {
                 .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_terminal_mouse_up))
                 .on_mouse_move(cx.listener(Self::on_terminal_mouse_move))
                 .on_scroll_wheel(cx.listener(Self::on_terminal_scroll))
+                .when(self.hovered_link.is_some(), |d| d.cursor_pointer())
                 .relative()
                 .children(if regions.is_some() { self.render_pane_chrome(cx) } else { vec![] })
                 .child(terminal_view::terminal_element(
@@ -2801,6 +2843,7 @@ impl Workspace {
                     self.active_tab().and_then(|(_, tab)| tab.bottom_bar()).map(|p| p.pane_y),
                     self.frozen.as_ref().map(|f| f.snapshot.clone()),
                     self.overlay_dim(),
+                    self.hovered_link.as_ref().map(|l| l.spans.clone()),
                 ))
                 .child({
                     let (focus, entity) = (self.focus.clone(), cx.entity());
@@ -2969,6 +3012,13 @@ fn bell() {
     }
     // SAFETY: NSBeep takes no arguments and is safe to call on the main thread.
     unsafe { NSBeep() }
+}
+
+/// Open a URL in its default app, without waiting for `open`.
+fn open_url(url: String) {
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("/usr/bin/open").arg(&url).status();
+    });
 }
 
 fn to_mouse_button(button: MouseButton) -> Option<mouse::Button> {
@@ -3799,6 +3849,9 @@ impl Render for Workspace {
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, window, cx| {
+                this.update_hovered_link(window.mouse_position(), &e.modifiers, cx);
+            }))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.run_command(CommandId::Paste, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.toggle_settings(cx)))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
