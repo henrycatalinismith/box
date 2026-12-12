@@ -33,9 +33,9 @@ brew tap henrycatalinismith/box https://github.com/henrycatalinismith/box
 brew install --cask box
 ```
 
-Or [download Box.zip](https://github.com/henrycatalinismith/box/releases/latest/download/Box.zip), unzip it and move Box.app to Applications. You'll also need Zellij (`brew install zellij`).
-
 Homebrew installs Zellij for you. Box runs on Apple Silicon Macs with macOS 13 or later.
+
+Or [download Box.zip](https://github.com/henrycatalinismith/box/releases/latest/download/Box.zip), unzip it and move Box.app to Applications. You'll also need Zellij (`brew install zellij`).
 
 ## Building
 
