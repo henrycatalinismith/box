@@ -648,6 +648,14 @@ impl Workspace {
         })
         .detach();
 
+        // Switch between the light and dark themes with the system.
+        config::set_mode(appearance_mode(window.appearance()));
+        cx.observe_window_appearance(window, |_, window, cx| {
+            config::set_mode(appearance_mode(window.appearance()));
+            cx.notify();
+        })
+        .detach();
+
         // The sidebar shows workspace state, so it re-renders whenever the
         // workspace is notified. Terminal output notifies `terminal_pane`
         // instead, which redraws the window without that.
@@ -4083,10 +4091,18 @@ fn plugin_path() -> Option<std::path::PathBuf> {
     [bundled, built].into_iter().find(|p| p.exists())
 }
 
+fn appearance_mode(appearance: gpui::WindowAppearance) -> config::Mode {
+    match appearance {
+        gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight => config::Mode::Light,
+        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark => config::Mode::Dark,
+    }
+}
+
 fn main() {
     env::fix_launch_environment();
     config::load();
     Application::new().run(|cx: &mut App| {
+        config::set_mode(appearance_mode(cx.window_appearance()));
         install_menus(cx);
         if let Err(e) = fonts::register(SYMBOLS_FONT) {
             eprintln!("couldn't load the embedded symbols font: {e}");

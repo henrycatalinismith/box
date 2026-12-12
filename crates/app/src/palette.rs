@@ -5,7 +5,7 @@ use gpui::{AnyElement, Div, KeyDownEvent, MouseButton, SharedString, div, prelud
 use kdl::KdlValue;
 
 use crate::commands::{self, Command, CommandId};
-use crate::config::{self, Config, MAX_FONT_SIZE, MIN_FONT_SIZE};
+use crate::config::{self, Config, MAX_FONT_SIZE, MIN_FONT_SIZE, Mode};
 use crate::theme::THEMES;
 
 
@@ -37,17 +37,18 @@ pub struct Palette {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Setting {
-    Theme,
+    Theme(Mode),
     Font,
     FontSize,
 }
 
-const SETTINGS: [Setting; 3] = [Setting::Theme, Setting::Font, Setting::FontSize];
+const SETTINGS: [Setting; 4] = [Setting::Theme(Mode::Light), Setting::Theme(Mode::Dark), Setting::Font, Setting::FontSize];
 
 impl Setting {
     pub fn label(self) -> &'static str {
         match self {
-            Setting::Theme => "Theme",
+            Setting::Theme(Mode::Light) => "Light Theme",
+            Setting::Theme(Mode::Dark) => "Dark Theme",
             Setting::Font => "Font",
             Setting::FontSize => "Font Size",
         }
@@ -56,7 +57,7 @@ impl Setting {
     fn value(self) -> String {
         let config = config::get();
         match self {
-            Setting::Theme => config.theme.name.into(),
+            Setting::Theme(mode) => config.theme_for(mode).name.into(),
             Setting::Font => config.font_family.to_string(),
             Setting::FontSize => format!("{}", config.font_size),
         }
@@ -64,7 +65,7 @@ impl Setting {
 
     fn icon(self) -> &'static str {
         match self {
-            Setting::Theme => "\u{f03d8}",
+            Setting::Theme(_) => "\u{f03d8}",
             Setting::Font => "\u{f0284}",
             Setting::FontSize => "\u{f027f}",
         }
@@ -96,7 +97,7 @@ impl Menu {
 /// A value a settings picker can choose.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Choice {
-    Theme(&'static str),
+    Theme(Mode, &'static str),
     Font(SharedString),
     Size(f32),
 }
@@ -104,7 +105,7 @@ pub enum Choice {
 impl Choice {
     fn label(&self) -> String {
         match self {
-            Choice::Theme(name) => (*name).into(),
+            Choice::Theme(_, name) => (*name).into(),
             Choice::Font(name) => name.to_string(),
             Choice::Size(size) => format!("{size}"),
         }
@@ -113,7 +114,7 @@ impl Choice {
     fn current(setting: Setting) -> Choice {
         let config = config::get();
         match setting {
-            Setting::Theme => Choice::Theme(config.theme.name),
+            Setting::Theme(mode) => Choice::Theme(mode, config.theme_for(mode).name),
             Setting::Font => Choice::Font(config.font_family),
             Setting::FontSize => Choice::Size(config.font_size),
         }
@@ -122,7 +123,9 @@ impl Choice {
     /// Applies the choice to `config`, for previewing it.
     pub fn apply(&self, config: &mut Config) {
         match self {
-            Choice::Theme(name) => config.theme = crate::theme::by_name(name).unwrap_or(config.theme),
+            // Shown even when it's the other mode's theme, so it can be
+            // seen before it's picked.
+            Choice::Theme(_, name) => config.theme = crate::theme::by_name(name).unwrap_or(config.theme),
             Choice::Font(name) => config.font_family = name.clone(),
             Choice::Size(size) => config.font_size = size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
         }
@@ -131,7 +134,7 @@ impl Choice {
     /// Saves the choice to the config file.
     pub fn save(&self) -> Result<(), String> {
         match self {
-            Choice::Theme(name) => config::set("theme", KdlValue::String((*name).into())),
+            Choice::Theme(mode, name) => config::set(mode.key(), KdlValue::String((*name).into())),
             Choice::Font(name) => config::set("font-family", KdlValue::String(name.to_string())),
             Choice::Size(size) => {
                 let value = if size.fract() == 0.0 { KdlValue::Integer(*size as i128) } else { KdlValue::Float(*size as f64) };
@@ -274,7 +277,7 @@ impl Palette {
     fn choices(&self) -> Vec<Choice> {
         let q = self.query.to_lowercase();
         let all: Vec<Choice> = match self.menu {
-            Some(Menu::Picker(Setting::Theme)) => THEMES.iter().map(|t| Choice::Theme(t.name)).collect(),
+            Some(Menu::Picker(Setting::Theme(mode))) => THEMES.iter().map(|t| Choice::Theme(mode, t.name)).collect(),
             Some(Menu::Picker(Setting::Font)) => self.fonts.iter().cloned().map(Choice::Font).collect(),
             Some(Menu::Picker(Setting::FontSize)) => {
                 let mut sizes: Vec<f32> = (MIN_FONT_SIZE as u32..=MAX_FONT_SIZE as u32).map(|s| s as f32).collect();
@@ -460,7 +463,7 @@ pub fn render(
                 (_, Some(c)) => c.target.question(),
                 _ if palette.templates.is_some() => "New session".to_string(),
                 _ if palette.menu == Some(Menu::Settings) => "Search settings".to_string(),
-                _ if palette.menu == Some(Menu::Picker(Setting::Theme)) => "Search themes".to_string(),
+                _ if matches!(palette.menu, Some(Menu::Picker(Setting::Theme(_)))) => "Search themes".to_string(),
                 _ if palette.menu == Some(Menu::Picker(Setting::Font)) => "Search fonts".to_string(),
                 _ if palette.menu == Some(Menu::Picker(Setting::FontSize)) => "Font size".to_string(),
                 _ => "Search commands".to_string(),
@@ -542,7 +545,13 @@ pub fn render(
                 row.child(highlighted(&template.name, substring_range(&palette.query, &template.name).into_iter().collect(), accent))
             }
             Item::Setting(setting) => row
-                .child(highlighted(setting.label(), substring_range(&palette.query, setting.label()).into_iter().collect(), accent))
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(highlighted(setting.label(), substring_range(&palette.query, setting.label()).into_iter().collect(), accent))
+                        .when(*setting == Setting::Theme(config::mode()), |d| d.child(div().text_color(muted).child("(active)"))),
+                )
                 .child(div().text_xs().text_color(muted).child(format!("{}  ›", setting.value()))),
             Item::Choice(choice) => {
                 let label = choice.label();
