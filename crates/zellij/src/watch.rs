@@ -24,14 +24,20 @@ static WATCHING: OnceLock<bool> = OnceLock::new();
 static LAST: Mutex<Option<(Vec<String>, Instant)>> = Mutex::new(None);
 
 /// The running sessions' names from the last listing, if nothing has
-/// changed since. None means they need listing again.
-pub(crate) fn cached_names() -> Option<Vec<String>> {
-    if !*WATCHING.get_or_init(start) || DIRTY.load(Ordering::Acquire) {
-        return None;
+/// changed since. Otherwise why they need listing again.
+pub(crate) fn cached_names() -> Result<Vec<String>, &'static str> {
+    if !*WATCHING.get_or_init(start) {
+        return Err("unwatched");
+    }
+    if DIRTY.load(Ordering::Acquire) {
+        return Err("changed");
     }
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let (names, at) = last.as_ref()?;
-    (at.elapsed() < LIST_AT_LEAST_EVERY).then(|| names.clone())
+    let Some((names, at)) = last.as_ref() else { return Err("first") };
+    if at.elapsed() >= LIST_AT_LEAST_EVERY {
+        return Err("safety-net");
+    }
+    Ok(names.clone())
 }
 
 /// Record a fresh listing. Call before reading the sessions, so a change
@@ -49,6 +55,12 @@ pub(crate) fn listed(names: &[String]) {
 /// directory set with ZELLIJ_SOCKET_DIR (which also changes the index's
 /// name), or a zellij that keeps them somewhere unexpected.
 fn start() -> bool {
+    let watching = start_watching();
+    crate::debug::watching(watching);
+    watching
+}
+
+fn start_watching() -> bool {
     if std::env::var_os("ZELLIJ_SOCKET_DIR").is_some() {
         return false;
     }
@@ -93,6 +105,7 @@ fn watch(paths: &[PathBuf]) {
             continue;
         }
         DIRTY.store(true, Ordering::Release);
+        crate::debug::watch_change();
         if event.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE) != 0 {
             let gone = event.ident as i32;
             if let Some(fd) = fds.iter_mut().find(|fd| **fd == Some(gone)) {

@@ -144,6 +144,7 @@ pub(crate) fn tabs(session: &str) -> Option<Vec<Tab>> {
 /// Close the pipes of sessions not in `names`, e.g. ones that were
 /// killed or renamed.
 pub(crate) fn retain(names: &[String]) {
+    crate::debug::pipes_retain(names);
     let mut subs = SUBSCRIPTIONS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(subs) = subs.as_mut() else { return };
     subs.retain(|name, sub| {
@@ -156,6 +157,14 @@ pub(crate) fn retain(names: &[String]) {
     });
 }
 
+/// Sessions seen running the plugin, for diagnostics.
+pub(crate) fn loaded() -> Vec<String> {
+    let mut names: Vec<String> =
+        LOADED.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().cloned().collect();
+    names.sort();
+    names
+}
+
 fn subscribe(session: &str, url: String) -> Subscription {
     let sub = Subscription {
         child: Arc::new(Mutex::new(None)),
@@ -164,6 +173,7 @@ fn subscribe(session: &str, url: String) -> Subscription {
     };
     let (child_slot, tabs, closed) = (sub.child.clone(), sub.tabs.clone(), sub.closed.clone());
     let session = session.to_string();
+    crate::debug::pipe_opening(&session);
     std::thread::spawn(move || {
         use std::os::unix::process::CommandExt;
         let (mut cmd, name) = zellij_for(&session);
@@ -177,26 +187,40 @@ fn subscribe(session: &str, url: String) -> Subscription {
             .stderr(Stdio::null())
             .process_group(0)
             .spawn();
-        if let Ok(mut child) = spawned {
-            let stdout = child.stdout.take();
-            *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-            for line in stdout.map(std::io::BufReader::new).into_iter().flat_map(|r| r.lines()) {
-                let Ok(line) = line else { break };
-                let Ok(update) = serde_json::from_str::<Update>(&line) else { continue };
-                if update.tabs.is_empty() {
-                    continue;
+        let mut because = "the pipe ended".to_string();
+        match spawned {
+            Ok(mut child) => {
+                let stdout = child.stdout.take();
+                *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+                for line in stdout.map(std::io::BufReader::new).into_iter().flat_map(|r| r.lines()) {
+                    let Ok(line) = line else { break };
+                    let Ok(update) = serde_json::from_str::<Update>(&line) else {
+                        crate::debug::count("pipe.bad-update");
+                        continue;
+                    };
+                    if update.tabs.is_empty() {
+                        continue;
+                    }
+                    crate::debug::pipe_update(&session);
+                    let new = assemble(update.tabs, update.panes, &update.clients);
+                    *tabs.lock().unwrap_or_else(|e| e.into_inner()) = Some(new);
+                    if let Some(on_change) = ON_CHANGE.get() {
+                        on_change();
+                    }
                 }
-                let new = assemble(update.tabs, update.panes, &update.clients);
-                *tabs.lock().unwrap_or_else(|e| e.into_inner()) = Some(new);
-                if let Some(on_change) = ON_CHANGE.get() {
-                    on_change();
+                match child_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    Some(mut child) => {
+                        let _ = child.kill();
+                        if let Ok(status) = child.wait() {
+                            because = format!("the pipe ended ({status})");
+                        }
+                    }
+                    None => because = "closed by Box".into(),
                 }
             }
-            if let Some(mut child) = child_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+            Err(e) => because = format!("couldn't start: {e}"),
         }
+        crate::debug::pipe_closed(&session, &because);
         *tabs.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *closed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     });

@@ -520,6 +520,7 @@ impl Workspace {
             eprintln!("box: push updates unavailable: {e:#}");
         }
         zellij::reap_orphans();
+        zellij::debug::start();
         cx.on_app_quit(|_, _| {
             zellij::events::close_all();
             zellij::kill_remote_sessions();
@@ -749,6 +750,7 @@ impl Workspace {
         if let Some(took) = listing.took {
             self.slow_listings = if took >= SLOW_LISTING { (self.slow_listings.0 + 1, took) } else { (0, took) };
         }
+        self.publish_debug();
     }
 
     /// Whether a session's server has stopped answering.
@@ -774,9 +776,55 @@ impl Workspace {
     /// Apply a session list fetched after edit number `started`. A list
     /// fetched before a later edit is dropped, since it would undo it.
     fn apply_sessions(&mut self, result: anyhow::Result<Vec<Session>>, started: u64, cx: &mut Context<Self>) {
-        if started != self.edits || self.frozen.is_some() || self.tab_switches > 0 {
+        let dropped = if started != self.edits {
+            Some("list.dropped.stale")
+        } else if self.frozen.is_some() {
+            Some("list.dropped.frozen")
+        } else if self.tab_switches > 0 {
+            Some("list.dropped.tab-switch")
+        } else {
+            None
+        };
+        if let Some(why) = dropped {
+            zellij::debug::count(why);
             return;
         }
+        self.apply_sessions_now(result, cx);
+        self.publish_debug();
+    }
+
+    /// Give the diagnostics (see `zellij::debug`) what only the app knows.
+    fn publish_debug(&self) {
+        let now = Instant::now();
+        let mut sessions: Vec<zellij::debug::AppSession> = self
+            .sessions
+            .iter()
+            .map(|s| zellij::debug::AppSession {
+                name: s.name.clone(),
+                tabs: s.tabs.len(),
+                panes: s.tabs.iter().map(|t| t.panes.len()).sum(),
+                pending: self.pending_sessions.contains(&s.name),
+                stale: s.stale,
+                failed_reads: self.failed_reads.get(&s.name).copied().unwrap_or(0),
+                stuck: self.is_stuck(&s.name),
+                last_read_secs_ago: self.last_read.get(&s.name).map(|t| now.duration_since(*t).as_secs_f64()),
+            })
+            .collect();
+        sessions.sort_by(|a, b| a.name.cmp(&b.name));
+        zellij::debug::set_app(zellij::debug::AppState {
+            active: self.active.clone(),
+            window_active: self.window_active,
+            edits: self.edits,
+            tab_switches_in_flight: self.tab_switches,
+            frozen: self.frozen.is_some(),
+            poll_error: self.poll_error.clone(),
+            error: self.error.clone(),
+            slow_zellij_note: self.slow_zellij_note(),
+            sessions,
+        });
+    }
+
+    fn apply_sessions_now(&mut self, result: anyhow::Result<Vec<Session>>, cx: &mut Context<Self>) {
         match result {
             Ok(mut sessions) => {
                 self.poll_error = None;
@@ -1802,6 +1850,7 @@ impl Workspace {
         // session just before can't put the old tab back.
         self.edits += 1;
         self.tab_switches += 1;
+        zellij::debug::count("tab-switch");
         if let Some(s) = self.sessions.iter_mut().find(|s| s.name == session) {
             for tab in &mut s.tabs {
                 tab.active = tab.id == tab_id;

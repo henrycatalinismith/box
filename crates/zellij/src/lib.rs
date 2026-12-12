@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+pub mod debug;
 pub mod events;
 mod remote;
 mod watch;
@@ -522,11 +523,35 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Run zellij, killing it if it hasn't finished within `timeout`.
+/// Run zellij, killing it if it hasn't finished within `timeout`. Every
+/// call is recorded by `debug`.
 fn output(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output> {
+    let call = debug::begin(cmd);
+    let fault = debug::fault(&call);
+    let fault_note = fault.map(|f| f.map_or("hang".to_string(), |d| format!("delayed {}ms", d.as_millis())));
+    let result = output_inner(cmd, timeout, fault);
+    let (outcome, detail) = match &result {
+        Ok(out) if out.status.success() => (debug::Outcome::Ok, None),
+        Ok(out) => (debug::Outcome::Failed, Some(String::from_utf8_lossy(&out.stderr).trim().to_string())),
+        Err(e) if e.to_string().contains("didn't respond within") => (debug::Outcome::TimedOut, Some(format!("{e:#}"))),
+        Err(e) => (debug::Outcome::SpawnFailed, Some(format!("{e:#}"))),
+    };
+    debug::finish(call, outcome, detail, fault_note);
+    result
+}
+
+fn output_inner(cmd: &mut Command, timeout: Duration, fault: Option<Option<Duration>>) -> Result<std::process::Output> {
     use std::os::unix::process::CommandExt;
     let (mut cmd, remote) = resolve(cmd);
     let timeout = if remote { timeout.max(REMOTE_TIMEOUT) } else { timeout };
+    match fault {
+        Some(Some(delay)) if delay < timeout => std::thread::sleep(delay),
+        Some(_) => {
+            std::thread::sleep(timeout);
+            bail!("zellij didn't respond within {}s", timeout.as_secs());
+        }
+        None => {}
+    }
     // `resolve` doesn't carry stdio over, and nothing run here reads
     // stdin; ssh would otherwise hold on to Box's.
     cmd.stdin(Stdio::null());
@@ -582,10 +607,14 @@ fn session_lines(timeout: Duration) -> Result<String> {
 }
 
 fn session_lines_on(host: Option<&str>, timeout: Duration) -> Result<String> {
+    let start = Instant::now();
     let out = output(zellij_on(host).args(["list-sessions", "--no-formatting"]), timeout)?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.status.success() && !stdout.trim().is_empty() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    if host.is_none() {
+        debug::note_listing(&stdout, start.elapsed());
     }
     Ok(stdout)
 }
@@ -608,6 +637,11 @@ pub struct Listing {
 /// processes talking to it, so this keeps a poll's cost down when there
 /// are many sessions.
 pub fn list_sessions_where(read: impl Fn(&str) -> bool + Sync) -> Result<Listing> {
+    debug::count("listing.requested");
+    list_fresh(read)
+}
+
+fn list_fresh(read: impl Fn(&str) -> bool + Sync) -> Result<Listing> {
     let (names, took) = list_names()?;
     Ok(read_sessions(names, Some(took), read))
 }
@@ -617,11 +651,15 @@ pub fn list_sessions_where(read: impl Fn(&str) -> bool + Sync) -> Result<Listing
 /// renamed since, instead of running `zellij list-sessions` again.
 pub fn poll_sessions_where(read: impl Fn(&str) -> bool + Sync) -> Result<Listing> {
     match watch::cached_names() {
-        Some(mut names) => {
+        Ok(mut names) => {
+            debug::count("listing.cached");
             names.extend(remote_names(false));
             Ok(read_sessions(names, None, read))
         }
-        None => list_sessions_where(read),
+        Err(why) => {
+            debug::count(&format!("listing.{why}"));
+            list_fresh(read)
+        }
     }
 }
 
