@@ -4,6 +4,10 @@
 # Usage: scripts/bundle.sh [--install]
 #   --install  also copy the bundle to ~/Applications, restarting Box if
 #              it's running
+#
+# Environment:
+#   BOX_VERSION    bundle version (defaults to the app crate's version)
+#   SIGN_IDENTITY  codesign identity (defaults to an ad-hoc signature)
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -13,7 +17,9 @@ cargo build --release -p box
 (cd plugin && PATH="$(dirname "$(rustup which rustc)"):$PATH" cargo build --release --target wasm32-wasip1)
 
 app=target/release/Box.app
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -n 1)
+version=${BOX_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -n 1)}
+# CFBundleShortVersionString allows at most three components.
+short_version=$(echo "$version" | cut -d. -f1-3)
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -39,7 +45,7 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>$version</string>
+    <string>$short_version</string>
     <key>CFBundleVersion</key>
     <string>$version</string>
     <key>LSMinimumSystemVersion</key>
@@ -52,8 +58,12 @@ cat > "$app/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Ad-hoc signature so Gatekeeper treats it as a coherent bundle locally.
-codesign --force --sign - "$app" >/dev/null 2>&1 || true
+if [ -n "${SIGN_IDENTITY:-}" ]; then
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$app"
+else
+    # Ad-hoc signature so Gatekeeper treats it as a coherent bundle locally.
+    codesign --force --sign - "$app" >/dev/null 2>&1 || true
+fi
 
 echo "Built $app"
 
