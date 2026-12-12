@@ -1,4 +1,4 @@
-//! Finds URLs in the terminal grid for Cmd-click.
+//! Finds URLs and file paths in the terminal grid for Cmd-click.
 //!
 //! zellij positions every character itself, so the grid has no record of
 //! which lines were soft-wrapped. A URL is taken to continue onto the next
@@ -17,9 +17,17 @@ const MAX_ROWS: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
-    pub url: String,
-    /// The grid cells the URL covers: a row and its columns, per row.
+    pub target: Target,
+    /// The grid cells the link covers: a row and its columns, per row.
     pub spans: Vec<(usize, Range<usize>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Url(String),
+    /// Text that may be a file path, not yet checked to exist, and the
+    /// line number written after it, as in `src/main.rs:12:5`.
+    Path { path: String, line: Option<u32> },
 }
 
 fn is_url_char(c: char) -> bool {
@@ -30,7 +38,8 @@ fn is_url_char(c: char) -> bool {
     }
 }
 
-/// The URL under the cell (`col`, `row`) of the pane `rect`, if any.
+/// The URL under the cell (`col`, `row`) of the pane `rect`, or else the
+/// word there as a possible file path.
 pub fn link_at(snap: &Snapshot, rect: CellRect, col: usize, row: usize) -> Option<Link> {
     let left = rect.x;
     let right = (rect.x + rect.cols).min(snap.cols);
@@ -81,21 +90,57 @@ pub fn link_at(snap: &Snapshot, rect: CellRect, col: usize, row: usize) -> Optio
 
     // The last scheme starting at or before the click.
     let scheme_at = |i: usize| SCHEMES.iter().find(|s| chars[i..].iter().take(s.len()).copied().eq(s.chars()));
-    let start = (0..=clicked).rev().find(|&i| scheme_at(i).is_some())?;
-    let scheme = scheme_at(start)?;
-    let end = start + trimmed_len(&chars[start..]);
-    if end <= start + scheme.len() || clicked >= end {
-        return None;
-    }
+    let url = (0..=clicked).rev().find(|&i| scheme_at(i).is_some()).and_then(|start| {
+        let end = start + trimmed_len(&chars[start..]);
+        (end > start + scheme_at(start)?.len() && clicked < end).then_some(start..end)
+    });
+    let (range, target) = match url {
+        Some(range) => {
+            let url = chars[range.clone()].iter().collect();
+            (range, Target::Url(url))
+        }
+        None => {
+            let start = chars.iter().take_while(|c| matches!(c, '(' | '[' | '<')).count();
+            let end = start + trimmed_len(&chars[start..]);
+            if clicked < start || clicked >= end {
+                return None;
+            }
+            let (path, line) = split_line(&chars[start..end].iter().collect::<String>());
+            if path.is_empty() || path.contains("://") {
+                return None;
+            }
+            (start..end, Target::Path { path, line })
+        }
+    };
 
     let mut spans: Vec<(usize, Range<usize>)> = Vec::new();
-    for &(r, c, _) in &cells[start..end] {
+    for &(r, c, _) in &cells[range] {
         match spans.last_mut() {
             Some((last, cols)) if *last == r && cols.end == c => cols.end = c + 1,
             _ => spans.push((r, c..c + 1)),
         }
     }
-    Some(Link { url: chars[start..end].iter().collect(), spans })
+    Some(Link { target, spans })
+}
+
+/// Splits a line number off the end of a path: `a.rs:12`, `a.rs:12:5` or
+/// `a.rs(12,5)`. A column is dropped, since editors disagree on how to
+/// take one.
+fn split_line(text: &str) -> (String, Option<u32>) {
+    let number = |s: &str| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten();
+    if let Some(inner) = text.strip_suffix(')')
+        && let Some((path, nums)) = inner.rsplit_once('(')
+        && let Some(line) = number(nums.split(',').next().unwrap_or_default())
+    {
+        return (path.to_string(), Some(line));
+    }
+    let mut parts: Vec<&str> = text.rsplitn(3, ':').collect();
+    parts.reverse();
+    match parts.as_slice() {
+        [path, line, col] if number(line).is_some() && number(col).is_some() => (path.to_string(), number(line)),
+        [rest @ .., line] if number(line).is_some() => (rest.join(":"), number(line)),
+        _ => (text.to_string(), None),
+    }
 }
 
 /// The length of `url` without trailing punctuation that is more likely
@@ -148,7 +193,29 @@ mod tests {
     }
 
     fn url(s: &Snapshot, rect: CellRect, col: usize, row: usize) -> Option<String> {
-        link_at(s, rect, col, row).map(|l| l.url)
+        link_at(s, rect, col, row).and_then(|l| match l.target {
+            Target::Url(url) => Some(url),
+            Target::Path { .. } => None,
+        })
+    }
+
+    fn path(s: &Snapshot, col: usize) -> Option<(String, Option<u32>)> {
+        link_at(s, whole(s), col, 0).and_then(|l| match l.target {
+            Target::Path { path, line } => Some((path, line)),
+            Target::Url(_) => None,
+        })
+    }
+
+    #[test]
+    fn finds_paths_and_their_line_numbers() {
+        let s = grid(&["at src/main.rs:12:5, (lib.rs:3) and x.rs(7,2)."]);
+        assert_eq!(path(&s, 5), Some(("src/main.rs".into(), Some(12))));
+        assert_eq!(path(&s, 23), Some(("lib.rs".into(), Some(3))));
+        assert_eq!(path(&s, 38), Some(("x.rs".into(), Some(7))));
+        assert_eq!(path(&s, 1), Some(("at".into(), None)));
+        assert_eq!(path(&s, 2), None);
+        let s = grid(&["https://example.com"]);
+        assert_eq!(path(&s, 3), None);
     }
 
     #[test]
@@ -173,7 +240,7 @@ mod tests {
     fn follows_a_url_across_wrapped_rows() {
         let s = grid(&["go https://exa", "mple.com/a/b/c", "/d done"]);
         let link = link_at(&s, whole(&s), 5, 0).unwrap();
-        assert_eq!(link.url, "https://example.com/a/b/c/d");
+        assert_eq!(link.target, Target::Url("https://example.com/a/b/c/d".into()));
         assert_eq!(link.spans, vec![(0, 3..14), (1, 0..14), (2, 0..2)]);
         assert_eq!(url(&s, whole(&s), 4, 1).as_deref(), Some("https://example.com/a/b/c/d"));
         assert_eq!(url(&s, whole(&s), 1, 2).as_deref(), Some("https://example.com/a/b/c/d"));

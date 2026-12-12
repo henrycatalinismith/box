@@ -1475,10 +1475,45 @@ impl Workspace {
         if regions.is_empty() && !whole.contains(&position) {
             return None;
         }
-        links::link_at(&term.snapshot(), rect, col, row)
+        let mut link = links::link_at(&term.snapshot(), rect, col, row)?;
+        if let links::Target::Path { path, line } = &link.target {
+            let (_, tab) = self.active_tab()?;
+            let pane = tab
+                .panes
+                .iter()
+                .find(|p| !p.is_plugin && p.pane_content_x == rect.x && p.pane_content_y == rect.y)
+                .or_else(|| tab.focused_pane())?;
+            let path = existing_file_in(pane.pane_cwd.as_deref()?, path)?;
+            link.target = links::Target::Path { path, line: *line };
+        }
+        Some(link)
     }
 
-    /// Track the URL under the mouse while Cmd is held.
+    /// Open a file in $EDITOR in a new tab, at a line if one's given.
+    fn open_in_editor(&mut self, path: String, line: Option<u32>, cx: &mut Context<Self>) {
+        let Some((session, _)) = self.active_tab() else { return };
+        let session = session.to_string();
+        let cwd = self.focused_cwd(&session);
+        cx.spawn(async move |this, cx| {
+            let editor = cx.background_executor().spawn(async { env::editor() }).await;
+            let _ = this.update(cx, |this, cx| {
+                let mut args = vec!["new-tab".to_string(), "--close-on-exit".into()];
+                if let Some(cwd) = cwd {
+                    args.extend(["--cwd".into(), cwd]);
+                }
+                // sh splits $EDITOR into words, so "code -w" works too.
+                args.extend(["--".into(), "/bin/sh".into(), "-c".into(), format!("exec {editor} \"$@\""), "sh".into()]);
+                if let Some(line) = line {
+                    args.push(format!("+{line}"));
+                }
+                args.push(path);
+                this.run_action(&session, args, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Track the link under the mouse while Cmd is held.
     fn update_hovered_link(&mut self, position: Point<Pixels>, modifiers: &Modifiers, cx: &mut Context<Self>) {
         let link = if modifiers.platform && self.mouse_button.is_none() { self.link_at(position) } else { None };
         if link != self.hovered_link {
@@ -2326,7 +2361,10 @@ impl Workspace {
             && let Some(link) = self.link_at(event.position)
         {
             cx.stop_propagation();
-            open_url(link.url);
+            match link.target {
+                links::Target::Url(url) => open_url(url),
+                links::Target::Path { path, line } => self.open_in_editor(path, line, cx),
+            }
             return;
         }
         self.mouse_button = Some(button);
@@ -3017,6 +3055,13 @@ fn bell() {
     }
     // SAFETY: NSBeep takes no arguments and is safe to call on the main thread.
     unsafe { NSBeep() }
+}
+
+/// `path` resolved against `cwd`, if it names a file inside `cwd`.
+fn existing_file_in(cwd: &str, path: &str) -> Option<String> {
+    let cwd = std::fs::canonicalize(cwd).ok()?;
+    let file = std::fs::canonicalize(cwd.join(path)).ok()?;
+    (file.starts_with(&cwd) && file.is_file()).then(|| file.to_string_lossy().into_owned())
 }
 
 /// Open a URL in its default app, without waiting for `open`.

@@ -85,6 +85,26 @@ fn has_program(path: &std::ffi::OsStr, program: &str) -> bool {
     env::split_paths(path).any(|dir| dir.join(program).is_file())
 }
 
+/// The user's $EDITOR, as their interactive shell sets it, since apps
+/// launched from Finder don't get it. Falls back to vi. Looked up once.
+pub fn editor() -> String {
+    static EDITOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    EDITOR
+        .get_or_init(|| {
+            let from_env = env::var("VISUAL").or_else(|_| env::var("EDITOR")).ok().filter(|e| !e.trim().is_empty());
+            from_env
+                .or_else(|| {
+                    let shell = env::var("SHELL").ok().filter(|s| Path::new(s).is_file()).unwrap_or("/bin/zsh".into());
+                    let script = format!("printf '{MARKER}%s{MARKER}' \"${{VISUAL:-$EDITOR}}\"");
+                    let out =
+                        run_with_timeout(Command::new(&shell).args(["-l", "-i", "-c"]).arg(&script), Duration::from_secs(3))?;
+                    between_markers(&out).map(str::to_string)
+                })
+                .unwrap_or_else(|| "vi".into())
+        })
+        .clone()
+}
+
 /// Printed around PATH so anything else the shell's startup files print
 /// can be ignored.
 const MARKER: &str = "__BOX_PATH__";
