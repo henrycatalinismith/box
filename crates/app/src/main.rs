@@ -320,6 +320,10 @@ struct Workspace {
     /// Agent tabs that worked and haven't been looked at since, so going
     /// idle counts as done rather than just idle.
     worked: HashSet<(String, u64)>,
+    /// Agent pane titles of tabs as they were while last working. Agents
+    /// that only report idle count as done once they stop, until a title
+    /// change shows they started a new thread.
+    worked_titles: HashMap<(String, u64), Vec<String>>,
     /// Window title set by the program in the visible terminal.
     title: Option<String>,
     /// Where the terminal grid was last painted.
@@ -683,6 +687,7 @@ impl Workspace {
             context_menu: None,
             seen: HashSet::new(),
             worked: HashSet::new(),
+            worked_titles: HashMap::new(),
             title: None,
             term_geometry: Rc::new(Cell::new(None)),
             mouse_button: None,
@@ -849,28 +854,39 @@ impl Workspace {
         tab.focused_pane()?.pane_cwd.clone()
     }
 
+    /// The tab's activity, counting an idle agent as done only if it
+    /// worked in its current thread.
+    fn tab_activity(&self, session: &str, tab: &zellij::Tab) -> Option<zellij::Activity> {
+        resolve_activity(tab.activity()?, self.worked_titles.get(&(session.to_string(), tab.id)), &tab.agent_titles())
+    }
+
     /// Forget tabs that went back to working or disappeared, and mark the
     /// tab on screen as seen.
     fn update_seen(&mut self) {
-        let finished = |t: &zellij::Tab| {
-            matches!(t.activity(), Some(zellij::Activity::Done | zellij::Activity::Blocked))
-        };
         let sessions = &self.sessions;
-        self.seen.retain(|(name, id)| {
-            sessions.iter().filter(|s| &s.name == name).flat_map(|s| &s.tabs).any(|t| t.id == *id && finished(t))
-        });
-        self.worked.retain(|(name, id)| {
-            sessions.iter().filter(|s| &s.name == name).flat_map(|s| &s.tabs).any(|t| t.id == *id)
-        });
+        let exists = |name: &str, id: u64| sessions.iter().filter(|s| s.name == name).flat_map(|s| &s.tabs).any(|t| t.id == id);
+        self.worked_titles.retain(|(name, id), _| exists(name, *id));
+        self.worked.retain(|(name, id)| exists(name, *id));
         for s in sessions {
             for t in &s.tabs {
                 if t.activity() == Some(zellij::Activity::Working) {
                     self.worked.insert((s.name.clone(), t.id));
+                    let titles = t.agent_titles().into_iter().map(str::to_string).collect();
+                    self.worked_titles.insert((s.name.clone(), t.id), titles);
                 }
             }
         }
+        let finished = |this: &Self, s: &str, t: &zellij::Tab| {
+            matches!(this.tab_activity(s, t), Some(zellij::Activity::Done | zellij::Activity::Blocked))
+        };
+        let seen: HashSet<_> = self
+            .sessions
+            .iter()
+            .flat_map(|s| s.tabs.iter().filter(|t| finished(self, &s.name, t)).map(|t| (s.name.clone(), t.id)))
+            .collect();
+        self.seen.retain(|key| seen.contains(key));
         if let Some((session, tab)) = self.active_tab()
-            && finished(tab)
+            && finished(self, session, tab)
         {
             let key = (session.to_string(), tab.id);
             self.worked.remove(&key);
@@ -2023,11 +2039,11 @@ impl Workspace {
             .filter(|s| s.name == session)
             .flat_map(|s| &s.tabs)
             .filter_map(|t| {
-                let reason = match t.activity() {
+                let reason = match self.tab_activity(session, t) {
                     Some(zellij::Activity::Working) => Some(Reason::Working),
                     _ if self.seen.contains(&(session.to_string(), t.id)) => None,
                     Some(zellij::Activity::Done | zellij::Activity::Blocked) => Some(Reason::Unseen),
-                    None => None,
+                    Some(zellij::Activity::Idle) | None => None,
                 };
                 let reason = reason.or_else(|| {
                     if t.is_suspended() {
@@ -2357,7 +2373,7 @@ impl Workspace {
         let status: Option<(&'static str, u32)> = if busy {
             Some((SPINNER[self.spinner_frame % SPINNER.len()], theme.accent))
         } else {
-            match tab.activity() {
+            match self.tab_activity(&session.name, tab) {
                 Some(zellij::Activity::Blocked) => Some(match tab.alert() {
                     Some(zellij::Alert::Failed) => (FAILED_ICON, theme.error),
                     Some(zellij::Alert::Permission) => (PERMISSION_ICON, theme.error),
@@ -2670,8 +2686,15 @@ impl Workspace {
 
     fn render_activity_list(&self, cx: &mut Context<Self>) -> gpui::Div {
         let mut list = div().flex().flex_col().gap_0p5().p_2();
-        let mut tabs: Vec<_> =
-            self.sessions.iter().flat_map(|s| s.tabs.iter().filter_map(move |t| Some((t.activity()?, s, t)))).collect();
+        let mut tabs: Vec<_> = self
+            .sessions
+            .iter()
+            .flat_map(|s| {
+                s.tabs.iter().filter_map(move |t| {
+                    Some((self.tab_activity(&s.name, t).filter(|a| *a != zellij::Activity::Idle)?, s, t))
+                })
+            })
+            .collect();
         tabs.sort_by_key(|(a, _, _)| *a);
         if tabs.is_empty() {
             return list.child(
@@ -2690,6 +2713,7 @@ impl Workspace {
                     zellij::Activity::Blocked => "Blocked",
                     zellij::Activity::Working => "Working",
                     zellij::Activity::Done => "Done",
+                    zellij::Activity::Idle => "Idle",
                 };
                 list = list.child(
                     div()
@@ -2799,8 +2823,10 @@ impl Workspace {
         // Top padding moves the centre of the rest of the header down to the
         // traffic lights' centre.
         let traffic_lights_centre = SIDEBAR_TOGGLE_Y + SIDEBAR_TOGGLE_SIZE / 2.0;
-        let has_new_activity = self.sessions.iter().flat_map(|s| &s.tabs).any(|t| {
-            matches!(t.activity(), Some(zellij::Activity::Blocked | zellij::Activity::Done))
+        let has_new_activity = self.sessions.iter().any(|s| {
+            s.tabs.iter().any(|t| {
+                matches!(self.tab_activity(&s.name, t), Some(zellij::Activity::Blocked | zellij::Activity::Done))
+            })
         });
         let eye_icon = if has_new_activity { EYE_PLUS_ICON } else { EYE_ICON };
         let header = div()
@@ -2940,6 +2966,22 @@ fn to_mouse_button(button: MouseButton) -> Option<mouse::Button> {
 }
 
 /// The cwd of a tab whose focused pane is running lazygit.
+/// Programs that report `done` are trusted. Ones that only report idle,
+/// such as OpenCode, count as done if they worked under the same agent
+/// pane titles, which change when the agent starts a new thread.
+fn resolve_activity(
+    activity: zellij::Activity,
+    worked_titles: Option<&Vec<String>>,
+    titles: &[&str],
+) -> Option<zellij::Activity> {
+    match activity {
+        zellij::Activity::Idle => worked_titles
+            .filter(|w| w.iter().map(String::as_str).eq(titles.iter().copied()))
+            .map(|_| zellij::Activity::Done),
+        a => Some(a),
+    }
+}
+
 fn lazygit_dir(tab: &zellij::Tab) -> Option<&str> {
     let pane = tab.focused_pane()?;
     let program = procinfo::program(pane.pane_command.as_deref()?)?;
@@ -3967,7 +4009,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{available_templates, landing_index, template_session_name};
+    use super::{available_templates, landing_index, resolve_activity, template_session_name};
+    use zellij::Activity;
+
+    #[test]
+    fn idle_agents_are_done_only_after_working_in_the_same_thread() {
+        let worked = vec!["OC | Fix the build".to_string()];
+        assert_eq!(resolve_activity(Activity::Idle, None, &["OpenCode"]), None);
+        assert_eq!(resolve_activity(Activity::Idle, Some(&worked), &["OC | Fix the build"]), Some(Activity::Done));
+        assert_eq!(resolve_activity(Activity::Idle, Some(&worked), &["OpenCode"]), None);
+        assert_eq!(resolve_activity(Activity::Done, None, &["x"]), Some(Activity::Done));
+        assert_eq!(resolve_activity(Activity::Working, None, &["x"]), Some(Activity::Working));
+    }
 
     #[test]
     fn template_sessions_are_named_after_the_template() {

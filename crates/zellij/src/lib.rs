@@ -118,6 +118,10 @@ pub enum Activity {
     Blocked,
     Working,
     Done,
+    /// At rest without having reported `done`. Programs that never report
+    /// `done` (e.g. OpenCode) go idle when they finish, so callers decide
+    /// whether this counts as done.
+    Idle,
 }
 
 impl Pane {
@@ -153,6 +157,11 @@ impl Pane {
     pub fn is_busy(&self) -> bool {
         is_busy_state(&self.attention.status)
             || self.program_status.iter().any(|p| is_busy_state(&p.state))
+    }
+
+    /// Whether a program in this pane reports that it finished.
+    pub fn is_done(&self) -> bool {
+        self.program_status.iter().any(|p| p.state.eq_ignore_ascii_case("done"))
     }
 
     /// Whether this is a command pane, which zellij can hold (suspend)
@@ -225,11 +234,19 @@ impl Tab {
                     Activity::Blocked
                 } else if p.is_busy() {
                     Activity::Working
-                } else {
+                } else if p.is_done() {
                     Activity::Done
+                } else {
+                    Activity::Idle
                 }
             })
             .min()
+    }
+
+    /// The titles of the tab's agent panes, which agents change when they
+    /// start a new thread.
+    pub fn agent_titles(&self) -> Vec<&str> {
+        self.panes.iter().filter(|p| p.is_agent()).map(|p| p.title.as_str()).collect()
     }
 
     /// The most urgent reason one of the tab's agents is waiting on the user.
@@ -903,7 +920,9 @@ mod tests {
     #[test]
     fn activity_ranks_agent_panes() {
         assert_eq!(tab(vec![agent("NewOutput", &[])]).activity(), None);
-        assert_eq!(tab(vec![agent("Idle", &["Idle"])]).activity(), Some(Activity::Done));
+        assert_eq!(tab(vec![agent("Idle", &["Idle"])]).activity(), Some(Activity::Idle));
+        assert_eq!(tab(vec![agent("Idle", &["Done"])]).activity(), Some(Activity::Done));
+        assert_eq!(tab(vec![agent("Idle", &["Idle"]), agent("Idle", &["done"])]).activity(), Some(Activity::Done));
         assert_eq!(tab(vec![agent("Working", &["Working"])]).activity(), Some(Activity::Working));
         assert_eq!(tab(vec![agent("NeedsYou", &["Idle"])]).activity(), Some(Activity::Blocked));
         assert_eq!(tab(vec![agent("Idle", &["needs_you"])]).activity(), Some(Activity::Blocked));
