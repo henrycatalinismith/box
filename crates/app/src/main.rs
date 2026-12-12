@@ -1643,10 +1643,16 @@ impl Workspace {
         self.sessions.iter().find(|s| s.name == session)?.tabs.iter().find(|t| t.id == tab_id)
     }
 
-    /// Closes the tab, or asks first if it has command panes, which are
-    /// easy to lose by accident.
+    /// Whether the tab's template starts it suspended, like a dev server
+    /// run on demand. Only these get a suspend button and a close prompt.
+    fn is_suspendable(&self, session: &str, tab: &zellij::Tab) -> bool {
+        tab.is_launcher() && self.start_suspended.get(session).is_some_and(|tabs| tabs.contains(&tab.name))
+    }
+
+    /// Closes the tab, or asks first if its template starts it suspended,
+    /// since those are easy to lose by accident.
     fn request_close_tab(&mut self, session: &str, tab_id: u64, cx: &mut Context<Self>) {
-        let Some(tab) = self.find_tab(session, tab_id).filter(|t| t.is_launcher()) else {
+        let Some(tab) = self.find_tab(session, tab_id).filter(|t| self.is_suspendable(session, t)) else {
             self.close_tab(session, tab_id, cx);
             return;
         };
@@ -2095,7 +2101,7 @@ impl Workspace {
                     if t.is_suspended() {
                         Some(Reason::Suspended)
                     } else {
-                        t.is_launcher().then_some(Reason::Command)
+                        self.is_suspendable(session, t).then_some(Reason::Command)
                     }
                 })?;
                 Some((t.id, t.name.clone(), reason))
@@ -2442,8 +2448,7 @@ impl Workspace {
                 _ => None,
             }
         };
-        let launcher = tab.is_launcher()
-            && self.start_suspended.get(&session.name).is_some_and(|tabs| tabs.contains(&tab.name));
+        let launcher = self.is_suspendable(&session.name, tab);
         let suspended = tab.is_suspended();
         let diff = lazygit_dir(tab).and_then(|d| self.diff_stats.get(d).copied()).filter(|&(a, r)| a + r > 0);
         // Rough width of "+123 -45" at 11px, so the name fades out before it.
