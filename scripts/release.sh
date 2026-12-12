@@ -55,3 +55,11 @@ git tag "v$version"
 git push origin "v$version"
 gh release create "v$version" "$zip" --title "Box $version" --generate-notes \
     --notes "Requires [zellij](https://zellij.dev) (\`brew install zellij\`). Apple Silicon only."
+
+sha=$(shasum -a 256 "$zip" | cut -d' ' -f1)
+sed -i '' \
+    -e "s/^  version \".*\"/  version \"$version\"/" \
+    -e "s/^  sha256 \".*\"/  sha256 \"$sha\"/" \
+    Casks/box.rb
+git commit -q -m "Update cask to $version" Casks/box.rb
+git push -q origin HEAD

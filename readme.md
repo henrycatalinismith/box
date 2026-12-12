@@ -26,6 +26,15 @@ These are the same live session, in Box and in Zellij's web client:
 
 Box hides Zellij's compact bar in its own window, but other clients still see it.
 
+## Installing
+
+```sh
+brew tap henrycatalinismith/box https://github.com/henrycatalinismith/box
+brew install --cask box
+```
+
+This also installs Zellij. Box runs on Apple Silicon Macs with macOS 13 or later.
+
 ## Building
 
 Requires Zellij 0.46 or later.
