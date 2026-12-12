@@ -250,6 +250,70 @@ const PALETTE_FADE_OUT: Duration = Duration::from_millis(100);
 
 /// How long tab rows take to slide aside during a drag.
 const TAB_SHIFT: Duration = Duration::from_millis(150);
+
+/// How long a new tab row takes to fade and slide in from the right, and
+/// how far it slides.
+const TAB_ENTER: Duration = Duration::from_millis(200);
+const TAB_ENTER_OFFSET: f32 = 16.0;
+/// The gap between tabs that arrive together, so they enter one by one.
+const TAB_ENTER_STAGGER: Duration = Duration::from_millis(60);
+/// How long a closed tab or session row takes to fade out.
+const ROW_EXIT: Duration = Duration::from_millis(150);
+
+/// A row that has left the sidebar but is still fading out where it was.
+struct Departed<T> {
+    index: usize,
+    item: T,
+    since: Instant,
+}
+
+impl<T> Departed<T> {
+    fn opacity(&self) -> f32 {
+        1.0 - (self.since.elapsed().as_secs_f32() / ROW_EXIT.as_secs_f32()).clamp(0.0, 1.0)
+    }
+}
+
+/// Mix rows that are fading out back in at the positions they left from.
+fn with_departed<'a, T>(rows: impl Iterator<Item = &'a T>, departed: &'a [Departed<T>]) -> Vec<(&'a T, f32)> {
+    let mut out: Vec<(&T, f32)> = rows.map(|r| (r, 1.0)).collect();
+    let mut departed: Vec<_> = departed.iter().collect();
+    departed.sort_by_key(|d| d.index);
+    for d in departed {
+        out.insert(d.index.min(out.len()), (&d.item, d.opacity()));
+    }
+    out
+}
+
+/// How far a row is through entering, from 0.0 (hidden, off to the right)
+/// to 1.0 (in place).
+fn entrance_progress(start: Option<Instant>) -> f32 {
+    let Some(start) = start else { return 1.0 };
+    let elapsed = Instant::now().saturating_duration_since(start);
+    ease_out(elapsed.as_secs_f32() / TAB_ENTER.as_secs_f32())
+}
+
+/// Tabs in `new` that weren't in `old`, in sidebar order. Nothing is new
+/// on the first listing, so launching doesn't animate every tab.
+fn arrived_tabs(old: &[Session], new: &[Session]) -> Vec<(String, u64)> {
+    let ids = |ss: &[Session]| -> Vec<(String, Vec<u64>)> {
+        ss.iter().map(|s| (s.name.clone(), s.tabs.iter().map(|t| t.id).collect())).collect()
+    };
+    arrived_tab_ids(&ids(old), &ids(new))
+}
+
+fn arrived_tab_ids(old: &[(String, Vec<u64>)], new: &[(String, Vec<u64>)]) -> Vec<(String, u64)> {
+    if old.is_empty() {
+        return vec![];
+    }
+    new.iter()
+        .flat_map(|(name, tabs)| {
+            let before = old.iter().find(|(o, _)| o == name).map(|(_, t)| t);
+            tabs.iter()
+                .filter(move |id| !before.is_some_and(|b| b.contains(id)))
+                .map(move |&id| (name.clone(), id))
+        })
+        .collect()
+}
 /// The space between tab rows, matching `gap_0p5`.
 const TAB_GAP: f32 = 2.0;
 
@@ -388,6 +452,14 @@ struct Workspace {
     tab_drag: Option<TabDrag>,
     /// Tab rows sliding vertically: `(from, to, start)` offsets in pixels.
     tab_shifts: HashMap<(String, u64), (f32, f32, Instant)>,
+    /// When each newly arrived tab row starts entering; may be in the future.
+    tab_entrances: HashMap<(String, u64), Instant>,
+    /// When each newly created session's row starts entering.
+    session_entrances: HashMap<String, Instant>,
+    /// The sessions as last drawn, to notice rows that have gone.
+    drawn_sessions: Vec<Session>,
+    departed_sessions: Vec<Departed<Session>>,
+    departed_tabs: HashMap<String, Vec<Departed<zellij::Tab>>>,
     /// Unstaged `(added, removed)` line counts for lazygit tabs, by cwd.
     diff_stats: HashMap<String, (usize, usize)>,
     /// Per session, the names of tabs whose project starts them suspended.
@@ -759,6 +831,11 @@ impl Workspace {
             last_unfreeze: None,
             tab_drag: None,
             tab_shifts: HashMap::new(),
+            tab_entrances: HashMap::new(),
+            session_entrances: HashMap::new(),
+            drawn_sessions: Vec::new(),
+            departed_sessions: Vec::new(),
+            departed_tabs: HashMap::new(),
             diff_stats: HashMap::new(),
             start_suspended: HashMap::new(),
         }
@@ -885,6 +962,30 @@ impl Workspace {
                 // order we first saw them and append new ones at the end.
                 let known = |name: &str| self.sessions.iter().position(|s| s.name == name);
                 sessions.sort_by_key(|s| known(&s.name).unwrap_or(usize::MAX));
+                let now = Instant::now();
+                let mut next: HashMap<String, Instant> = HashMap::new();
+                if !self.sessions.is_empty() {
+                    for s in sessions.iter().filter(|s| known(&s.name).is_none()) {
+                        self.session_entrances.insert(s.name.clone(), now);
+                        next.insert(s.name.clone(), now + TAB_ENTER_STAGGER);
+                    }
+                }
+                for key in arrived_tabs(&self.sessions, &sessions) {
+                    // Queue after the session's row and any of its tabs still
+                    // waiting to enter.
+                    let start = *next.entry(key.0.clone()).or_insert_with(|| {
+                        self.tab_entrances
+                            .iter()
+                            .filter(|((s, _), start)| *s == key.0 && **start > now)
+                            .map(|(_, &start)| start)
+                            .chain(self.session_entrances.get(&key.0).copied().filter(|&start| start > now))
+                            .map(|start| start + TAB_ENTER_STAGGER)
+                            .max()
+                            .unwrap_or(now)
+                    });
+                    next.insert(key.0.clone(), start + TAB_ENTER_STAGGER);
+                    self.tab_entrances.insert(key, start);
+                }
                 self.sessions = sessions;
                 for s in &self.sessions {
                     // A new session's project file may not be written yet,
@@ -1972,6 +2073,60 @@ impl Workspace {
         self.tab_shifts.values().any(|(_, _, start)| start.elapsed() < TAB_SHIFT)
     }
 
+    /// How far a tab row is through entering, from 0.0 (hidden, off to the
+    /// right) to 1.0 (in place).
+    fn tab_entrance(&self, key: &(String, u64)) -> f32 {
+        entrance_progress(self.tab_entrances.get(key).copied())
+    }
+
+    fn session_entrance(&self, name: &str) -> f32 {
+        entrance_progress(self.session_entrances.get(name).copied())
+    }
+
+    /// Compare the sessions with those last drawn, leaving any session or
+    /// tab that has gone behind to fade out where it was.
+    fn note_departures(&mut self) {
+        let now = Instant::now();
+        self.departed_sessions.retain(|d| d.since.elapsed() < ROW_EXIT);
+        self.departed_tabs.retain(|_, tabs| {
+            tabs.retain(|d| d.since.elapsed() < ROW_EXIT);
+            !tabs.is_empty()
+        });
+        if self.sessions == self.drawn_sessions {
+            return;
+        }
+        let drawn = std::mem::replace(&mut self.drawn_sessions, self.sessions.clone());
+        for (i, old) in drawn.into_iter().enumerate() {
+            let Some(new) = self.sessions.iter().find(|s| s.name == old.name) else {
+                self.departed_tabs.remove(&old.name);
+                self.departed_sessions.push(Departed { index: i, item: old, since: now });
+                continue;
+            };
+            if new.stale || new.skipped {
+                continue;
+            }
+            for (j, tab) in old.tabs.into_iter().enumerate() {
+                if !new.tabs.iter().any(|t| t.id == tab.id) {
+                    self.departed_tabs.entry(old.name.clone()).or_default().push(Departed { index: j, item: tab, since: now });
+                }
+            }
+        }
+        self.departed_sessions.retain(|d| !self.sessions.iter().any(|s| s.name == d.item.name));
+        for s in &self.sessions {
+            if let Some(tabs) = self.departed_tabs.get_mut(&s.name) {
+                tabs.retain(|d| !s.tabs.iter().any(|t| t.id == d.item.id));
+            }
+        }
+    }
+
+    fn tab_entering(&self) -> bool {
+        let now = Instant::now();
+        self.tab_entrances
+            .values()
+            .chain(self.session_entrances.values())
+            .any(|&start| now.saturating_duration_since(start) < TAB_ENTER)
+    }
+
     /// Start a tab row sliding towards a new offset.
     fn shift_tab(&mut self, key: (String, u64), to: f32) {
         if self.tab_shifts.get(&key).map_or(0.0, |s| s.1) == to {
@@ -2276,6 +2431,7 @@ impl Workspace {
         let name = new_session_name(|n| self.sessions.iter().any(|s| s.name == format!("{host}:{n}")));
         let key = zellij::add_remote_session(&host, &name);
         self.sessions.push(Session { name: key.clone(), tabs: vec![], stale: false, skipped: false });
+        self.session_entrances.insert(key.clone(), Instant::now());
         self.pending_sessions.insert(key.clone());
         self.creating.insert(key.clone());
         self.edits += 1;
@@ -2332,6 +2488,7 @@ impl Workspace {
             self.pending_projects.insert(name.clone(), t.path);
         }
         self.sessions.push(Session { name: name.clone(), tabs: vec![], stale: false, skipped: false });
+        self.session_entrances.insert(name.clone(), Instant::now());
         self.pending_sessions.insert(name.clone());
         self.edits += 1;
         self.activate(&name, cx);
@@ -2768,6 +2925,7 @@ impl Workspace {
         let hover_room = if launcher && !suspended { 2.0 * CLOSE_BUTTON_ROOM } else { CLOSE_BUTTON_ROOM };
         let trailing_room = if hovered { hover_room } else if status.is_some() { CLOSE_BUTTON_ROOM } else { 0.0 }.max(if hovered { 0.0 } else { diff_room.unwrap_or(0.0) });
         let shift = if show_session { 0.0 } else { self.tab_shift(&(session.name.clone(), tab_id)) };
+        let entrance = self.tab_entrance(&(session.name.clone(), tab_id));
         let lifted = !show_session
             && self.tab_drag.as_ref().is_some_and(|d| d.session == session.name && d.tab_id == tab_id);
         let drag = (!show_session).then(|| DraggedTab {
@@ -2782,6 +2940,8 @@ impl Workspace {
             .id(SharedString::from(format!("tab-{}-{tab_id}", session.name)))
             .relative()
             .top(px(shift))
+            .left(px((1.0 - entrance) * TAB_ENTER_OFFSET))
+            .when(entrance < 1.0, |d| d.opacity(entrance))
             .when(lifted, |d| d.opacity(0.0))
             .flex()
             .items_center()
@@ -2968,13 +3128,18 @@ impl Workspace {
     }
     fn render_session_list(&self, cx: &mut Context<Self>) -> gpui::Div {
         let mut list = div().flex().flex_col().gap_0p5().p_2();
-        for (i, session) in self.sessions.iter().enumerate() {
+        for (i, (session, leaving)) in with_departed(self.sessions.iter(), &self.departed_sessions).into_iter().enumerate() {
             let collapsed = self.collapsed.contains(&session.name);
             let name = session.name.clone();
             let toggle_name = session.name.clone();
+            let entrance = self.session_entrance(&session.name);
             list = list.child(
                 div()
-                    .id(SharedString::from(format!("session-{name}")))
+                    .id(SharedString::from(format!("session-{name}{}", if leaving < 1.0 { "-leaving" } else { "" })))
+                    .relative()
+                    .left(px((1.0 - entrance) * TAB_ENTER_OFFSET))
+                    .when(entrance < 1.0, |d| d.opacity(entrance))
+                    .when(leaving < 1.0, |d| d.opacity(leaving))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -3050,8 +3215,19 @@ impl Workspace {
             if collapsed {
                 continue;
             }
-            for tab in &session.tabs {
-                list = list.child(self.render_tab_row(session, tab, false, cx));
+            let departed = self.departed_tabs.get(&session.name).map_or(&[][..], |d| d.as_slice());
+            let tabs = if leaving < 1.0 {
+                session.tabs.iter().map(|t| (t, leaving)).collect()
+            } else {
+                with_departed(session.tabs.iter(), departed)
+            };
+            for (tab, opacity) in tabs {
+                let row = self.render_tab_row(session, tab, false, cx);
+                list = list.child(if opacity < 1.0 {
+                    div().opacity(opacity).child(row).into_any_element()
+                } else {
+                    row.into_any_element()
+                });
             }
         }
         list
@@ -4223,6 +4399,16 @@ impl Render for Workspace {
         } else {
             self.tab_shifts.retain(|_, (_, to, _)| *to != 0.0);
         }
+        if self.tab_entering() {
+            window.request_animation_frame();
+        } else {
+            self.tab_entrances.clear();
+            self.session_entrances.clear();
+        }
+        self.note_departures();
+        if !self.departed_sessions.is_empty() || !self.departed_tabs.is_empty() {
+            window.request_animation_frame();
+        }
         let sliding = match self.sidebar_slide {
             Some((start, _)) if start.elapsed() < SIDEBAR_SLIDE => {
                 window.request_animation_frame();
@@ -4479,7 +4665,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{available_projects, landing_index, resolve_activity, project_session_name};
+    use super::{arrived_tab_ids, available_projects, landing_index, resolve_activity, project_session_name};
     use zellij::Activity;
 
     #[test]
@@ -4513,5 +4699,26 @@ mod tests {
         assert_eq!(order(0, 2), vec![2, 0, 1, 3]);
         assert_eq!(order(3, 1), vec![0, 2, 3, 1]);
         assert_eq!(order(1, 1), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn departed_rows_fade_where_they_were() {
+        let gone = |index, item| super::Departed { index, item, since: std::time::Instant::now() };
+        let rows = ["a", "c"];
+        let departed = [gone(3, "d"), gone(1, "b")];
+        let out: Vec<_> = super::with_departed(rows.iter(), &departed).into_iter().map(|(r, _)| *r).collect();
+        assert_eq!(out, vec!["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn only_tabs_that_werent_listed_before_arrive() {
+        let s = |name: &str, ids: &[u64]| (name.to_string(), ids.to_vec());
+        assert!(arrived_tab_ids(&[], &[s("a", &[1, 2])]).is_empty());
+        let old = [s("a", &[1])];
+        let new = [s("a", &[1, 2]), s("b", &[5, 6])];
+        assert_eq!(
+            arrived_tab_ids(&old, &new),
+            vec![("a".into(), 2), ("b".into(), 5), ("b".into(), 6)],
+        );
     }
 }
