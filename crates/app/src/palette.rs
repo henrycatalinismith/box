@@ -9,7 +9,7 @@ use crate::config::{self, Config, MAX_FONT_SIZE, MIN_FONT_SIZE, Mode};
 use crate::theme::THEMES;
 
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Palette {
     pub query: String,
     pub selected: usize,
@@ -168,6 +168,7 @@ pub fn monospace_fonts(window: &gpui::Window) -> Vec<SharedString> {
         .collect()
 }
 
+#[derive(Clone)]
 pub struct CloseConfirm {
     pub session: String,
     pub target: CloseTarget,
@@ -495,10 +496,14 @@ impl Palette {
 }
 
 /// The palette panel. `on_hover`, `on_click` and `on_delete` receive a
-/// result index. It's drawn like a floating pane, under `title`.
+/// result index. It's drawn like a floating pane, under `title`, cut off
+/// at `max_height` if given. The full height of its content is written to
+/// `content_height` as it's laid out.
 pub fn render(
     palette: &Palette,
     title: AnyElement,
+    max_height: Option<f32>,
+    content_height: std::rc::Rc<std::cell::Cell<f32>>,
     on_hover: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static,
     on_click: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static,
     on_delete: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static,
@@ -661,6 +666,21 @@ pub fn render(
     }
 
     let theme = crate::config::theme();
+    let measure = gpui::canvas(
+        move |bounds, _, _| content_height.set(f32::from(bounds.size.height)),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0();
+    let content = div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .relative()
+        .child(measure)
+        .child(title)
+        .child(input)
+        .when(palette.rename.is_none(), |d| d.child(list));
     div()
         .w(px(500.0))
         .flex()
@@ -671,10 +691,9 @@ pub fn render(
         .rounded(px(crate::PANE_CHROME_RADIUS))
         .shadow_lg()
         .overflow_hidden()
+        .when_some(max_height, |d, h| d.max_h(px(h)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(title)
-        .child(input)
-        .when(palette.rename.is_none(), |d| d.child(list))
+        .child(content)
 }
 
 /// `text` with the byte `ranges` drawn in `color`.

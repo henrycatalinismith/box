@@ -242,6 +242,11 @@ fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
+/// How long the palette takes to fade in, and out.
+const PALETTE_FADE_IN: Duration = Duration::from_millis(180);
+const PALETTE_FADE_OUT: Duration = Duration::from_millis(100);
+
+
 /// How long tab rows take to slide aside during a drag.
 const TAB_SHIFT: Duration = Duration::from_millis(150);
 /// The space between tab rows, matching `gap_0p5`.
@@ -321,6 +326,16 @@ struct Workspace {
     /// The sidebar lists agent tabs by activity instead of by session.
     activity_view: bool,
     palette: Option<Palette>,
+    /// When the palette last started fading in or out, and how open it
+    /// was then (0 hidden, 1 shown).
+    palette_fade: Option<(Instant, f32)>,
+    /// Whether the palette was open at the last render, to spot it
+    /// opening or closing.
+    palette_was_open: bool,
+    /// A copy of the open palette, kept so it can fade out once closed.
+    closing_palette: Option<Palette>,
+    /// The palette's full height as last laid out, to unfold it to.
+    palette_height: std::rc::Rc<std::cell::Cell<f32>>,
     /// Installed monospace fonts, found when the font picker first opens.
     fonts: Vec<SharedString>,
     /// The picker choice currently previewed, if it isn't saved.
@@ -714,6 +729,10 @@ impl Workspace {
             hovered_tab: None,
             activity_view: false,
             palette: None,
+            palette_fade: None,
+            palette_was_open: false,
+            closing_palette: None,
+            palette_height: Default::default(),
             fonts: Vec::new(),
             previewing: None,
             context_menu: None,
@@ -1239,19 +1258,14 @@ impl Workspace {
 
     /// How much to darken every pane while the palette is open over them.
     fn overlay_dim(&self) -> f32 {
-        if self.palette.is_some() { crate::config::theme().overlay_pane_dim } else { 0.0 }
+        crate::config::theme().overlay_pane_dim * self.palette_openness()
     }
 
     /// How much to darken a pane: every pane while the palette is open,
     /// otherwise unfocused ones in tabs with several terminal panes.
     fn pane_dim(&self, focused: bool) -> f32 {
-        if self.palette.is_some() {
-            self.overlay_dim()
-        } else if focused {
-            0.0
-        } else {
-            self.unfocused_dim()
-        }
+        let resting = if focused { 0.0 } else { self.unfocused_dim() };
+        resting + (crate::config::theme().overlay_pane_dim - resting) * self.palette_openness()
     }
 
     /// Each framed pane's box, relative to the grid's origin. Boxes reach
@@ -2480,6 +2494,40 @@ impl Workspace {
         from + (target - from) * ease_out(t)
     }
 
+    /// How far open the palette is, from 0 (hidden) to 1 (shown), partway
+    /// through a fade.
+    fn palette_openness(&self) -> f32 {
+        let target = if self.palette_was_open { 1.0 } else { 0.0 };
+        let Some((start, from)) = self.palette_fade else { return target };
+        let duration = if target > from { PALETTE_FADE_IN } else { PALETTE_FADE_OUT };
+        let t = (start.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
+        from + (target - from) * ease_out(t)
+    }
+
+    /// Starts a fade when the palette has opened or closed since the last
+    /// render, and keeps a copy of it to fade out.
+    fn update_palette_fade(&mut self, window: &mut Window) {
+        let open = self.palette.is_some();
+        if open != self.palette_was_open {
+            // Turns around from wherever a running fade had got to.
+            let from = self.palette_openness();
+            self.palette_was_open = open;
+            self.palette_fade = Some((Instant::now(), from));
+        }
+        if open {
+            self.closing_palette = self.palette.clone();
+        }
+        let target = if open { 1.0 } else { 0.0 };
+        if self.palette_fade.is_some() && self.palette_openness() != target {
+            window.request_animation_frame();
+        } else {
+            self.palette_fade = None;
+            if !open {
+                self.closing_palette = None;
+            }
+        }
+    }
+
     fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.palette = match self.palette.as_ref().and_then(|p| p.menu) {
@@ -3065,6 +3113,9 @@ impl Workspace {
     /// handles over it. Rendered by `TerminalPane`.
     fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let focused = self.focus.is_focused(window);
+        if self.palette_fade.is_some() {
+            window.request_animation_frame();
+        }
         if self.pane_regions().is_some() {
             self.update_pane_boxes(window);
         }
@@ -3911,7 +3962,9 @@ impl Workspace {
 
     /// The open palette over a full-window backdrop that closes it on click.
     fn render_palette(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let palette = self.palette.as_ref()?;
+        let closing = self.palette.is_none();
+        let palette = self.palette.as_ref().or(self.closing_palette.as_ref())?;
+        let openness = self.palette_openness();
         let (hover_this, click_this, delete_this) = (cx.entity().downgrade(), cx.entity().downgrade(), cx.entity().downgrade());
         let (icon, name) = palette.header();
         let close_command = if palette.menu.is_some() { CommandId::Settings } else { CommandId::CommandPalette };
@@ -3939,6 +3992,12 @@ impl Workspace {
         let panel = palette::render(
             palette,
             title,
+            (openness < 1.0).then(|| {
+                // Unfolds from just the title down to the full height.
+                let full = self.palette_height.get().max(PANE_TITLE_HEIGHT);
+                PANE_TITLE_HEIGHT + (full - PANE_TITLE_HEIGHT) * openness + 2.0
+            }),
+            self.palette_height.clone(),
             move |i, _, cx| {
                 let _ = hover_this.update(cx, |this, cx| {
                     if let Some(p) = &mut this.palette
@@ -3965,18 +4024,20 @@ impl Workspace {
                 .id("palette-backdrop")
                 .absolute()
                 .inset_0()
-                .occlude()
+                .when(!closing, |d| {
+                    d.occlude().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.palette = None;
+                            cx.notify();
+                        }),
+                    )
+                })
                 .flex()
                 .justify_center()
                 .items_start()
                 .pt(px(80.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.palette = None;
-                        cx.notify();
-                    }),
-                )
+                .opacity(openness)
                 .child(panel),
         )
     }
@@ -4139,6 +4200,10 @@ impl Render for Workspace {
             p.set_fonts(self.fonts.clone());
         }
         self.sync_preview();
+        self.update_palette_fade(window);
+        if self.palette_fade.is_some() {
+            self.terminal_pane.update(cx, |_, cx| cx.notify());
+        }
         // Shown in Mission Control and the Window menu; the titlebar itself
         // is hidden.
         let title = match &self.title {
