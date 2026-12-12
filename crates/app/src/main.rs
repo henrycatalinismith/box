@@ -49,18 +49,33 @@ const SIDEBAR_MAX_WIDTH: f32 = 480.0;
 /// Horizontal padding inside tab rows. Session rows use it as their left
 /// padding so session names line up with the tab icons below them.
 const TAB_PADDING_X: f32 = 10.0;
+/// The line the traffic lights, the sidebar toggle, the sidebar header and
+/// the top pane titles are all centred on: the middle of a top pane title.
+const TITLEBAR_CENTRE_Y: f32 = PANE_INSET + PANE_TITLE_HEIGHT / 2.0;
+/// Size of macOS's traffic light buttons and the distance between the left
+/// edges of neighbouring ones.
+const TRAFFIC_LIGHT_SIZE: f32 = 14.0;
+const TRAFFIC_LIGHT_PITCH: f32 = 23.0;
 /// Where the traffic lights sit, from the window's top-left corner.
-const TRAFFIC_LIGHTS_INSET: f32 = 8.0 + TAB_PADDING_X;
+const TRAFFIC_LIGHTS_X: f32 = 8.0 + TAB_PADDING_X;
+const TRAFFIC_LIGHTS_Y: f32 = TITLEBAR_CENTRE_Y - TRAFFIC_LIGHT_SIZE / 2.0;
+/// Space between the traffic lights, the sidebar toggle and the pane title.
+const TITLEBAR_GAP: f32 = 21.0;
 /// The sidebar toggle, just right of the traffic lights and level with
-/// them.
-const SIDEBAR_TOGGLE_X: f32 = 96.0;
-const SIDEBAR_TOGGLE_Y: f32 = 14.0;
+/// them. Its glyph is inset from its hover background, so the background
+/// starts that much before the gap ends.
 const SIDEBAR_TOGGLE_SIZE: f32 = 26.0;
+const SIDEBAR_TOGGLE_GLYPH_INSET: f32 = (SIDEBAR_TOGGLE_SIZE - 16.0) / 2.0;
+const SIDEBAR_TOGGLE_X: f32 =
+    TRAFFIC_LIGHTS_X + 2.0 * TRAFFIC_LIGHT_PITCH + TRAFFIC_LIGHT_SIZE + TITLEBAR_GAP - SIDEBAR_TOGGLE_GLYPH_INSET;
+const SIDEBAR_TOGGLE_Y: f32 = TITLEBAR_CENTRE_Y - SIDEBAR_TOGGLE_SIZE / 2.0;
+/// Pane title icons, sized to match the sidebar header's icons.
+const TITLE_ICON_SIZE: f32 = 14.0;
 /// The sidebar header, whose buttons line up with the traffic lights.
 const SIDEBAR_HEADER_HEIGHT: f32 = 38.0;
 /// With the sidebar hidden, the top-left pane title starts this far from
 /// the window's left edge, clear of the traffic lights and the toggle.
-const TITLE_START_WITHOUT_SIDEBAR: f32 = SIDEBAR_TOGGLE_X + SIDEBAR_TOGGLE_SIZE + 8.0;
+const TITLE_START_WITHOUT_SIDEBAR: f32 = SIDEBAR_TOGGLE_X + SIDEBAR_TOGGLE_SIZE - SIDEBAR_TOGGLE_GLYPH_INSET + TITLEBAR_GAP;
 /// Width of the fade over the end of long tab titles.
 const TAB_FADE_WIDTH: f32 = 12.0;
 /// Space kept clear for a tab's close button while the row is hovered.
@@ -3471,7 +3486,7 @@ impl Workspace {
 
         // Top padding moves the centre of the rest of the header down to the
         // traffic lights' centre.
-        let traffic_lights_centre = SIDEBAR_TOGGLE_Y + SIDEBAR_TOGGLE_SIZE / 2.0;
+        let traffic_lights_centre = TITLEBAR_CENTRE_Y;
         let has_new_activity = self.sessions.iter().any(|s| {
             s.tabs.iter().any(|t| {
                 matches!(self.tab_activity(&s.name, t), Some(zellij::Activity::Blocked | zellij::Activity::Done))
@@ -4005,7 +4020,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(nerd_icon(look.icon))
+                    .child(nerd_icon(look.icon).text_size(px(TITLE_ICON_SIZE)))
                     .child(
                         div()
                             .flex()
@@ -4155,7 +4170,7 @@ impl Workspace {
                             .gap_1p5()
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .child(nerd_icon(look.icon))
+                            .child(nerd_icon(look.icon).text_size(px(TITLE_ICON_SIZE)))
                             .child(
                                 div()
                                     .flex()
@@ -4746,7 +4761,7 @@ fn main() {
                     titlebar: Some(TitlebarOptions {
                         title: Some("Box".into()),
                         appears_transparent: true,
-                        traffic_light_position: Some(gpui::point(px(TRAFFIC_LIGHTS_INSET), px(TRAFFIC_LIGHTS_INSET))),
+                        traffic_light_position: Some(gpui::point(px(TRAFFIC_LIGHTS_X), px(TRAFFIC_LIGHTS_Y))),
                     }),
                     ..Default::default()
                 },
