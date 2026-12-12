@@ -1,3 +1,4 @@
+mod about;
 mod box_drawing;
 mod commands;
 mod config;
@@ -32,7 +33,7 @@ use palette::{Palette, RenameTarget};
 use terminal::{Command, Terminal, UiEvent};
 use zellij::Session;
 
-actions!(app, [Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, Paste, OpenCommandPalette, OpenSettings]);
+actions!(app, [About, Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, Paste, OpenCommandPalette, OpenSettings]);
 
 /// Nerd Font icons (MIT licensed, see assets/fonts), used as a fallback
 /// for the terminal font.
@@ -2445,6 +2446,7 @@ impl Workspace {
             }
             CommandId::Settings => self.toggle_settings(cx),
             CommandId::Restart => cx.restart(),
+            CommandId::CopyVersionInfo => about::copy_version_info(cx),
             CommandId::RenameSession => {
                 if let Some(session) = active {
                     self.run_menu_action(MenuAction::RenameSession(session), cx);
@@ -4365,6 +4367,7 @@ impl Render for Workspace {
 
 /// The macOS menu bar and its standard shortcuts.
 fn install_menus(cx: &mut App) {
+    cx.on_action(|_: &About, cx| about::open(cx));
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
@@ -4382,6 +4385,8 @@ fn install_menus(cx: &mut App) {
         Menu {
             name: "Box".into(),
             items: vec![
+                MenuItem::action("About Box", About),
+                MenuItem::separator(),
                 MenuItem::action("Settings…", OpenSettings),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -4403,10 +4408,10 @@ fn install_menus(cx: &mut App) {
             items: vec![MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)],
         },
     ]);
-    // There's only one window, so closing it quits rather than leaving a
-    // windowless process with attached zellij clients running.
+    // Closing the main window quits rather than leaving a windowless
+    // process with attached zellij clients running.
     cx.on_window_closed(|cx| {
-        if cx.windows().is_empty() {
+        if !cx.windows().iter().any(|w| w.downcast::<Workspace>().is_some()) {
             cx.quit();
         }
     })

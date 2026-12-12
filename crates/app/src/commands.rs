@@ -27,6 +27,7 @@ pub enum CommandId {
     CommandPalette,
     Settings,
     Restart,
+    CopyVersionInfo,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -126,6 +127,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::CommandPalette, name: "Command Palette", shortcut: Some(cmd_shift("p")), alt: None },
     Command { id: CommandId::Settings, name: "Settings", shortcut: Some(cmd(",")), alt: None },
     Command { id: CommandId::Restart, name: "Restart Box", shortcut: None, alt: None },
+    Command { id: CommandId::CopyVersionInfo, name: "Copy Version Info", shortcut: None, alt: None },
 ];
 
 impl Command {
