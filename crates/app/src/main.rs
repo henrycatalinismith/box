@@ -3084,7 +3084,7 @@ impl Workspace {
                     .px_3()
                     .py_2()
                     .child(
-                        sidebar_header_button_above("sidebar-new-session", PLUS_ICON, "New Session", Some(CommandId::NewSession), false, 14.0)
+                        sidebar_header_button_above("sidebar-new-session", SELECT_MULTIPLE_ICON, "New Session", Some(CommandId::NewSession), false, 14.0)
                             .on_click(cx.listener(|this, _, _, cx| this.new_session(cx))),
                     )
                     .child(
@@ -3413,6 +3413,7 @@ const EYE_ICON: &str = "\u{f0208}";
 const EYE_PLUS_ICON: &str = "\u{f086c}";
 const COMMAND_ICON: &str = "\u{f0633}";
 const PLUS_ICON: &str = "\u{f0415}";
+const SELECT_MULTIPLE_ICON: &str = "\u{f1281}";
 pub const REMOTE_ICON: &str = "\u{f0c60}";
 const SIDEBAR_BUTTON_SIZE: f32 = 26.0;
 
