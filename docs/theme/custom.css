@@ -54,3 +54,55 @@ table {
 .navy pre > .buttons {
     background: #002029;
 }
+
+.light {
+    --bg: #f4f8f1;
+    --fg: #1b282d;
+
+    --sidebar-bg: #e9f3f0;
+    --sidebar-fg: #38474b;
+    --sidebar-non-existant: #65747a;
+    --sidebar-active: #0676ba;
+    --sidebar-spacer: #d6e3e0;
+    --sidebar-header-border-color: #d6e3e0;
+
+    --scrollbar: #9fbcc6;
+
+    --icons: #65747a;
+    --icons-hover: #1b282d;
+
+    --links: #0676ba;
+
+    --inline-code-color: #0a7f78;
+
+    --theme-popup-bg: #f4f8f1;
+    --theme-popup-border: #bcd6df;
+    --theme-hover: #d3e4e6;
+
+    --quote-bg: #e9f3f0;
+    --quote-border: #bcd6df;
+
+    --table-border-color: #d6e3e0;
+    --table-header-bg: #bcd6df;
+    --table-alternate-bg: #e9f3f0;
+
+    --searchbar-border-color: #bcd6df;
+    --searchbar-bg: #f4f8f1;
+    --searchbar-fg: #1b282d;
+    --searchbar-shadow-color: #bcd6df;
+    --searchresults-header-fg: #65747a;
+    --searchresults-border-color: #bcd6df;
+    --searchresults-li-bg: #e9f3f0;
+    --search-mark-bg: #d6c27a;
+}
+
+.light .menu-bar,
+.light .menu-bar:not(:hover).bordered {
+    background-color: #f4f8f1;
+}
+
+.light pre,
+.light code.hljs,
+.light pre > .buttons {
+    background: #e9f3f0;
+}
