@@ -36,7 +36,8 @@ echo "Releasing $version"
 BOX_VERSION=$version SIGN_IDENTITY=$identity scripts/bundle.sh
 
 app=target/release/Box.app
-zip=target/release/Box-$version.zip
+# A fixed asset name lets releases/latest/download/Box.zip always work.
+zip=target/release/Box.zip
 
 rm -f "$zip"
 ditto -c -k --keepParent "$app" "$zip"
