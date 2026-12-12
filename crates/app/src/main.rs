@@ -14,7 +14,7 @@ mod terminal_view;
 mod theme;
 mod window_state;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -259,6 +259,13 @@ const TAB_ENTER_OFFSET: f32 = 16.0;
 const TAB_ENTER_STAGGER: Duration = Duration::from_millis(60);
 /// How long a closed tab or session row takes to fade out.
 const ROW_EXIT: Duration = Duration::from_millis(150);
+/// How long the focused tab's highlight takes to slide to a new tab.
+const FOCUS_SLIDE: Duration = Duration::from_millis(90);
+
+fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let l = |a: f32, b: f32| a + (b - a) * t;
+    Rgba { r: l(a.r, b.r), g: l(a.g, b.g), b: l(a.b, b.b), a: l(a.a, b.a) }
+}
 
 /// A row that has left the sidebar but is still fading out where it was.
 struct Departed<T> {
@@ -460,6 +467,15 @@ struct Workspace {
     drawn_sessions: Vec<Session>,
     departed_sessions: Vec<Departed<Session>>,
     departed_tabs: HashMap<String, Vec<Departed<zellij::Tab>>>,
+    /// Where each sidebar tab row and the list holding them were last
+    /// painted, in window coordinates.
+    tab_bounds: Rc<RefCell<HashMap<(String, u64), Bounds<Pixels>>>>,
+    tab_list_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The tab whose row was last highlighted.
+    drawn_focus: Option<(String, u64)>,
+    /// The highlight sliding to the focused tab: where it started, relative
+    /// to the list, and when.
+    focus_slide: Option<(Bounds<Pixels>, Instant)>,
     /// Unstaged `(added, removed)` line counts for lazygit tabs, by cwd.
     diff_stats: HashMap<String, (usize, usize)>,
     /// Per session, the names of tabs whose project starts them suspended.
@@ -836,6 +852,10 @@ impl Workspace {
             drawn_sessions: Vec::new(),
             departed_sessions: Vec::new(),
             departed_tabs: HashMap::new(),
+            tab_bounds: Rc::default(),
+            tab_list_bounds: Rc::default(),
+            drawn_focus: None,
+            focus_slide: None,
             diff_stats: HashMap::new(),
             start_suspended: HashMap::new(),
         }
@@ -2119,6 +2139,37 @@ impl Workspace {
         }
     }
 
+    /// The focused tab's row, relative to the tab list, as last painted.
+    fn painted_row(&self, key: &(String, u64)) -> Option<Bounds<Pixels>> {
+        let b = *self.tab_bounds.borrow().get(key)?;
+        let list = self.tab_list_bounds.get().origin;
+        Some(Bounds::new(point(b.origin.x - list.x, b.origin.y - list.y), b.size))
+    }
+
+    /// Where the sliding focus highlight is drawn now, relative to the tab
+    /// list, if it is sliding.
+    fn focus_highlight(&self) -> Option<Bounds<Pixels>> {
+        let (from, start) = self.focus_slide?;
+        let to = self.painted_row(self.drawn_focus.as_ref()?)?;
+        let t = start.elapsed().as_secs_f32() / FOCUS_SLIDE.as_secs_f32();
+        Some(lerp_bounds(from, to, ease_out(t)))
+    }
+
+    /// Start the highlight sliding when the focused tab changes.
+    fn note_focus(&mut self) {
+        if self.focus_slide.is_some_and(|(_, start)| start.elapsed() >= FOCUS_SLIDE) {
+            self.focus_slide = None;
+        }
+        let focus = self.active_tab().map(|(s, t)| (s.to_string(), t.id));
+        if focus == self.drawn_focus {
+            return;
+        }
+        let from = self.focus_highlight().or_else(|| self.painted_row(self.drawn_focus.as_ref()?));
+        let to = focus.as_ref().and_then(|f| self.painted_row(f));
+        self.focus_slide = from.zip(to).map(|(from, _)| (from, Instant::now()));
+        self.drawn_focus = focus;
+    }
+
     fn tab_entering(&self) -> bool {
         let now = Instant::now();
         self.tab_entrances
@@ -2951,7 +3002,7 @@ impl Workspace {
             .map(|d| if show_session { d.py_1p5().rounded_xl() } else { d.rounded_full() })
             .text_sm()
             .text_color(rgb(if selected || hovered { crate::config::theme().tab_text_bright } else { crate::config::theme().tab_text }))
-            .when(selected, |d| d.bg(rgb(crate::config::theme().selected_tab_bg)))
+            .when(selected && (show_session || self.focus_slide.is_none()), |d| d.bg(rgb(crate::config::theme().selected_tab_bg)))
             .on_hover({
                 let key = (session.name.clone(), tab_id);
                 cx.listener(move |this, hovered: &bool, _, cx| {
@@ -2964,6 +3015,17 @@ impl Workspace {
                 })
             })
             .group(SharedString::from(format!("tab-row-{}-{tab_id}", session.name)))
+            .when(!show_session, |row| {
+                let bounds = self.tab_bounds.clone();
+                let key = (session.name.clone(), tab_id);
+                row.child(
+                    gpui::canvas(move |b, _, _| { bounds.borrow_mut().insert(key, b); }, |_, _, _, _| {})
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                )
+            })
             .map(|row| {
                 if !suspended {
                     return row.child(nerd_badge(look.icon, look.badge));
@@ -3012,7 +3074,23 @@ impl Workspace {
                         )
                     })
                     .child({
-                        let bg: Rgba = rgb(if selected { crate::config::theme().selected_tab_bg } else { crate::config::theme().window_bg });
+                        let theme = crate::config::theme();
+                        let (window_bg, selected_bg) = (rgb(theme.window_bg), rgb(theme.selected_tab_bg));
+                        // Mid-slide, match however much of the highlight is
+                        // behind this row.
+                        let highlight = if show_session { None } else { self.focus_highlight() };
+                        let bg: Rgba = match highlight {
+                            Some(h) => {
+                                let key = (session.name.clone(), tab_id);
+                                let cover = self.painted_row(&key).map_or(0.0, |row| {
+                                    let gap = (f32::from(h.origin.y) - f32::from(row.origin.y)).abs();
+                                    (1.0 - gap / f32::from(row.size.height).max(1.0)).clamp(0.0, 1.0)
+                                });
+                                lerp_rgba(window_bg, selected_bg, cover)
+                            }
+                            None if selected => selected_bg,
+                            None => window_bg,
+                        };
                         div()
                             .absolute()
                             .top_0()
@@ -3127,7 +3205,24 @@ impl Workspace {
             .on_click(cx.listener(move |this, _, _, cx| this.select_tab(&name, tab_id, cx)))
     }
     fn render_session_list(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let mut list = div().flex().flex_col().gap_0p5().p_2();
+        let measured = self.tab_list_bounds.clone();
+        let mut list = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .p_2()
+            .child(gpui::canvas(move |b, _, _| measured.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+            .children(self.focus_highlight().map(|h| {
+                div()
+                    .absolute()
+                    .left(h.origin.x)
+                    .top(h.origin.y)
+                    .w(h.size.width)
+                    .h(h.size.height)
+                    .rounded_full()
+                    .bg(rgb(crate::config::theme().selected_tab_bg))
+            }));
         for (i, (session, leaving)) in with_departed(self.sessions.iter(), &self.departed_sessions).into_iter().enumerate() {
             let collapsed = self.collapsed.contains(&session.name);
             let name = session.name.clone();
@@ -4406,6 +4501,10 @@ impl Render for Workspace {
             self.session_entrances.clear();
         }
         self.note_departures();
+        self.note_focus();
+        if self.focus_slide.is_some() {
+            window.request_animation_frame();
+        }
         if !self.departed_sessions.is_empty() || !self.departed_tabs.is_empty() {
             window.request_animation_frame();
         }
