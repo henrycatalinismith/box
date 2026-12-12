@@ -72,6 +72,9 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How long an error from a failed action stays in the sidebar.
 const ERROR_DURATION: Duration = Duration::from_secs(8);
+/// How long a closed tab stays hidden while zellij still lists it, in case
+/// the close failed.
+const CLOSING_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Failed reads in a row after which a session is shown as not
 /// responding. A read gives up after 2 s, so this is about 6 s of silence.
@@ -265,6 +268,10 @@ struct Workspace {
     /// Bumped whenever the app changes `sessions` itself, so a session
     /// list fetched before the change doesn't undo it.
     edits: u64,
+    /// Tabs box has asked zellij to close, hidden from session lists until
+    /// zellij stops listing them, since a list pushed between the close
+    /// request and the close itself would bring them back for a moment.
+    closing: HashMap<(String, u64), Instant>,
     /// Tab switches sent to zellij that haven't finished. Session lists
     /// are ignored meanwhile, as they may still show the old tab.
     tab_switches: usize,
@@ -680,6 +687,7 @@ impl Workspace {
             window_active: true,
             sessions: vec![],
             edits: 0,
+            closing: HashMap::new(),
             tab_switches: 0,
             pending_sessions: HashSet::new(),
             creating: HashSet::new(),
@@ -840,6 +848,15 @@ impl Workspace {
                     if let Some(old) = self.sessions.iter().find(|s| s.name == session.name) {
                         session.tabs = old.tabs.clone();
                     }
+                }
+                self.closing.retain(|(name, id), since| {
+                    since.elapsed() < CLOSING_TIMEOUT
+                        && sessions.iter().find(|s| &s.name == name).is_some_and(|s| {
+                            s.stale || s.skipped || s.tabs.iter().any(|t| t.id == *id)
+                        })
+                });
+                for session in &mut sessions {
+                    session.tabs.retain(|t| !self.closing.contains_key(&(session.name.clone(), t.id)));
                 }
                 for name in &self.pending_sessions {
                     sessions.push(Session { name: name.clone(), tabs: vec![], stale: false, skipped: false });
@@ -1783,6 +1800,7 @@ impl Workspace {
 
     fn close_tab(&mut self, session: &str, tab_id: u64, cx: &mut Context<Self>) {
         self.edits += 1;
+        self.closing.insert((session.to_string(), tab_id), Instant::now());
         let mut actions = Vec::new();
         if let Some(s) = self.sessions.iter_mut().find(|s| s.name == session) {
             // Zellij falls back to the first tab when the active one closes,
