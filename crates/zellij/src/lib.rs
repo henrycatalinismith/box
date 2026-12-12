@@ -632,6 +632,14 @@ const THEMES: &[(&str, &str)] = &[
     ("black", include_str!("../assets/black.kdl")),
     ("darkstar", include_str!("../assets/darkstar.kdl")),
     ("lightstar", include_str!("../assets/lightstar.kdl")),
+    ("catppuccin-mocha", include_str!("../assets/catppuccin-mocha.kdl")),
+    ("catppuccin-latte", include_str!("../assets/catppuccin-latte.kdl")),
+    ("dracula", include_str!("../assets/dracula.kdl")),
+    ("nord", include_str!("../assets/nord.kdl")),
+    ("gruvbox-dark", include_str!("../assets/gruvbox-dark.kdl")),
+    ("tokyo-night", include_str!("../assets/tokyo-night.kdl")),
+    ("solarized-dark", include_str!("../assets/solarized-dark.kdl")),
+    ("solarized-light", include_str!("../assets/solarized-light.kdl")),
 ];
 
 static THEME: std::sync::Mutex<&str> = std::sync::Mutex::new("darkstar");

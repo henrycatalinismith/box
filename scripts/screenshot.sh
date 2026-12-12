@@ -34,6 +34,14 @@ done
 # The fake opencode's panels, a shade lighter than the theme's background.
 case $theme in
 darkstar) export DEMO_PANEL=0e2a32 ;;
+catppuccin-mocha) export DEMO_PANEL=313244 ;;
+catppuccin-latte) export DEMO_PANEL=e6e9ef ;;
+dracula) export DEMO_PANEL=44475a ;;
+nord) export DEMO_PANEL=3b4252 ;;
+gruvbox-dark) export DEMO_PANEL=3c3836 ;;
+tokyo-night) export DEMO_PANEL=24283b ;;
+solarized-dark) export DEMO_PANEL=073642 ;;
+solarized-light) export DEMO_PANEL=eee8d5 ;;
 *) export DEMO_PANEL=1e1e1e ;;
 esac
 
