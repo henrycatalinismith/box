@@ -1,8 +1,8 @@
 //! Fix up the environment when the app is launched from Finder or the Dock.
 //!
 //! GUI apps get launchd's minimal environment: PATH is
-//! /usr/bin:/bin:/usr/sbin:/sbin (no Homebrew, so no zellij) and no
-//! locale is set. Everything the app spawns (zellij, and through it every
+//! /usr/bin:/bin:/usr/sbin:/sbin (no Homebrew, so no zellij), no locale is
+//! set and nothing from the user's shell startup files is exported. Everything the app spawns (zellij, and through it every
 //! shell) inherits this, so it's fixed once at startup.
 
 use std::env;
@@ -13,11 +13,19 @@ use std::time::{Duration, Instant};
 /// Must run before any threads start, because it calls `env::set_var`.
 pub fn fix_launch_environment() {
     raise_open_file_limit();
-    if !on_path("zellij")
-        && let Some(path) = login_shell_path()
+    // Launched from Finder or the Dock rather than a terminal: take the
+    // environment the user's shell sets up, so zellij and the commands it
+    // runs directly (not through a shell) see the same variables.
+    if env::var_os("TERM").is_none()
+        && let Some(vars) = login_shell_env()
     {
-        // SAFETY: called at the start of main, before any other threads exist.
-        unsafe { env::set_var("PATH", path) };
+        for (key, value) in vars {
+            // SAFETY: called at the start of main, before any other threads exist.
+            unsafe { env::set_var(key, value) };
+        }
+    }
+    if !on_path("zellij") {
+        unsafe { env::set_var("PATH", fallback_path()) };
     }
     if ["LC_ALL", "LC_CTYPE", "LANG"].iter().all(|v| env::var_os(v).is_none()) {
         // Without a UTF-8 locale zellij and shells mangle non-ASCII text.
@@ -109,23 +117,48 @@ pub fn editor() -> String {
 /// can be ignored.
 const MARKER: &str = "__BOX_PATH__";
 
-/// PATH as the user's shell sets it up (e.g. via `brew shellenv` in
-/// .zprofile). A login shell is tried first; if zellij still isn't on its
-/// PATH, an interactive one too, which also reads .zshrc. Falls back to
-/// common install locations if neither finds zellij.
-fn login_shell_path() -> Option<String> {
+/// Variables describing the shell process itself or the terminal it runs
+/// in, rather than the user's setup, so they aren't copied from it.
+const SHELL_ONLY_VARS: &[&str] =
+    &["PWD", "OLDPWD", "SHLVL", "_", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM", "PS1", "PS2"];
+
+/// The environment the user's shell sets up, e.g. `brew shellenv` in
+/// .zprofile and exports in .zshenv. A login shell is tried first; if
+/// zellij isn't on its PATH, an interactive one too, which also reads
+/// .zshrc.
+fn login_shell_env() -> Option<Vec<(String, String)>> {
     let shell = env::var("SHELL").ok().filter(|s| Path::new(s).is_file()).unwrap_or("/bin/zsh".into());
-    let script = format!("printf '{MARKER}%s{MARKER}' \"$PATH\"");
-    let from_shell = [&["-l", "-c"][..], &["-l", "-i", "-c"][..]].iter().find_map(|flags| {
-        let out = run_with_timeout(Command::new(&shell).args(*flags).arg(&script), Duration::from_secs(3))?;
-        let path = between_markers(&out)?;
-        has_program(path.as_ref(), "zellij").then(|| path.to_string())
-    });
-    from_shell.or_else(|| {
-        let current = env::var("PATH").unwrap_or_default();
-        let home = env::var("HOME").unwrap_or_default();
-        Some(format!("/opt/homebrew/bin:/usr/local/bin:{home}/.cargo/bin:{home}/.nix-profile/bin:{current}"))
-    })
+    let script = format!("printf '{MARKER}'; /usr/bin/env -0; printf '{MARKER}'");
+    let mut fallback = None;
+    for flags in [&["-l", "-c"][..], &["-l", "-i", "-c"][..]] {
+        let Some(out) = run_with_timeout(Command::new(&shell).args(flags).arg(&script), Duration::from_secs(3)) else {
+            continue;
+        };
+        let Some(vars) = between_markers(&out).map(parse_env) else { continue };
+        let path = vars.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.as_str()).unwrap_or_default();
+        if has_program(path.as_ref(), "zellij") {
+            return Some(vars);
+        }
+        fallback.get_or_insert(vars);
+    }
+    fallback
+}
+
+/// Parses `env -0` output, skipping variables that only describe the shell.
+fn parse_env(out: &str) -> Vec<(String, String)> {
+    out.split('\0')
+        .filter_map(|entry| entry.split_once('='))
+        .filter(|(k, _)| !k.is_empty() && !SHELL_ONLY_VARS.contains(k))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Common install locations for zellij, for when the shell doesn't put it
+/// on PATH.
+fn fallback_path() -> String {
+    let current = env::var("PATH").unwrap_or_default();
+    let home = env::var("HOME").unwrap_or_default();
+    format!("/opt/homebrew/bin:/usr/local/bin:{home}/.cargo/bin:{home}/.nix-profile/bin:{current}")
 }
 
 fn between_markers(out: &str) -> Option<&str> {
@@ -177,6 +210,15 @@ mod tests {
         assert_eq!(between_markers(&out), Some("/opt/homebrew/bin:/usr/bin"));
         assert_eq!(between_markers("no markers"), None);
         assert_eq!(between_markers(&format!("{MARKER}{MARKER}")), None);
+    }
+
+    #[test]
+    fn env_output_is_parsed_without_shell_only_vars() {
+        let vars = parse_env("PATH=/bin\0LG_CONFIG_FILE=a.yml,b=c.yml\0PWD=/tmp\0SHLVL=1\0");
+        assert_eq!(
+            vars,
+            vec![("PATH".into(), "/bin".into()), ("LG_CONFIG_FILE".into(), "a.yml,b=c.yml".into())]
+        );
     }
 
     #[test]
