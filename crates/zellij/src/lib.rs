@@ -627,6 +627,12 @@ pub fn set_theme(name: &str) -> Result<()> {
     write_config().map(|_| ())
 }
 
+/// Where box's own zellij config lives.
+fn config_path() -> Result<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME isn't set")?;
+    Ok(std::path::Path::new(&home).join("Library/Application Support/box/zellij/config.kdl"))
+}
+
 /// Write box's own zellij config, which starts locked so the native UI owns
 /// all the chrome and keys. Pane frames stay on: box hides them and draws
 /// its own chrome in the space they take. Sessions are shared with the web
@@ -635,12 +641,11 @@ pub fn set_theme(name: &str) -> Result<()> {
 fn write_config() -> Result<std::path::PathBuf> {
     let theme = *THEME.lock().unwrap_or_else(|e| e.into_inner());
     let kdl = THEMES.iter().find(|(n, _)| *n == theme).map_or("", |(_, kdl)| kdl);
-    let home = std::env::var_os("HOME").context("HOME isn't set")?;
-    let dir = std::path::Path::new(&home).join("Library/Application Support/box/zellij");
+    let config = config_path()?;
+    let dir = config.parent().context("config has no parent")?.to_path_buf();
     std::fs::create_dir_all(&dir)?;
     let layout = dir.join("layout.kdl");
     write_if_changed(&layout, LAYOUT)?;
-    let config = dir.join("config.kdl");
     // Box's plugin, which pushes each session's changes to Box (see
     // `events`), runs in the background of every session.
     let plugin = dir.join("plugins/box-events.wasm");
@@ -726,6 +731,30 @@ fn with_tab_bar(source: &str) -> Option<String> {
         children.nodes_mut().insert(0, template);
     }
     Some(doc.to_string())
+}
+
+/// Kill the attach clients and queries a Box that crashed or was killed
+/// left behind. They're reparented to launchd, and the ones talking to a
+/// server that has stopped answering never exit, each holding one of its
+/// connections open.
+pub fn reap_orphans() {
+    let Ok(config) = config_path() else { return };
+    for pattern in [
+        format!("^zellij --config {} ", regex_escape(&config.to_string_lossy())),
+        "^zellij --session=.* action list-(clients|tabs|panes) ".to_string(),
+    ] {
+        let _ = Command::new("pkill").args(["-9", "-P", "1", "-f", "--", &pattern]).status();
+    }
+}
+
+fn regex_escape(s: &str) -> String {
+    s.chars().fold(String::new(), |mut out, c| {
+        if "\\.+*?()|[]{}^$".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+        out
+    })
 }
 
 /// Command that attaches a client to `session` (creating it if needed).

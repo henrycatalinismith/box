@@ -505,6 +505,7 @@ impl Workspace {
         {
             eprintln!("box: push updates unavailable: {e:#}");
         }
+        zellij::reap_orphans();
         cx.on_app_quit(|_, _| {
             zellij::events::close_all();
             async {}
