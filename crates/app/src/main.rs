@@ -1772,11 +1772,25 @@ impl Workspace {
 
     fn close_tab(&mut self, session: &str, tab_id: u64, cx: &mut Context<Self>) {
         self.edits += 1;
+        let mut actions = Vec::new();
         if let Some(s) = self.sessions.iter_mut().find(|s| s.name == session) {
+            // Zellij falls back to the first tab when the active one closes,
+            // since go-to-tab-by-id leaves no tab history, so move to a
+            // neighbour first.
+            if let Some(i) = s.tabs.iter().position(|t| t.id == tab_id && t.active) {
+                let next = s.tabs.get(i + 1).or_else(|| i.checked_sub(1).and_then(|j| s.tabs.get(j)));
+                if let Some(next) = next.map(|t| t.id) {
+                    for tab in &mut s.tabs {
+                        tab.active = tab.id == next;
+                    }
+                    actions.push(vec!["go-to-tab-by-id".into(), next.to_string()]);
+                }
+            }
             s.tabs.retain(|t| t.id != tab_id);
         }
         cx.notify();
-        self.run_action(session, vec!["close-tab-by-id".into(), tab_id.to_string()], cx);
+        actions.push(vec!["close-tab-by-id".into(), tab_id.to_string()]);
+        self.run_actions(session, actions, cx);
     }
 
     fn any_visible_busy(&self) -> bool {
