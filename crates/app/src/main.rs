@@ -274,6 +274,11 @@ const TAB_ENTER_OFFSET: f32 = 16.0;
 const TAB_ENTER_STAGGER: Duration = Duration::from_millis(60);
 /// How long a closed tab or session row takes to fade out.
 const ROW_EXIT: Duration = Duration::from_millis(150);
+/// How long a closed tab row's space then takes to close up, so the rows
+/// below slide up into it.
+const ROW_COLLAPSE: Duration = Duration::from_millis(150);
+/// The gap between rows in the tab list (`gap_0p5`).
+const ROW_GAP: f32 = 2.0;
 /// How long the focused tab's highlight takes to slide to a new tab.
 const FOCUS_SLIDE: Duration = Duration::from_millis(90);
 
@@ -287,21 +292,41 @@ struct Departed<T> {
     index: usize,
     item: T,
     since: Instant,
+    /// The row's height when it left, if it closes up after fading.
+    height: Option<f32>,
 }
 
 impl<T> Departed<T> {
     fn opacity(&self) -> f32 {
         1.0 - (self.since.elapsed().as_secs_f32() / ROW_EXIT.as_secs_f32()).clamp(0.0, 1.0)
     }
+
+    /// How far the row's space has closed up after fading, from 0.0 to 1.0.
+    fn collapse(&self) -> f32 {
+        let t = self.since.elapsed().saturating_sub(ROW_EXIT).as_secs_f32() / ROW_COLLAPSE.as_secs_f32();
+        ease_out(t.clamp(0.0, 1.0))
+    }
+
+    fn lifetime(&self) -> Duration {
+        if self.height.is_some() { ROW_EXIT + ROW_COLLAPSE } else { ROW_EXIT }
+    }
 }
 
-/// Mix rows that are fading out back in at the positions they left from.
+/// Mix rows that are fading out back in at the positions they left from,
+/// with their opacity and how far their space has closed up.
 fn with_departed<'a, T>(rows: impl Iterator<Item = &'a T>, departed: &'a [Departed<T>]) -> Vec<(&'a T, f32)> {
-    let mut out: Vec<(&T, f32)> = rows.map(|r| (r, 1.0)).collect();
+    with_departed_rows(rows, departed).into_iter().map(|(r, d)| (r, d.map_or(1.0, |d| d.opacity()))).collect()
+}
+
+fn with_departed_rows<'a, T>(
+    rows: impl Iterator<Item = &'a T>,
+    departed: &'a [Departed<T>],
+) -> Vec<(&'a T, Option<&'a Departed<T>>)> {
+    let mut out: Vec<(&T, Option<&Departed<T>>)> = rows.map(|r| (r, None)).collect();
     let mut departed: Vec<_> = departed.iter().collect();
     departed.sort_by_key(|d| d.index);
     for d in departed {
-        out.insert(d.index.min(out.len()), (&d.item, d.opacity()));
+        out.insert(d.index.min(out.len()), (&d.item, Some(d)));
     }
     out
 }
@@ -2122,9 +2147,9 @@ impl Workspace {
     /// tab that has gone behind to fade out where it was.
     fn note_departures(&mut self) {
         let now = Instant::now();
-        self.departed_sessions.retain(|d| d.since.elapsed() < ROW_EXIT);
+        self.departed_sessions.retain(|d| d.since.elapsed() < d.lifetime());
         self.departed_tabs.retain(|_, tabs| {
-            tabs.retain(|d| d.since.elapsed() < ROW_EXIT);
+            tabs.retain(|d| d.since.elapsed() < d.lifetime());
             !tabs.is_empty()
         });
         if self.sessions == self.drawn_sessions {
@@ -2134,7 +2159,7 @@ impl Workspace {
         for (i, old) in drawn.into_iter().enumerate() {
             let Some(new) = self.sessions.iter().find(|s| s.name == old.name) else {
                 self.departed_tabs.remove(&old.name);
-                self.departed_sessions.push(Departed { index: i, item: old, since: now });
+                self.departed_sessions.push(Departed { index: i, item: old, since: now, height: None });
                 continue;
             };
             if new.stale || new.skipped {
@@ -2142,7 +2167,11 @@ impl Workspace {
             }
             for (j, tab) in old.tabs.into_iter().enumerate() {
                 if !new.tabs.iter().any(|t| t.id == tab.id) {
-                    self.departed_tabs.entry(old.name.clone()).or_default().push(Departed { index: j, item: tab, since: now });
+                    let height = self.tab_bounds.borrow().get(&(old.name.clone(), tab.id)).map(|b| f32::from(b.size.height));
+                    self.departed_tabs
+                        .entry(old.name.clone())
+                        .or_default()
+                        .push(Departed { index: j, item: tab, since: now, height });
                 }
             }
         }
@@ -3327,16 +3356,25 @@ impl Workspace {
             }
             let departed = self.departed_tabs.get(&session.name).map_or(&[][..], |d| d.as_slice());
             let tabs = if leaving < 1.0 {
-                session.tabs.iter().map(|t| (t, leaving)).collect()
+                session.tabs.iter().map(|t| (t, None)).collect()
             } else {
-                with_departed(session.tabs.iter(), departed)
+                with_departed_rows(session.tabs.iter(), departed)
             };
-            for (tab, opacity) in tabs {
+            for (tab, gone) in tabs {
                 let row = self.render_tab_row(session, tab, false, cx);
-                list = list.child(if opacity < 1.0 {
-                    div().opacity(opacity).child(row).into_any_element()
-                } else {
-                    row.into_any_element()
+                list = list.child(match gone {
+                    _ if leaving < 1.0 => div().opacity(leaving).child(row).into_any_element(),
+                    None => row.into_any_element(),
+                    Some(d) => {
+                        let collapse = d.collapse();
+                        div()
+                            .opacity(d.opacity())
+                            .when_some(d.height.filter(|_| collapse > 0.0), |div, h| {
+                                div.h(px(h * (1.0 - collapse))).mt(px(-ROW_GAP * collapse)).overflow_hidden()
+                            })
+                            .child(row)
+                            .into_any_element()
+                    }
                 });
             }
         }
@@ -4817,7 +4855,7 @@ mod tests {
 
     #[test]
     fn departed_rows_fade_where_they_were() {
-        let gone = |index, item| super::Departed { index, item, since: std::time::Instant::now() };
+        let gone = |index, item| super::Departed { index, item, since: std::time::Instant::now(), height: None };
         let rows = ["a", "c"];
         let departed = [gone(3, "d"), gone(1, "b")];
         let out: Vec<_> = super::with_departed(rows.iter(), &departed).into_iter().map(|(r, _)| *r).collect();
