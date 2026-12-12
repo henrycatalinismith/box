@@ -217,6 +217,8 @@ pub enum RenameTarget {
     Session(String),
     Tab { session: String, tab_id: u64 },
     Pane { session: String, pane_id: String },
+    /// Not a rename: the address of a host to start a session on.
+    RemoteHost,
 }
 
 pub enum Outcome {
@@ -311,6 +313,7 @@ impl Palette {
             (Some(RenameTarget::Session(_)), _) => ("\u{f03eb}", "Rename Session"),
             (Some(RenameTarget::Tab { .. }), _) => ("\u{f03eb}", "Rename Tab"),
             (Some(RenameTarget::Pane { .. }), _) => ("\u{f03eb}", "Rename Pane"),
+            (Some(RenameTarget::RemoteHost), _) => (crate::REMOTE_ICON, "New Remote Session"),
             (_, Some(c)) => ("\u{f0026}", c.target.label()),
             _ if self.projects.is_some() => ("\u{f0415}", "New Session"),
             _ => ("\u{f0633}", "Command Palette"),
@@ -459,6 +462,7 @@ pub fn render(
         .when(palette.rename.is_none(), |d| d.border_b_1().border_color(rgb(crate::config::theme().panel_border)))
         .when(palette.query.is_empty(), |d| {
             let placeholder = match (&palette.rename, &palette.close_confirm) {
+                (Some(RenameTarget::RemoteHost), _) => "ssh://user@host".to_string(),
                 (Some(_), _) => "New name".to_string(),
                 (_, Some(c)) => c.target.question(),
                 _ if palette.projects.is_some() => "New session".to_string(),

@@ -7,6 +7,7 @@ use gpui::Keystroke;
 pub enum CommandId {
     NewTab,
     NewSession,
+    NewRemoteSession,
     CloseSession,
     Paste,
     CloseTab,
@@ -102,6 +103,7 @@ pub struct Command {
 pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::NewTab, name: "New Tab", shortcut: Some(cmd("t")), alt: None },
     Command { id: CommandId::NewSession, name: "New Session", shortcut: Some(cmd("n")), alt: None },
+    Command { id: CommandId::NewRemoteSession, name: "New Remote Session", shortcut: None, alt: None },
     // Closes the focused pane, and the tab with it if that was its last pane.
     Command { id: CommandId::CloseTab, name: "Close Tab", shortcut: Some(cmd("w")), alt: None },
     Command { id: CommandId::ToggleSuspended, name: "Run or Suspend Commands", shortcut: None, alt: None },

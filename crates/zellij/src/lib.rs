@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 pub mod events;
+mod remote;
 mod watch;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -281,6 +282,220 @@ fn zellij() -> Command {
     cmd
 }
 
+/// Hosts Box has started sessions on, as given to ssh (e.g.
+/// `user@example.com`). Their sessions go by `host:name`. Only kept while
+/// Box runs.
+static HOSTS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// The `host:name` keys of the remote sessions Box started. Only these
+/// are shown, not every session running on their hosts.
+static REMOTE_SESSIONS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Marks a `zellij()` command as one to run on a remote host. `resolve`
+/// turns it into an ssh command just before it runs.
+const HOST_ENV: &str = "BOX_SSH_HOST";
+
+/// Remote queries go through ssh, whose first connection to a host can
+/// take a while, so they get at least this long.
+const REMOTE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Show the session `name` on `host` from now on, returning its key.
+pub fn add_remote_session(host: &str, name: &str) -> String {
+    let mut hosts = HOSTS.write().unwrap_or_else(|e| e.into_inner());
+    if !hosts.iter().any(|h| h == host) {
+        hosts.push(host.to_string());
+    }
+    let key = remote_key(host, name);
+    let mut sessions = REMOTE_SESSIONS.write().unwrap_or_else(|e| e.into_inner());
+    if !sessions.contains(&key) {
+        sessions.push(key.clone());
+    }
+    key
+}
+
+/// Stop showing a remote session, e.g. one that couldn't be started.
+pub fn forget_remote_session(key: &str) {
+    REMOTE_SESSIONS.write().unwrap_or_else(|e| e.into_inner()).retain(|k| k != key);
+}
+
+fn is_started_remote_session(key: &str) -> bool {
+    REMOTE_SESSIONS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|k| k == key)
+}
+
+#[cfg(test)]
+fn set_hosts(hosts: Vec<String>) {
+    *HOSTS.write().unwrap_or_else(|e| e.into_inner()) = hosts;
+}
+
+fn hosts() -> Vec<String> {
+    HOSTS.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The host a session key belongs to, and the name zellij knows the
+/// session by there. Local sessions have no host.
+pub fn split_key(key: &str) -> (Option<String>, &str) {
+    for host in hosts() {
+        if let Some(name) = key.strip_prefix(&host).and_then(|r| r.strip_prefix(':')) {
+            return (Some(host), name);
+        }
+    }
+    (None, key)
+}
+
+pub fn is_remote(key: &str) -> bool {
+    split_key(key).0.is_some()
+}
+
+fn remote_key(host: &str, name: &str) -> String {
+    format!("{host}:{name}")
+}
+
+/// `zellij()` for the session `key`'s host, and the name to pass it.
+fn zellij_for(key: &str) -> (Command, &str) {
+    let (host, name) = split_key(key);
+    (zellij_on(host.as_deref()), name)
+}
+
+fn zellij_on(host: Option<&str>) -> Command {
+    let mut cmd = zellij();
+    if let Some(host) = host {
+        cmd.env(HOST_ENV, host);
+    }
+    cmd
+}
+
+/// ssh options sharing one connection per host between Box's many short
+/// zellij commands, and never prompting, since nothing could answer.
+fn ssh_options() -> Vec<String> {
+    [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        "ControlPath=/tmp/box-ssh-%C",
+        "-o",
+        "ControlPersist=120",
+        "-o",
+        "ServerAliveInterval=10",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// An ssh command running the shell command `line` on `host`.
+fn ssh(host: &str, line: &str) -> Command {
+    let mut ssh = Command::new("ssh");
+    ssh.args(ssh_target(host)).arg("--").arg(line);
+    ssh
+}
+
+/// The ssh options and destination that reach `host`, which may end
+/// with `:port`.
+fn ssh_target(host: &str) -> Vec<String> {
+    let mut args = ssh_options();
+    match host.rsplit_once(':') {
+        Some((dest, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            args.extend(["-p".into(), port.into(), dest.into()]);
+        }
+        _ => args.push(host.into()),
+    }
+    args
+}
+
+/// The host in an address like `ssh://user@example.com:2222`, as
+/// `user@example.com:2222`. The `ssh://` is optional.
+pub fn parse_host(address: &str) -> Result<String> {
+    let host = address.trim();
+    let host = host.strip_prefix("ssh://").unwrap_or(host).trim_end_matches('/');
+    let (dest, port) = match host.rsplit_once(':') {
+        Some((dest, port)) => (dest, Some(port)),
+        None => (host, None),
+    };
+    let name = dest.rsplit_once('@').map_or(dest, |(_, h)| h);
+    if name.is_empty() || dest.starts_with('-') || dest.starts_with('@') {
+        bail!("{address:?} isn't a host, e.g. ssh://user@example.com");
+    }
+    if dest.chars().any(|c| c.is_whitespace() || "/:'\"\\`$;&|<>()".contains(c)) {
+        bail!("{address:?} isn't a valid ssh address");
+    }
+    if let Some(port) = port
+        && !port.parse::<u16>().is_ok_and(|p| p > 0)
+    {
+        bail!("{port:?} isn't a valid port");
+    }
+    Ok(host.to_string())
+}
+
+/// Start a session in the background on the remote host in `key`, with
+/// box's config, so attaching to it lands in a session that's ready.
+/// Closes zellij's welcome popup, which zellij on Linux shows in every
+/// new session until it's told never to.
+pub fn create_remote_session(key: &str) -> Result<()> {
+    let (Some(host), name) = split_key(key) else { bail!("{key} isn't on a remote host") };
+    remote::sync(&host)?;
+    let config = remote::config_path(&host).context("box's config isn't on the host")?;
+    // Over ssh without a terminal, the server would get no TERM, and the
+    // shells in its panes would draw for a dumb terminal.
+    run_with_timeout(
+        zellij_on(Some(&host))
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .args(["--config", &config, "attach", "--create-background", name]),
+        DELETE_TIMEOUT,
+    )?;
+    for _ in 0..20 {
+        let panes = list_panes(key).unwrap_or_default();
+        if let Some(welcome) = panes.iter().find(|p| p.is_plugin && p.plugin_url.as_deref() == Some("configuration")) {
+            let _ = action(key, &["close-pane", "--pane-id", &welcome.qualified_id()]);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_=/.,:@%+".contains(c)) {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The command to actually run for `cmd`: itself, or for a remote one, an
+/// ssh command running it on the host with the same arguments and env.
+fn resolve(cmd: &Command) -> (Command, bool) {
+    let host = cmd
+        .get_envs()
+        .find(|(k, _)| *k == HOST_ENV)
+        .and_then(|(_, v)| v)
+        .map(|v| v.to_string_lossy().into_owned());
+    let Some(host) = host else {
+        let mut copy = Command::new(cmd.get_program());
+        copy.args(cmd.get_args());
+        for (k, v) in cmd.get_envs() {
+            match v {
+                Some(v) => copy.env(k, v),
+                None => copy.env_remove(k),
+            };
+        }
+        return (copy, false);
+    };
+    let mut line = vec!["env".to_string()];
+    for (k, v) in cmd.get_envs() {
+        if let Some(v) = v
+            && k != HOST_ENV
+        {
+            line.push(shell_quote(&format!("{}={}", k.to_string_lossy(), v.to_string_lossy())));
+        }
+    }
+    line.push("zellij".into());
+    line.extend(cmd.get_args().map(|a| shell_quote(&a.to_string_lossy())));
+    (ssh(&host, &line.join(" ")), true)
+}
+
 /// How long a query run on every poll may take. A session whose server
 /// stops responding would otherwise hold up the poll for every session.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -310,6 +525,11 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<String> {
 /// Run zellij, killing it if it hasn't finished within `timeout`.
 fn output(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output> {
     use std::os::unix::process::CommandExt;
+    let (mut cmd, remote) = resolve(cmd);
+    let timeout = if remote { timeout.max(REMOTE_TIMEOUT) } else { timeout };
+    // `resolve` doesn't carry stdio over, and nothing run here reads
+    // stdin; ssh would otherwise hold on to Box's.
+    cmd.stdin(Stdio::null());
     // In its own process group, so anything it starts is killed with it
     // and can't keep the pipes (and the threads reading them) open.
     let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn() {
@@ -358,7 +578,11 @@ fn output(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output> 
 /// an error when there are no sessions, so a failure that prints nothing
 /// to stdout means none.
 fn session_lines(timeout: Duration) -> Result<String> {
-    let out = output(zellij().args(["list-sessions", "--no-formatting"]), timeout)?;
+    session_lines_on(None, timeout)
+}
+
+fn session_lines_on(host: Option<&str>, timeout: Duration) -> Result<String> {
+    let out = output(zellij_on(host).args(["list-sessions", "--no-formatting"]), timeout)?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.status.success() && !stdout.trim().is_empty() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
@@ -393,7 +617,10 @@ pub fn list_sessions_where(read: impl Fn(&str) -> bool + Sync) -> Result<Listing
 /// renamed since, instead of running `zellij list-sessions` again.
 pub fn poll_sessions_where(read: impl Fn(&str) -> bool + Sync) -> Result<Listing> {
     match watch::cached_names() {
-        Some(names) => Ok(read_sessions(names, None, read)),
+        Some(mut names) => {
+            names.extend(remote_names(false));
+            Ok(read_sessions(names, None, read))
+        }
         None => list_sessions_where(read),
     }
 }
@@ -405,9 +632,67 @@ fn list_names() -> Result<(Vec<String>, Duration)> {
     let out = session_lines(QUERY_TIMEOUT)?;
     let took = start.elapsed();
     // Exited sessions are resurrectable but not running; skip them.
-    let names = running_sessions(&out);
+    let mut names = running_sessions(&out);
     watch::listed(&names);
+    names.extend(remote_names(true));
     Ok((names, took))
+}
+
+/// How often remote hosts' sessions are listed while polling. Nothing
+/// says when they change, as the socket watch does for local ones.
+const REMOTE_LIST_EVERY: Duration = Duration::from_secs(5);
+
+/// Each host's running sessions from when they were last listed.
+static REMOTE_NAMES: std::sync::Mutex<Vec<(String, Vec<String>, Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// The running sessions Box started on remote hosts, as `host:name` keys.
+/// Hosts listed within `REMOTE_LIST_EVERY` aren't asked again unless
+/// `fresh`.
+/// A host that can't be reached keeps the sessions it last had, so a
+/// dropped connection doesn't make them vanish from the sidebar. Hosts
+/// that answer get box's config and plugin brought up to date.
+fn remote_names(fresh: bool) -> Vec<String> {
+    let hosts = hosts();
+    let cached = REMOTE_NAMES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let previous = |host: &str| cached.iter().find(|(h, ..)| h == host);
+    let listed: Vec<(String, Vec<String>, Instant)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = hosts
+            .iter()
+            .map(|host| {
+                let due = fresh || previous(host).is_none_or(|(_, _, at)| at.elapsed() >= REMOTE_LIST_EVERY);
+                due.then(|| {
+                    scope.spawn(move || {
+                        let names = session_lines_on(Some(host), QUERY_TIMEOUT).map(|o| running_sessions(&o))?;
+                        if let Err(e) = remote::sync(host) {
+                            eprintln!("box: setting up {host}: {e:#}");
+                        }
+                        anyhow::Ok(names)
+                    })
+                })
+            })
+            .collect();
+        hosts
+            .iter()
+            .zip(handles)
+            .map(|(host, handle)| {
+                let listed = handle
+                    .and_then(|h| h.join().ok())
+                    .and_then(|r| r.inspect_err(|e| eprintln!("box: listing sessions on {host}: {e:#}")).ok());
+                match (listed, previous(host)) {
+                    (Some(names), _) => (host.clone(), names, Instant::now()),
+                    (None, Some((_, old, _))) => (host.clone(), old.clone(), Instant::now()),
+                    (None, None) => (host.clone(), vec![], Instant::now()),
+                }
+            })
+            .collect()
+    });
+    let names = listed
+        .iter()
+        .flat_map(|(host, names, _)| names.iter().map(|n| remote_key(host, n)))
+        .filter(|key| is_started_remote_session(key))
+        .collect();
+    *REMOTE_NAMES.lock().unwrap_or_else(|e| e.into_inner()) = listed;
+    names
 }
 
 fn read_sessions(names: Vec<String>, took: Option<Duration>, read: impl Fn(&str) -> bool + Sync) -> Listing {
@@ -476,6 +761,9 @@ pub fn session_names() -> Result<Vec<String>> {
 /// Rename a session. zellij only logs a failed rename, so check that the
 /// new name took effect.
 pub fn rename_session(session: &str, name: &str) -> Result<()> {
+    if is_remote(session) {
+        bail!("sessions on other machines can't be renamed from Box yet");
+    }
     if name.starts_with('-') {
         bail!("session names can't start with -");
     }
@@ -496,8 +784,9 @@ pub fn list_tabs(session: &str) -> Result<Vec<Tab>> {
     let (tabs, panes, focused) = std::thread::scope(|scope| {
         let panes = scope.spawn(|| list_panes(session));
         let focused = scope.spawn(|| client_panes(session));
+        let (mut cmd, name) = zellij_for(session);
         let tabs = run_with_timeout(
-            zellij().arg(session_flag(session)).args(["action", "list-tabs", "--json", "--state"]),
+            cmd.arg(session_flag(name)).args(["action", "list-tabs", "--json", "--state"]),
             QUERY_TIMEOUT,
         );
         let panes = panes.join().unwrap_or_else(|_| bail!("listing panes panicked"));
@@ -528,16 +817,16 @@ fn assemble(mut tabs: Vec<Tab>, mut panes: Vec<Pane>, focused: &[(bool, u64)]) -
 }
 
 pub fn list_panes(session: &str) -> Result<Vec<Pane>> {
-    let out = run_with_timeout(
-        zellij().arg(session_flag(session)).args(["action", "list-panes", "--json", "--all"]),
-        QUERY_TIMEOUT,
-    )?;
+    let (mut cmd, name) = zellij_for(session);
+    let out =
+        run_with_timeout(cmd.arg(session_flag(name)).args(["action", "list-panes", "--json", "--all"]), QUERY_TIMEOUT)?;
     Ok(serde_json::from_str(&out)?)
 }
 
 /// The pane each attached client is on, as `(is_plugin, id)`.
 fn client_panes(session: &str) -> Result<Vec<(bool, u64)>> {
-    let out = run_with_timeout(zellij().arg(session_flag(session)).args(["action", "list-clients"]), QUERY_TIMEOUT)?;
+    let (mut cmd, name) = zellij_for(session);
+    let out = run_with_timeout(cmd.arg(session_flag(name)).args(["action", "list-clients"]), QUERY_TIMEOUT)?;
     Ok(out
         .lines()
         .skip(1)
@@ -550,7 +839,8 @@ fn client_panes(session: &str) -> Result<Vec<(bool, u64)>> {
 }
 
 pub fn action(session: &str, args: &[&str]) -> Result<()> {
-    run_with_timeout(zellij().arg(session_flag(session)).arg("action").args(args), ACTION_TIMEOUT).map(|_| ())
+    let (mut cmd, name) = zellij_for(session);
+    run_with_timeout(cmd.arg(session_flag(name)).arg("action").args(args), ACTION_TIMEOUT).map(|_| ())
 }
 
 /// Focus a pane that was just created. Zellij reports a new pane's id
@@ -573,8 +863,9 @@ pub fn focus_new_pane(session: &str, qualified_id: &str) -> Result<()> {
 /// `new-pane --near-current-pane` target that pane rather than the focused
 /// one. Returns the action's output.
 pub fn action_from_pane(session: &str, pane_id: u64, args: &[&str]) -> Result<String> {
+    let (mut cmd, name) = zellij_for(session);
     run_with_timeout(
-        zellij().env("ZELLIJ_PANE_ID", pane_id.to_string()).arg(session_flag(session)).arg("action").args(args),
+        cmd.env("ZELLIJ_PANE_ID", pane_id.to_string()).arg(session_flag(name)).arg("action").args(args),
         ACTION_TIMEOUT,
     )
 }
@@ -594,12 +885,13 @@ pub fn move_tab_actions(tab_id: u64, from: usize, to: usize) -> Vec<Vec<String>>
 /// (e.g. its last tab was closed) doesn't linger as resurrectable. The
 /// client can exit before the server has finished shutting down, so give
 /// a running session a moment to exit; one that stays up is left alone.
-pub fn delete_if_exited(session: &str) -> Result<()> {
+pub fn delete_if_exited(key: &str) -> Result<()> {
+    let (host, session) = split_key(key);
     for _ in 0..20 {
-        let out = session_lines(ACTION_TIMEOUT)?;
+        let out = session_lines_on(host.as_deref(), ACTION_TIMEOUT)?;
         if !running_sessions(&out).iter().any(|n| n == session) {
             if out.lines().any(|l| l.split_whitespace().next() == Some(session)) {
-                delete_session(session)?;
+                delete_session(key)?;
             }
             return Ok(());
         }
@@ -610,7 +902,8 @@ pub fn delete_if_exited(session: &str) -> Result<()> {
 
 /// Kill a session if it's running and delete it so it can't be resurrected.
 pub fn delete_session(session: &str) -> Result<()> {
-    run_with_timeout(zellij().args(["delete-session", "--force", "--", session]), DELETE_TIMEOUT).map(|_| ())
+    let (mut cmd, name) = zellij_for(session);
+    run_with_timeout(cmd.args(["delete-session", "--force", "--", name]), DELETE_TIMEOUT).map(|_| ())
 }
 
 /// Every tab gets a one-row compact bar along the bottom. box hides it
@@ -664,8 +957,6 @@ fn config_path() -> Result<std::path::PathBuf> {
 /// client, which shows the compact bar box hides.
 /// It replaces the user's zellij config rather than merging with it.
 fn write_config() -> Result<std::path::PathBuf> {
-    let theme = *THEME.lock().unwrap_or_else(|e| e.into_inner());
-    let kdl = THEMES.iter().find(|(n, _)| *n == theme).map_or("", |(_, kdl)| kdl);
     let config = config_path()?;
     let dir = config.parent().context("config has no parent")?.to_path_buf();
     std::fs::create_dir_all(&dir)?;
@@ -674,28 +965,32 @@ fn write_config() -> Result<std::path::PathBuf> {
     // Box's plugin, which pushes each session's changes to Box (see
     // `events`), runs in the background of every session.
     let plugin = dir.join("plugins/box-events.wasm");
-    let load_plugins = if plugin.exists() {
-        format!("load_plugins {{\n    {:?}\n}}\n", format!("file:{}", plugin.to_string_lossy()))
-    } else {
-        String::new()
-    };
-    write_if_changed(
-        &config,
-        &format!(
-            "default_layout {:?}\n\
-             default_mode \"locked\"\n\
-             pane_frames true\n\
-             simplified_ui true\n\
-             show_startup_tips false\n\
-             show_release_notes false\n\
-             web_sharing \"on\"\n\
-             theme {theme:?}\n\
-             {load_plugins}\
-             {kdl}",
-            layout.to_string_lossy()
-        ),
-    )?;
+    let plugin = plugin.exists().then(|| plugin.to_string_lossy().into_owned());
+    write_if_changed(&config, &config_text(&layout.to_string_lossy(), plugin.as_deref()))?;
     Ok(config)
+}
+
+/// The contents of box's zellij config, for a layout and plugin kept at
+/// the paths given.
+fn config_text(layout: &str, plugin: Option<&str>) -> String {
+    let theme = *THEME.lock().unwrap_or_else(|e| e.into_inner());
+    let kdl = THEMES.iter().find(|(n, _)| *n == theme).map_or("", |(_, kdl)| kdl);
+    let load_plugins = match plugin {
+        Some(plugin) => format!("load_plugins {{\n    {:?}\n}}\n", format!("file:{plugin}")),
+        None => String::new(),
+    };
+    format!(
+        "default_layout {layout:?}\n\
+         default_mode \"locked\"\n\
+         pane_frames true\n\
+         simplified_ui true\n\
+         show_startup_tips false\n\
+         show_release_notes false\n\
+         web_sharing \"on\"\n\
+         theme {theme:?}\n\
+         {load_plugins}\
+         {kdl}"
+    )
 }
 
 /// Running sessions reload their config when it changes, so leave the file
@@ -797,6 +1092,21 @@ pub fn reap_orphans() {
     }
 }
 
+/// Kill and delete every remote session Box started, all at once, since
+/// Box can't show them again after it restarts.
+pub fn kill_remote_sessions() {
+    let keys = REMOTE_SESSIONS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    std::thread::scope(|scope| {
+        for key in &keys {
+            scope.spawn(move || {
+                if let Err(e) = delete_session(key) {
+                    eprintln!("box: killing {key}: {e:#}");
+                }
+            });
+        }
+    });
+}
+
 /// Kill this process's attach clients, so a client stuck on an
 /// unresponsive server doesn't outlive Box.
 pub fn kill_clients() {
@@ -824,6 +1134,19 @@ fn regex_escape(s: &str) -> String {
 pub fn attach_command(session: &str, project: Option<&std::path::Path>) -> Result<Vec<String>> {
     if session.starts_with('-') {
         bail!("can't attach to {session}: session names starting with - can't be passed to zellij attach");
+    }
+    if let (Some(host), name) = split_key(session) {
+        // `-e none` passes `~` through instead of treating it as an ssh
+        // escape. Box's config is used once it has been copied over.
+        let mut line = vec!["zellij".to_string()];
+        if let Some(config) = remote::config_path(&host) {
+            line.extend(["--config".into(), shell_quote(&config)]);
+        }
+        line.extend(["attach".into(), shell_quote(name)]);
+        let mut argv = vec!["ssh".to_string(), "-t".into(), "-e".into(), "none".into()];
+        argv.extend(ssh_target(&host));
+        argv.extend(["--".into(), line.join(" ")]);
+        return Ok(argv);
     }
     let config = write_config()?;
     let mut argv = vec!["zellij".into(), "--config".into(), config.to_string_lossy().into_owned()];
@@ -997,6 +1320,40 @@ mod tests {
         assert_eq!(tab(vec![question]).alert(), Some(Alert::Question));
         let mixed = tab(vec![agent("Idle", &["Idle"]), agent("Working", &["Working"]), agent("Idle", &[])]);
         assert_eq!(mixed.activity(), Some(Activity::Working));
+    }
+
+    #[test]
+    fn parses_ssh_addresses() {
+        assert_eq!(parse_host("ssh://user@example.com").unwrap(), "user@example.com");
+        assert_eq!(parse_host(" user@example.com:2222/ ").unwrap(), "user@example.com:2222");
+        assert_eq!(parse_host("pi").unwrap(), "pi");
+        for bad in ["", "ssh://", "-oProxyCommand=x", "henry@", "a b", "h:0", "h:99999", "h:x", "h/path", "h;rm"] {
+            assert!(parse_host(bad).is_err(), "{bad}");
+        }
+        let args = ssh_target("user@example.com:2222");
+        assert_eq!(args[args.len() - 3..], ["-p", "2222", "user@example.com"]);
+        assert_eq!(ssh_target("pi").last().unwrap(), "pi");
+    }
+
+    #[test]
+    fn remote_sessions_run_over_ssh() {
+        set_hosts(vec!["user@example.com".into()]);
+        assert_eq!(split_key("user@example.com:work"), (Some("user@example.com".into()), "work"));
+        assert_eq!(split_key("work"), (None, "work"));
+        let (mut cmd, name) = zellij_for("user@example.com:it's");
+        cmd.env("ZELLIJ_PANE_ID", "3").arg(session_flag(name)).args(["action", "list-tabs"]);
+        let (ssh, remote) = resolve(&cmd);
+        assert!(remote);
+        assert_eq!(ssh.get_program(), "ssh");
+        let args: Vec<_> = ssh.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            args[args.len() - 3..],
+            ["user@example.com", "--", "env ZELLIJ_PANE_ID=3 zellij '--session=it'\\''s' action list-tabs"]
+        );
+        let argv = attach_command("user@example.com:work", None).unwrap();
+        assert_eq!((argv[0].as_str(), argv.last().unwrap().as_str()), ("ssh", "zellij attach work"));
+        set_hosts(vec![]);
+        assert!(!resolve(&zellij_for("user@example.com:work").0).1);
     }
 
     #[test]

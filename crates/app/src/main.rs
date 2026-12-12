@@ -269,6 +269,9 @@ struct Workspace {
     tab_switches: usize,
     /// Sessions the app has started that zellij may not list yet.
     pending_sessions: HashSet<String>,
+    /// Pending sessions on remote hosts still being started there, which
+    /// can't be attached to yet.
+    creating: HashSet<String>,
     /// Project files for pending sessions, used when they're
     /// first attached.
     pending_projects: HashMap<String, std::path::PathBuf>,
@@ -519,6 +522,7 @@ impl Workspace {
         zellij::reap_orphans();
         cx.on_app_quit(|_, _| {
             zellij::events::close_all();
+            zellij::kill_remote_sessions();
             zellij::kill_clients();
             async {}
         })
@@ -674,6 +678,7 @@ impl Workspace {
             edits: 0,
             tab_switches: 0,
             pending_sessions: HashSet::new(),
+            creating: HashSet::new(),
             pending_projects: HashMap::new(),
             active: None,
             collapsed: HashSet::new(),
@@ -1738,6 +1743,9 @@ impl Workspace {
     }
 
     fn activate(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.creating.contains(name) {
+            return;
+        }
         let dead = self.terminals.get(name).is_some_and(|t| t.has_exited());
         if dead || !self.terminals.contains_key(name) {
             let project = self.pending_projects.remove(name);
@@ -2089,7 +2097,62 @@ impl Workspace {
             RenameTarget::Pane { session, pane_id } => {
                 self.run_action(&session, vec!["rename-pane".into(), "--pane-id".into(), pane_id, "--".into(), name], cx);
             }
+            RenameTarget::RemoteHost => self.start_remote_session(name, cx),
         }
+    }
+
+    /// Ask for the address of a host to start a session on.
+    fn new_remote_session(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.palette = Some(Palette::rename(RenameTarget::RemoteHost, String::new()));
+        cx.notify();
+    }
+
+    /// Start a session on the host at `address` (e.g.
+    /// `ssh://user@example.com`) and switch to it. Box shows the sessions it
+    /// starts this way until it quits, but not the host's other sessions.
+    /// The session is started in the background over ssh and attached to
+    /// once it's up.
+    fn start_remote_session(&mut self, address: String, cx: &mut Context<Self>) {
+        let host = match zellij::parse_host(&address) {
+            Ok(host) => host,
+            Err(e) => {
+                self.palette = Some(Palette::rename(RenameTarget::RemoteHost, address));
+                self.show_error(e.to_string(), cx);
+                return;
+            }
+        };
+        let name = new_session_name(|n| self.sessions.iter().any(|s| s.name == format!("{host}:{n}")));
+        let key = zellij::add_remote_session(&host, &name);
+        self.sessions.push(Session { name: key.clone(), tabs: vec![], stale: false, skipped: false });
+        self.pending_sessions.insert(key.clone());
+        self.creating.insert(key.clone());
+        self.edits += 1;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn({
+                let key = key.clone();
+                async move { zellij::create_remote_session(&key) }
+            });
+            let result = result.await;
+            let _ = this.update(cx, |this, cx| {
+                this.creating.remove(&key);
+                match result {
+                    Ok(()) => this.activate(&key, cx),
+                    Err(e) => {
+                        zellij::forget_remote_session(&key);
+                        this.pending_sessions.remove(&key);
+                        this.sessions.retain(|s| s.name != key);
+                        let mut message = format!("Couldn't start a session on {host}: {e:#}");
+                        if message.contains("Permission denied") {
+                            message.push_str(". Box needs to log in without a password; try ssh-copy-id.");
+                        }
+                        this.show_error(message, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Start a new session, first asking which project to use if the user
@@ -2189,6 +2252,7 @@ impl Workspace {
                 }
             }
             CommandId::NewSession => self.new_session(cx),
+            CommandId::NewRemoteSession => self.new_remote_session(cx),
             CommandId::CloseTab => self.close_focused_pane(cx),
             CommandId::ToggleSuspended => {
                 if let Some((session, tab)) = self.active_tab() {
@@ -2949,15 +3013,15 @@ impl Workspace {
             .pr_3()
             .gap_1p5()
             .child(
-                sidebar_header_button("sidebar-activity", eye_icon, if self.activity_view { "Hide Activity" } else { "Show Activity" }, CommandId::ToggleActivity, self.activity_view, 15.0)
+                sidebar_header_button("sidebar-activity", eye_icon, if self.activity_view { "Hide Activity" } else { "Show Activity" }, Some(CommandId::ToggleActivity), self.activity_view, 15.0)
                     .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::ToggleActivity, cx))),
             )
             .child(
-                sidebar_header_button("sidebar-palette", COMMAND_ICON, "Command Palette", CommandId::CommandPalette, false, 12.0)
+                sidebar_header_button("sidebar-palette", COMMAND_ICON, "Command Palette", Some(CommandId::CommandPalette), false, 12.0)
                     .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::CommandPalette, cx))),
             )
             .child(
-                sidebar_header_button("sidebar-new-tab", PLUS_ICON, "New Tab", CommandId::NewTab, false, 12.0)
+                sidebar_header_button("sidebar-new-tab", PLUS_ICON, "New Tab", Some(CommandId::NewTab), false, 12.0)
                     .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::NewTab, cx))),
             );
 
@@ -3010,6 +3074,12 @@ impl Workspace {
                         }),
                     )
                     .child(list),
+            )
+            .child(
+                div().flex_none().flex().justify_end().px_3().py_2().child(
+                    sidebar_header_button("sidebar-new-remote", REMOTE_ICON, "New Remote Session", Some(CommandId::NewRemoteSession), false, 14.0)
+                        .on_click(cx.listener(|this, _, _, cx| this.new_remote_session(cx))),
+                ),
             )
             .child(handle)
     }
@@ -3315,15 +3385,16 @@ const EYE_ICON: &str = "\u{f0208}";
 const EYE_PLUS_ICON: &str = "\u{f086c}";
 const COMMAND_ICON: &str = "\u{f0633}";
 const PLUS_ICON: &str = "\u{f0415}";
+pub const REMOTE_ICON: &str = "\u{f0c60}";
 const SIDEBAR_BUTTON_SIZE: f32 = 26.0;
 
 /// A button in the sidebar header. The line height matches the glyph size
 /// so the glyph sits at the button's true centre.
-fn sidebar_header_button(id: &'static str, icon: &'static str, tooltip: impl Into<SharedString>, command: CommandId, active: bool, icon_size: f32) -> gpui::Stateful<gpui::Div> {
+fn sidebar_header_button(id: &'static str, icon: &'static str, tooltip: impl Into<SharedString>, command: Option<CommandId>, active: bool, icon_size: f32) -> gpui::Stateful<gpui::Div> {
     let theme = crate::config::theme();
     div()
         .id(id)
-        .with_tooltip(tooltip, Some(command))
+        .with_tooltip(tooltip, command)
         .flex()
         .items_center()
         .justify_center()

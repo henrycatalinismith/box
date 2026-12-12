@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::{Pane, Tab, assemble, session_flag, zellij};
+use crate::{Pane, Tab, assemble, resolve, session_flag, split_key, zellij_for};
 
 /// How long to wait before opening a session's pipe again after it closed.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -72,6 +72,11 @@ pub fn enable(wasm: &Path, on_change: impl Fn() + Send + Sync + 'static) -> Resu
     Ok(())
 }
 
+/// The plugin as installed for local sessions, once push updates are on.
+pub(crate) fn plugin() -> Option<&'static Path> {
+    PLUGIN.get().map(PathBuf::as_path)
+}
+
 /// Close every session's pipe. They outlive Box otherwise.
 pub fn close_all() {
     retain(&[]);
@@ -114,6 +119,12 @@ pub(crate) fn note_polled(session: &str, tabs: &[Tab]) {
 /// it isn't open.
 pub(crate) fn tabs(session: &str) -> Option<Vec<Tab>> {
     let plugin = PLUGIN.get()?;
+    // Remote sessions run the copy of the plugin `remote::sync` put on
+    // their host.
+    let url = match split_key(session).0 {
+        Some(host) => crate::remote::plugin_url(&host)?,
+        None => format!("file:{}", plugin.to_string_lossy()),
+    };
     if !LOADED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(session)) {
         return None;
     }
@@ -126,7 +137,7 @@ pub(crate) fn tabs(session: &str) -> Option<Vec<Tab>> {
             Some(_) => {}
         }
     }
-    subs.insert(session.to_string(), subscribe(session, plugin));
+    subs.insert(session.to_string(), subscribe(session, url));
     None
 }
 
@@ -145,7 +156,7 @@ pub(crate) fn retain(names: &[String]) {
     });
 }
 
-fn subscribe(session: &str, plugin: &Path) -> Subscription {
+fn subscribe(session: &str, url: String) -> Subscription {
     let sub = Subscription {
         child: Arc::new(Mutex::new(None)),
         tabs: Arc::new(Mutex::new(None)),
@@ -153,14 +164,14 @@ fn subscribe(session: &str, plugin: &Path) -> Subscription {
     };
     let (child_slot, tabs, closed) = (sub.child.clone(), sub.tabs.clone(), sub.closed.clone());
     let session = session.to_string();
-    let url = format!("file:{}", plugin.to_string_lossy());
     std::thread::spawn(move || {
         use std::os::unix::process::CommandExt;
-        let spawned = zellij()
-            .arg(session_flag(&session))
-            // With a payload, rather than stdin, the pipe stays open for as
-            // long as the plugin holds it.
-            .args(["pipe", "--plugin", &url, "--name", PIPE_NAME, "--", "subscribe"])
+        let (mut cmd, name) = zellij_for(&session);
+        // With a payload, rather than stdin, the pipe stays open for as
+        // long as the plugin holds it.
+        cmd.arg(session_flag(name)).args(["pipe", "--plugin", &url, "--name", PIPE_NAME, "--", "subscribe"]);
+        let spawned = resolve(&cmd)
+            .0
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
