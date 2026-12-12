@@ -2,7 +2,7 @@
 
 A native macOS client for [Zellij](https://zellij.dev) built on GPUI
 
-![Box with sessions, agent tabs and a split pane](docs/screenshots/box.webp)
+![Box with sessions, agent tabs and a split pane](docs/src/screenshots/box.webp)
 
 Box draws its own chrome using  instead of relying on Zellij's TUIs
 
@@ -12,7 +12,7 @@ Box draws its own chrome using  instead of relying on Zellij's TUIs
 - Tabs show as busy when a program reports that it's working (OSC 7501 or Zellij's attention status)
 - Activity view that groups agent tabs from every session into Blocked, Working and Done (Cmd+.)
 
-![The sidebar's activity view](docs/screenshots/activity.webp)
+![The sidebar's activity view](docs/src/screenshots/activity.webp)
 
 ## Still Zellij underneath
 
@@ -22,7 +22,7 @@ These are the same live session, in Box and in Zellij's web client:
 
 | In box | In `zellij web` |
 | --- | --- |
-| ![The box session in Box](docs/screenshots/box.webp) | ![The same session in the zellij web client](docs/screenshots/web.webp) |
+| ![The box session in Box](docs/src/screenshots/box.webp) | ![The same session in the zellij web client](docs/src/screenshots/web.webp) |
 
 Box hides Zellij's compact bar in its own window, but other clients still see it.
 

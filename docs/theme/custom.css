@@ -1,0 +1,56 @@
+table {
+    width: 100%;
+    display: table;
+}
+
+.navy {
+    --bg: #05181d;
+    --fg: #d4e5ea;
+
+    --sidebar-bg: #031216;
+    --sidebar-fg: #a9babf;
+    --sidebar-non-existant: #87979c;
+    --sidebar-active: #39a8f8;
+    --sidebar-spacer: #12292f;
+    --sidebar-header-border-color: #12292f;
+
+    --scrollbar: #204a56;
+
+    --icons: #87979c;
+    --icons-hover: #d4e5ea;
+
+    --links: #39a8f8;
+
+    --inline-code-color: #2ab3a8;
+
+    --theme-popup-bg: #002029;
+    --theme-popup-border: #204a56;
+    --theme-hover: #163f4b;
+
+    --quote-bg: #002029;
+    --quote-border: #204a56;
+
+    --table-border-color: #12292f;
+    --table-header-bg: #163139;
+    --table-alternate-bg: #031216;
+
+    --searchbar-border-color: #204a56;
+    --searchbar-bg: #002029;
+    --searchbar-fg: #d4e5ea;
+    --searchbar-shadow-color: #000;
+    --searchresults-header-fg: #87979c;
+    --searchresults-border-color: #204a56;
+    --searchresults-li-bg: #002029;
+    --search-mark-bg: #9f7903;
+}
+
+.navy .menu-bar,
+.navy .menu-bar:not(:hover).bordered {
+    background-color: #05181d;
+}
+
+.navy pre,
+.navy code.hljs,
+.navy pre > .buttons {
+    background: #002029;
+}

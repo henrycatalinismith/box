@@ -1,12 +1,12 @@
 #!/bin/sh
-# Regenerate docs/screenshots/box.webp and activity.webp (the sidebar in
+# Regenerate docs/src/screenshots/box.webp and activity.webp (the sidebar in
 # its activity view) of Box, and web.webp of the same box session in
 # Zellij's web client: a scripted set of
 # Zellij sessions, so changes to how Box looks carry over to the docs.
 #
 # Usage: scripts/screenshot.sh [--app PATH] [--dir DIR]
 #   --app  the Box.app to run (default ~/Applications/Box.app)
-#   --dir  where to write the images (default docs/screenshots)
+#   --dir  where to write the images (default docs/src/screenshots)
 #
 # Everything runs outside Box itself: a private Zellij server (its own
 # socket dir), a temporary HOME holding Box's settings and window size,
@@ -20,7 +20,7 @@ set -eu
 cd "$(dirname "$0")/.."
 repo=$(pwd)
 app="$HOME/Applications/Box.app"
-dir=docs/screenshots
+dir=docs/src/screenshots
 theme=darkstar
 
 while [ $# -gt 0 ]; do
