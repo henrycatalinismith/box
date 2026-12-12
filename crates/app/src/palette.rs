@@ -717,5 +717,5 @@ fn substring_range(query: &str, name: &str) -> Option<std::ops::Range<usize>> {
 }
 
 fn caret() -> Div {
-    div().w(px(1.5)).h(px(16.0)).bg(rgb(crate::config::theme().panel_selected_bg))
+    div().w(px(2.0)).h(px(16.0)).bg(rgb(crate::config::theme().accent))
 }
