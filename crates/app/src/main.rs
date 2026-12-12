@@ -2002,6 +2002,7 @@ impl Workspace {
                 self.palette = Some(Palette::rename(RenameTarget::Session(session.clone()), session));
             }
             MenuAction::CloseSession(session) => self.request_close_session(&session, cx),
+            MenuAction::SaveRemoteHost(session) => self.save_remote_host(&session, cx),
             MenuAction::RenameTab { session, tab_id } => {
                 let current = self
                     .sessions
@@ -2098,13 +2099,56 @@ impl Workspace {
                 self.run_action(&session, vec!["rename-pane".into(), "--pane-id".into(), pane_id, "--".into(), name], cx);
             }
             RenameTarget::RemoteHost => self.start_remote_session(name, cx),
+            RenameTarget::SaveHost { address } => {
+                if let Err(e) = zellij::save_host(&name, &address) {
+                    self.palette = Some(Palette::rename(RenameTarget::SaveHost { address }, name));
+                    self.show_error(format!("Couldn't save the host: {e:#}"), cx);
+                }
+            }
         }
     }
 
-    /// Ask for the address of a host to start a session on.
+    /// Ask for a name to save the host of remote session `session` under.
+    fn save_remote_host(&mut self, session: &str, cx: &mut Context<Self>) {
+        let Some(host) = zellij::split_key(session).0 else { return };
+        self.context_menu = None;
+        let name = zellij::host_name_suggestion(&host);
+        self.palette = Some(Palette::rename(RenameTarget::SaveHost { address: format!("ssh://{host}") }, name));
+        cx.notify();
+    }
+
+    /// Ask for the address of a host to start a session on, offering the
+    /// saved hosts first if there are any.
     fn new_remote_session(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
+        let hosts = zellij::saved_hosts();
+        self.palette = Some(if hosts.is_empty() {
+            Palette::rename(RenameTarget::RemoteHost, String::new())
+        } else {
+            Palette::host_picker(hosts)
+        });
+        cx.notify();
+    }
+
+    /// Ask for the address of a host that isn't saved.
+    fn new_host(&mut self, cx: &mut Context<Self>) {
         self.palette = Some(Palette::rename(RenameTarget::RemoteHost, String::new()));
+        cx.notify();
+    }
+
+    /// Delete a saved host and drop it from the host picker, which becomes
+    /// the plain address prompt once no hosts are left.
+    fn delete_host(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Err(e) = zellij::delete_host(name) {
+            self.show_error(format!("Couldn't delete the host: {e:#}"), cx);
+            return;
+        }
+        if let Some(palette) = &mut self.palette {
+            palette.remove_host(name);
+            if palette.hosts.as_ref().is_some_and(Vec::is_empty) {
+                self.new_host(cx);
+            }
+        }
         cx.notify();
     }
 
@@ -2253,6 +2297,11 @@ impl Workspace {
             }
             CommandId::NewSession => self.new_session(cx),
             CommandId::NewRemoteSession => self.new_remote_session(cx),
+            CommandId::SaveRemoteHost => {
+                if let Some(session) = active {
+                    self.save_remote_host(&session, cx);
+                }
+            }
             CommandId::CloseTab => self.close_focused_pane(cx),
             CommandId::ToggleSuspended => {
                 if let Some((session, tab)) = self.active_tab() {
@@ -2365,7 +2414,11 @@ impl Workspace {
     fn toggle_palette(&mut self, cx: &mut Context<Self>) {
         self.palette = match self.palette {
             Some(_) => None,
-            None => Some(Palette { sidebar_visible: self.sidebar_visible, ..Palette::default() }),
+            None => Some(Palette {
+                sidebar_visible: self.sidebar_visible,
+                remote: self.active.as_deref().is_some_and(zellij::is_remote),
+                ..Palette::default()
+            }),
         };
         cx.notify();
     }
@@ -2378,6 +2431,10 @@ impl Workspace {
 
     fn apply_palette_outcome(&mut self, outcome: palette::Outcome, cx: &mut Context<Self>) {
         if matches!(outcome, palette::Outcome::Handled) {
+            return;
+        }
+        if let palette::Outcome::DeleteHost(name) = outcome {
+            self.delete_host(&name, cx);
             return;
         }
         self.palette = None;
@@ -2402,6 +2459,9 @@ impl Workspace {
                 }
             }
             palette::Outcome::NewSession(project) => self.start_session(project, cx),
+            palette::Outcome::NewRemoteSession(Some(address)) => self.start_remote_session(address, cx),
+            palette::Outcome::NewRemoteSession(None) => self.new_host(cx),
+            palette::Outcome::DeleteHost(_) => {}
             palette::Outcome::OpenPicker(setting) => self.palette = Some(Palette::picker(setting, self.fonts.clone())),
             palette::Outcome::Back(setting) => self.palette = Some(Palette::settings(Some(setting))),
             palette::Outcome::Choose(choice) => {
@@ -2832,15 +2892,15 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Right, {
                         let name = session.name.clone();
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            this.open_context_menu(
-                                e.position,
-                                vec![
-                                    ("New Tab in Session", MenuAction::NewTab(name.clone())),
-                                    ("Rename Session", MenuAction::RenameSession(name.clone())),
-                                    ("Close Session", MenuAction::CloseSession(name.clone())),
-                                ],
-                                cx,
-                            )
+                            let mut items = vec![
+                                ("New Tab in Session", MenuAction::NewTab(name.clone())),
+                                ("Rename Session", MenuAction::RenameSession(name.clone())),
+                            ];
+                            if zellij::is_remote(&name) {
+                                items.push(("Save Remote Host", MenuAction::SaveRemoteHost(name.clone())));
+                            }
+                            items.push(("Close Session", MenuAction::CloseSession(name.clone())));
+                            this.open_context_menu(e.position, items, cx)
                         })
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.activate(&name, cx))),
@@ -3760,7 +3820,7 @@ impl Workspace {
     /// The open palette over a full-window backdrop that closes it on click.
     fn render_palette(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let palette = self.palette.as_ref()?;
-        let (hover_this, click_this) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let (hover_this, click_this, delete_this) = (cx.entity().downgrade(), cx.entity().downgrade(), cx.entity().downgrade());
         let (icon, name) = palette.header();
         let close_command = if palette.menu.is_some() { CommandId::Settings } else { CommandId::CommandPalette };
         let title = div()
@@ -3799,6 +3859,13 @@ impl Workspace {
             },
             move |i, _, cx| {
                 let _ = click_this.update(cx, |this, cx| this.run_palette_item(i, cx));
+            },
+            move |i, _, cx| {
+                let _ = delete_this.update(cx, |this, cx| {
+                    if let Some(outcome) = this.palette.as_ref().map(|p| p.delete(i)) {
+                        this.apply_palette_outcome(outcome, cx);
+                    }
+                });
             },
         );
         Some(

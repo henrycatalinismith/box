@@ -8,6 +8,7 @@ pub enum CommandId {
     NewTab,
     NewSession,
     NewRemoteSession,
+    SaveRemoteHost,
     CloseSession,
     Paste,
     CloseTab,
@@ -104,6 +105,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::NewTab, name: "New Tab", shortcut: Some(cmd("t")), alt: None },
     Command { id: CommandId::NewSession, name: "New Session", shortcut: Some(cmd("n")), alt: None },
     Command { id: CommandId::NewRemoteSession, name: "New Remote Session", shortcut: None, alt: None },
+    Command { id: CommandId::SaveRemoteHost, name: "Save Remote Host", shortcut: None, alt: None },
     // Closes the focused pane, and the tab with it if that was its last pane.
     Command { id: CommandId::CloseTab, name: "Close Tab", shortcut: Some(cmd("w")), alt: None },
     Command { id: CommandId::ToggleSuspended, name: "Run or Suspend Commands", shortcut: None, alt: None },
@@ -201,10 +203,12 @@ pub fn match_ranges(query: &str, name: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 /// Palette commands matching `query`, best first. Ties keep table order.
-pub fn filter(query: &str, sidebar_visible: bool) -> Vec<&'static Command> {
+/// Save Remote Host is only offered when the active session is remote.
+pub fn filter(query: &str, sidebar_visible: bool, remote: bool) -> Vec<&'static Command> {
     let mut matches: Vec<(i32, &Command)> = COMMANDS
         .iter()
         .filter(|c| c.id != CommandId::CommandPalette)
+        .filter(|c| remote || c.id != CommandId::SaveRemoteHost)
         .filter_map(|c| Some((score(query, c.name_when(sidebar_visible))?, c)))
         .collect();
     matches.sort_by_key(|(s, _)| -s);
@@ -216,15 +220,21 @@ mod tests {
     use super::*;
 
     fn names(query: &str) -> Vec<&'static str> {
-        filter(query, true).iter().map(|c| c.name).collect()
+        filter(query, true, true).iter().map(|c| c.name).collect()
     }
 
     #[test]
     fn sidebar_toggle_is_named_for_what_it_does() {
         assert_eq!(names("sidebar"), vec!["Hide Sidebar"]);
-        let hidden: Vec<_> = filter("sidebar", false).iter().map(|c| c.name_when(false)).collect();
+        let hidden: Vec<_> = filter("sidebar", false, true).iter().map(|c| c.name_when(false)).collect();
         assert_eq!(hidden, vec!["Show Sidebar"]);
-        assert!(filter("show", true).iter().all(|c| c.id != CommandId::ToggleSidebar));
+        assert!(filter("show", true, true).iter().all(|c| c.id != CommandId::ToggleSidebar));
+    }
+
+    #[test]
+    fn save_remote_host_needs_a_remote_session() {
+        assert!(filter("save remote host", true, false).iter().all(|c| c.id != CommandId::SaveRemoteHost));
+        assert_eq!(names("save remote host")[0], "Save Remote Host");
     }
 
     #[test]

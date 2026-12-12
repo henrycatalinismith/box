@@ -19,6 +19,9 @@ pub struct Palette {
     /// Whether the sidebar was showing when the palette opened, which
     /// decides whether its toggle reads Hide or Show.
     pub sidebar_visible: bool,
+    /// Whether the active session was remote when the palette opened,
+    /// which decides whether Save Remote Host is offered.
+    pub remote: bool,
     pub scroll: gpui::ScrollHandle,
     /// When set, the palette asks whether to close a session whose tabs
     /// still need attention.
@@ -27,6 +30,8 @@ pub struct Palette {
     pub all_selected: bool,
     /// When set, the palette picks the project for a new session.
     pub projects: Option<Vec<zellij::Project>>,
+    /// When set, the palette picks the host for a new remote session.
+    pub hosts: Option<Vec<zellij::SavedHost>>,
     /// When set, the palette is the settings menu or one of its pickers.
     pub menu: Option<Menu>,
     /// Installed monospace fonts, for the font picker.
@@ -208,6 +213,8 @@ pub enum Item<'a> {
     CloseSession,
     BlankSession,
     Project(&'a zellij::Project),
+    NewHost,
+    SavedHost(&'a zellij::SavedHost),
     Setting(Setting),
     Choice(Choice),
 }
@@ -219,6 +226,8 @@ pub enum RenameTarget {
     Pane { session: String, pane_id: String },
     /// Not a rename: the address of a host to start a session on.
     RemoteHost,
+    /// Not a rename: the name to save the host at `address` under.
+    SaveHost { address: String },
 }
 
 pub enum Outcome {
@@ -230,6 +239,10 @@ pub enum Outcome {
     JumpToTab(String, u64),
     ConfirmClose(CloseTarget),
     NewSession(Option<zellij::Project>),
+    /// Start a remote session on a saved host's address, or ask for one.
+    NewRemoteSession(Option<String>),
+    /// Delete the saved host with this name.
+    DeleteHost(String),
     OpenPicker(Setting),
     /// Leave a picker for the settings menu.
     Back(Setting),
@@ -253,6 +266,11 @@ impl Palette {
     /// Picks the project for a new session, starting on Blank Session.
     pub fn session_picker(projects: Vec<zellij::Project>) -> Self {
         Self { projects: Some(projects), ..Default::default() }
+    }
+
+    /// Picks the host for a new remote session, starting on New Host.
+    pub fn host_picker(hosts: Vec<zellij::SavedHost>) -> Self {
+        Self { hosts: Some(hosts), ..Default::default() }
     }
 
     /// The settings menu, starting on `selected`.
@@ -314,8 +332,10 @@ impl Palette {
             (Some(RenameTarget::Tab { .. }), _) => ("\u{f03eb}", "Rename Tab"),
             (Some(RenameTarget::Pane { .. }), _) => ("\u{f03eb}", "Rename Pane"),
             (Some(RenameTarget::RemoteHost), _) => (crate::REMOTE_ICON, "New Remote Session"),
+            (Some(RenameTarget::SaveHost { .. }), _) => (crate::REMOTE_ICON, "Save Remote Host"),
             (_, Some(c)) => ("\u{f0026}", c.target.label()),
             _ if self.projects.is_some() => ("\u{f0415}", "New Session"),
+            _ if self.hosts.is_some() => (crate::REMOTE_ICON, "New Remote Session"),
             _ => ("\u{f0633}", "Command Palette"),
         }
     }
@@ -340,6 +360,19 @@ impl Palette {
                 .chain(projects.iter().filter(|t| t.name.to_lowercase().contains(&q)).map(Item::Project))
                 .collect();
         }
+        if let Some(hosts) = &self.hosts {
+            let q = self.query.to_lowercase();
+            let new = "new host".contains(&q).then_some(Item::NewHost);
+            return new
+                .into_iter()
+                .chain(
+                    hosts
+                        .iter()
+                        .filter(|h| h.name.to_lowercase().contains(&q) || h.address.to_lowercase().contains(&q))
+                        .map(Item::SavedHost),
+                )
+                .collect();
+        }
         if let Some(confirm) = &self.close_confirm {
             let q = self.query.to_lowercase();
             let mut items: Vec<_> = confirm
@@ -351,7 +384,7 @@ impl Palette {
             items.push(Item::CloseSession);
             return items;
         }
-        commands::filter(&self.query, self.sidebar_visible).into_iter().map(Item::Command).collect()
+        commands::filter(&self.query, self.sidebar_visible, self.remote).into_iter().map(Item::Command).collect()
     }
 
     /// What picking the result at `index` does.
@@ -364,10 +397,28 @@ impl Palette {
             Some(Item::CloseSession) => target.map_or(Outcome::Handled, Outcome::ConfirmClose),
             Some(Item::BlankSession) => Outcome::NewSession(None),
             Some(Item::Project(project)) => Outcome::NewSession(Some((*project).clone())),
+            Some(Item::NewHost) => Outcome::NewRemoteSession(None),
+            Some(Item::SavedHost(host)) => Outcome::NewRemoteSession(Some(host.address.clone())),
             Some(Item::Setting(s)) => Outcome::OpenPicker(*s),
             Some(Item::Choice(c)) => Outcome::Choose(c.clone()),
             None => Outcome::Handled,
         }
+    }
+
+    /// What deleting the result at `index` does: only saved hosts can be.
+    pub fn delete(&self, index: usize) -> Outcome {
+        match self.results().get(index) {
+            Some(Item::SavedHost(host)) => Outcome::DeleteHost(host.name.clone()),
+            _ => Outcome::Handled,
+        }
+    }
+
+    /// Drop a deleted host from the host picker.
+    pub fn remove_host(&mut self, name: &str) {
+        if let Some(hosts) = &mut self.hosts {
+            hosts.retain(|h| h.name != name);
+        }
+        self.selected = self.selected.min(self.results().len().saturating_sub(1));
     }
 
     pub fn on_key_down(&mut self, event: &KeyDownEvent) -> Outcome {
@@ -392,6 +443,7 @@ impl Palette {
                 };
             }
             "enter" => return self.pick(self.selected),
+            "delete" if self.hosts.is_some() => return self.delete(self.selected),
             "up" if !results.is_empty() => {
                 self.selected = (self.selected + results.len() - 1) % results.len();
                 self.scroll.scroll_to_item(self.selected);
@@ -442,16 +494,18 @@ impl Palette {
     }
 }
 
-/// The palette panel. `on_hover` and `on_click` receive a result index.
-/// It's drawn like a floating pane, under `title`.
+/// The palette panel. `on_hover`, `on_click` and `on_delete` receive a
+/// result index. It's drawn like a floating pane, under `title`.
 pub fn render(
     palette: &Palette,
     title: AnyElement,
     on_hover: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static,
     on_click: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_delete: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Div {
     let on_hover = std::rc::Rc::new(on_hover);
     let on_click = std::rc::Rc::new(on_click);
+    let on_delete = std::rc::Rc::new(on_delete);
 
     let input = div()
         .flex()
@@ -463,9 +517,11 @@ pub fn render(
         .when(palette.query.is_empty(), |d| {
             let placeholder = match (&palette.rename, &palette.close_confirm) {
                 (Some(RenameTarget::RemoteHost), _) => "ssh://user@host".to_string(),
+                (Some(RenameTarget::SaveHost { .. }), _) => "Host name".to_string(),
                 (Some(_), _) => "New name".to_string(),
                 (_, Some(c)) => c.target.question(),
                 _ if palette.projects.is_some() => "New session".to_string(),
+                _ if palette.hosts.is_some() => "Search hosts".to_string(),
                 _ if palette.menu == Some(Menu::Settings) => "Search settings".to_string(),
                 _ if matches!(palette.menu, Some(Menu::Picker(Setting::Theme(_)))) => "Search themes".to_string(),
                 _ if palette.menu == Some(Menu::Picker(Setting::Font)) => "Search fonts".to_string(),
@@ -500,6 +556,7 @@ pub fn render(
             Some(Menu::Picker(Setting::Font)) => "No matching monospace fonts",
             Some(Menu::Picker(_)) => "No matches",
             None if palette.projects.is_some() => "No matching sessions",
+            None if palette.hosts.is_some() => "No matching hosts",
             None => "No matching commands",
         };
         list = list.child(div().px_3().py_2().text_sm().text_color(rgb(crate::config::theme().muted_text)).child(empty));
@@ -547,6 +604,30 @@ pub fn render(
             }
             Item::Project(project) => {
                 row.child(highlighted(&project.name, substring_range(&palette.query, &project.name).into_iter().collect(), accent))
+            }
+            Item::NewHost => row.child(highlighted("New Host", substring_range(&palette.query, "New Host").into_iter().collect(), accent)),
+            Item::SavedHost(host) => {
+                let group = SharedString::from(format!("palette-host-{i}"));
+                let delete = on_delete.clone();
+                row.group(group.clone())
+                    .child(highlighted(&host.name, substring_range(&palette.query, &host.name).into_iter().collect(), accent))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_xs().text_color(muted).child(host.address.clone()))
+                            .child(
+                                div().invisible().group_hover(group, |s| s.visible()).child(
+                                    crate::nerd_icon_button(format!("palette-delete-{i}"), crate::CLOSE_ICON, "Delete Host", None)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            delete(i, window, cx);
+                                        }),
+                                ),
+                            ),
+                    )
             }
             Item::Setting(setting) => row
                 .child(

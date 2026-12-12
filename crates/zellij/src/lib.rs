@@ -1038,6 +1038,75 @@ fn projects_in(dir: &std::path::Path) -> Vec<Project> {
     projects
 }
 
+/// A host the user keeps in ~/.config/box/hosts, to start remote sessions
+/// on without typing its address.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedHost {
+    /// The file name without `.kdl`.
+    pub name: String,
+    pub address: String,
+}
+
+fn hosts_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(std::path::Path::new(&home).join(".config/box/hosts"))
+}
+
+/// The hosts in ~/.config/box/hosts, sorted by name. Files without an
+/// `address` node are skipped.
+pub fn saved_hosts() -> Vec<SavedHost> {
+    hosts_dir().map(|d| saved_hosts_in(&d)).unwrap_or_default()
+}
+
+fn saved_hosts_in(dir: &std::path::Path) -> Vec<SavedHost> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+    let mut hosts: Vec<_> = entries
+        .filter_map(|e| {
+            let path = e.ok()?.path();
+            if path.extension()? != "kdl" {
+                return None;
+            }
+            let doc = std::fs::read_to_string(&path).ok()?.parse::<kdl::KdlDocument>().ok()?;
+            let address = doc.get("address")?.get(0)?.value().as_string()?.to_string();
+            Some(SavedHost { name: path.file_stem()?.to_string_lossy().into_owned(), address })
+        })
+        .collect();
+    hosts.sort_by(|a, b| a.name.cmp(&b.name));
+    hosts
+}
+
+/// Save `address` as ~/.config/box/hosts/`name`.kdl.
+pub fn save_host(name: &str, address: &str) -> Result<()> {
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
+        bail!("{name:?} can't be used as a host name");
+    }
+    let dir = hosts_dir().context("HOME isn't set")?;
+    std::fs::create_dir_all(&dir)?;
+    let mut doc = kdl::KdlDocument::new();
+    let mut node = kdl::KdlNode::new("address");
+    node.push(kdl::KdlEntry::new(address.to_string()));
+    doc.nodes_mut().push(node);
+    std::fs::write(dir.join(format!("{name}.kdl")), doc.to_string())?;
+    Ok(())
+}
+
+/// Delete the saved host `name`.
+pub fn delete_host(name: &str) -> Result<()> {
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
+        bail!("{name:?} isn't a saved host");
+    }
+    let dir = hosts_dir().context("HOME isn't set")?;
+    std::fs::remove_file(dir.join(format!("{name}.kdl")))?;
+    Ok(())
+}
+
+/// A name for `host` when saving it: the host name without the user or
+/// port.
+pub fn host_name_suggestion(host: &str) -> String {
+    let dest = host.rsplit_once(':').map_or(host, |(d, _)| d);
+    dest.rsplit_once('@').map_or(dest, |(_, h)| h).to_string()
+}
+
 /// Names of the tabs in `session`'s project that have a pane with
 /// `start_suspended true`. Empty for sessions not started from a project.
 pub fn start_suspended_tabs(session: &str) -> std::collections::HashSet<String> {

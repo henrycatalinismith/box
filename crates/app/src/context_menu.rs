@@ -11,6 +11,7 @@ pub enum MenuAction {
     NewSession,
     RenameSession(String),
     CloseSession(String),
+    SaveRemoteHost(String),
     RenameTab { session: String, tab_id: u64 },
     CloseTab { session: String, tab_id: u64 },
     ToggleSuspended { session: String, tab_id: u64 },
