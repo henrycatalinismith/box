@@ -3076,10 +3076,21 @@ impl Workspace {
                     .child(list),
             )
             .child(
-                div().flex_none().flex().justify_end().px_3().py_2().child(
-                    sidebar_header_button("sidebar-new-remote", REMOTE_ICON, "New Remote Session", Some(CommandId::NewRemoteSession), false, 14.0)
-                        .on_click(cx.listener(|this, _, _, cx| this.new_remote_session(cx))),
-                ),
+                div()
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .child(
+                        sidebar_header_button_above("sidebar-new-session", PLUS_ICON, "New Session", Some(CommandId::NewSession), false, 14.0)
+                            .on_click(cx.listener(|this, _, _, cx| this.new_session(cx))),
+                    )
+                    .child(
+                        sidebar_header_button_above("sidebar-new-remote", REMOTE_ICON, "New Remote Session", Some(CommandId::NewRemoteSession), false, 14.0)
+                            .on_click(cx.listener(|this, _, _, cx| this.new_remote_session(cx))),
+                    ),
             )
             .child(handle)
     }
@@ -3254,24 +3265,28 @@ struct Tooltip {
     label: SharedString,
     shortcut: Option<String>,
     /// From where gpui puts the tooltip (just below and right of the
-    /// mouse) to the point centred under the button.
+    /// mouse) to the point centred under (or over) the button.
     offset: Point<Pixels>,
+    /// Whether the tooltip sits above the button rather than below it.
+    above: bool,
 }
 
 impl Render for Tooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::config::theme();
         // gpui places the tooltip's top-left corner at the mouse. This
-        // zero-width strip is moved to the button's bottom centre and the
-        // tooltip centred on it.
+        // zero-size point is moved to the button's bottom (or top) centre
+        // and the tooltip centred on it, hanging below it or standing on it.
         div().child(
             div()
                 .absolute()
                 .left(self.offset.x)
                 .top(self.offset.y)
-                .w(px(0.0))
+                .size(px(0.0))
                 .flex()
-                .justify_center()
+                .flex_col()
+                .items_center()
+                .when(self.above, |d| d.justify_end())
                 .child(
                     div()
                         .flex_none()
@@ -3307,33 +3322,46 @@ impl Render for Tooltip {
 trait WithTooltip {
     fn with_tooltip(self, label: impl Into<SharedString>, command: Option<CommandId>) -> Self;
     fn with_tooltip_shortcut(self, label: impl Into<SharedString>, shortcut: Option<String>) -> Self;
+    /// `with_tooltip`, but showing the tooltip above the button, for
+    /// buttons along the bottom of the window.
+    fn with_tooltip_above(self, label: impl Into<SharedString>, command: Option<CommandId>) -> Self;
 }
 
 impl WithTooltip for gpui::Stateful<gpui::Div> {
     fn with_tooltip(self, label: impl Into<SharedString>, command: Option<CommandId>) -> Self {
-        let shortcut = command.and_then(|id| commands::COMMANDS.iter().find(|c| c.id == id)?.shortcut.map(|s| s.label()));
-        self.with_tooltip_shortcut(label, shortcut)
+        tooltip(self, label.into(), shortcut_label(command), false)
     }
 
     fn with_tooltip_shortcut(self, label: impl Into<SharedString>, shortcut: Option<String>) -> Self {
-        let label = label.into();
-        let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
-        let measured = bounds.clone();
-        self.relative()
-            .child(
-                gpui::canvas(move |b, _, _| measured.set(b), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
-            )
-            .tooltip(move |window, cx| {
-                let b = bounds.get();
-                let mouse = window.mouse_position();
-                let anchor = point(b.center().x, b.bottom() + px(6.0));
-                let offset = anchor - mouse - point(px(1.0), px(1.0));
-                let (label, shortcut) = (label.clone(), shortcut.clone());
-                cx.new(|_| Tooltip { label, shortcut, offset }).into()
-            })
+        tooltip(self, label.into(), shortcut, false)
     }
+
+    fn with_tooltip_above(self, label: impl Into<SharedString>, command: Option<CommandId>) -> Self {
+        tooltip(self, label.into(), shortcut_label(command), true)
+    }
+}
+
+fn shortcut_label(command: Option<CommandId>) -> Option<String> {
+    command.and_then(|id| commands::COMMANDS.iter().find(|c| c.id == id)?.shortcut.map(|s| s.label()))
+}
+
+fn tooltip(el: gpui::Stateful<gpui::Div>, label: SharedString, shortcut: Option<String>, above: bool) -> gpui::Stateful<gpui::Div> {
+    let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let measured = bounds.clone();
+    el.relative()
+        .child(
+            gpui::canvas(move |b, _, _| measured.set(b), |_, _, _, _| {})
+                .absolute()
+                .size_full(),
+        )
+        .tooltip(move |window, cx| {
+            let b = bounds.get();
+            let mouse = window.mouse_position();
+            let anchor = if above { point(b.center().x, b.top() - px(6.0)) } else { point(b.center().x, b.bottom() + px(6.0)) };
+            let offset = anchor - mouse - point(px(1.0), px(1.0));
+            let (label, shortcut) = (label.clone(), shortcut.clone());
+            cx.new(|_| Tooltip { label, shortcut, offset, above }).into()
+        })
 }
 
 fn icon_button(id: String, label: &'static str, tooltip: impl Into<SharedString>, command: Option<CommandId>) -> gpui::Stateful<gpui::Div> {
@@ -3391,11 +3419,18 @@ const SIDEBAR_BUTTON_SIZE: f32 = 26.0;
 /// A button in the sidebar header. The line height matches the glyph size
 /// so the glyph sits at the button's true centre.
 fn sidebar_header_button(id: &'static str, icon: &'static str, tooltip: impl Into<SharedString>, command: Option<CommandId>, active: bool, icon_size: f32) -> gpui::Stateful<gpui::Div> {
+    sidebar_button(div().id(id).with_tooltip(tooltip, command), icon, active, icon_size)
+}
+
+/// A `sidebar_header_button` for the bottom of the sidebar, with its
+/// tooltip above it.
+fn sidebar_header_button_above(id: &'static str, icon: &'static str, tooltip: impl Into<SharedString>, command: Option<CommandId>, active: bool, icon_size: f32) -> gpui::Stateful<gpui::Div> {
+    sidebar_button(div().id(id).with_tooltip_above(tooltip, command), icon, active, icon_size)
+}
+
+fn sidebar_button(el: gpui::Stateful<gpui::Div>, icon: &'static str, active: bool, icon_size: f32) -> gpui::Stateful<gpui::Div> {
     let theme = crate::config::theme();
-    div()
-        .id(id)
-        .with_tooltip(tooltip, command)
-        .flex()
+    el.flex()
         .items_center()
         .justify_center()
         .size(px(SIDEBAR_BUTTON_SIZE))
