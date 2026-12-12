@@ -3946,7 +3946,7 @@ impl Render for Workspace {
                             .bg(rgb(crate::config::theme().pane_bg))
                             .rounded(px(PANE_RADIUS))
                             .border_1()
-                            .border_color(rgb(crate::config::theme().pane_border))
+                            .border_color(rgb(crate::config::theme().focused_pane_border))
                             .overflow_hidden()
                             .child(self.render_pane_title(true, cx))
                             .child(div().flex_1().min_h_0().child(main))
