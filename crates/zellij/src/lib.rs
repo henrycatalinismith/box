@@ -735,6 +735,31 @@ fn templates_in(dir: &std::path::Path) -> Vec<SessionTemplate> {
     templates
 }
 
+/// Names of the tabs in `session`'s template that have a pane with
+/// `start_suspended true`. Empty for sessions not started from a template.
+pub fn start_suspended_tabs(session: &str) -> std::collections::HashSet<String> {
+    let Ok(config) = config_path() else { return Default::default() };
+    let file = config.with_file_name("sessions").join(format!("{session}.kdl"));
+    std::fs::read_to_string(file).map(|s| start_suspended_tabs_in(&s)).unwrap_or_default()
+}
+
+fn start_suspended_tabs_in(source: &str) -> std::collections::HashSet<String> {
+    fn suspended(doc: &kdl::KdlDocument) -> bool {
+        doc.nodes().iter().any(|n| {
+            (n.name().value() == "start_suspended" && n.get(0).and_then(|v| v.value().as_bool()) == Some(true))
+                || n.children().is_some_and(suspended)
+        })
+    }
+    let Ok(doc) = source.parse::<kdl::KdlDocument>() else { return Default::default() };
+    let Some(layout) = doc.get("layout").and_then(|l| l.children()) else { return Default::default() };
+    layout
+        .nodes()
+        .iter()
+        .filter(|n| n.name().value() == "tab" && n.children().is_some_and(suspended))
+        .filter_map(|n| n.get("name").and_then(|v| v.value().as_string()).map(String::from))
+        .collect()
+}
+
 /// `source` with box's tab template added, so its tabs get the compact bar
 /// other clients need. A layout that sets its own template is left alone.
 /// None if it isn't a valid layout.
@@ -877,6 +902,37 @@ mod tests {
         p.terminal_command = Some("sleep 100".into());
         p.is_held = held;
         p
+    }
+
+    #[test]
+    fn finds_tabs_that_start_suspended() {
+        let source = r#"layout {
+    tab name="helix" {
+        pane command="hx"
+    }
+    tab name="next" {
+        pane command="zsh" {
+            args "-i" "-c" "npm run devserver"
+            start_suspended true
+        }
+    }
+    tab name="split" {
+        pane split_direction="vertical" {
+            pane command="zsh" {
+                start_suspended true
+            }
+        }
+    }
+    tab name="off" {
+        pane command="zsh" {
+            start_suspended false
+        }
+    }
+}"#;
+        let mut tabs: Vec<_> = start_suspended_tabs_in(source).into_iter().collect();
+        tabs.sort();
+        assert_eq!(tabs, vec!["next", "split"]);
+        assert!(start_suspended_tabs_in("not kdl {").is_empty());
     }
 
     #[test]

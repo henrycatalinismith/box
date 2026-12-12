@@ -357,6 +357,9 @@ struct Workspace {
     tab_shifts: HashMap<(String, u64), (f32, f32, Instant)>,
     /// Unstaged `(added, removed)` line counts for lazygit tabs, by cwd.
     diff_stats: HashMap<String, (usize, usize)>,
+    /// Per session, the names of tabs whose template starts them suspended.
+    /// Only these get a suspend button.
+    start_suspended: HashMap<String, std::collections::HashSet<String>>,
 }
 
 /// Which way a divider between panes runs.
@@ -706,6 +709,7 @@ impl Workspace {
             tab_drag: None,
             tab_shifts: HashMap::new(),
             diff_stats: HashMap::new(),
+            start_suspended: HashMap::new(),
         }
     }
 
@@ -775,6 +779,16 @@ impl Workspace {
                 let known = |name: &str| self.sessions.iter().position(|s| s.name == name);
                 sessions.sort_by_key(|s| known(&s.name).unwrap_or(usize::MAX));
                 self.sessions = sessions;
+                for s in &self.sessions {
+                    // A new session's template file may not be written yet,
+                    // so only remember sessions that have one.
+                    if !self.start_suspended.contains_key(&s.name) {
+                        let tabs = zellij::start_suspended_tabs(&s.name);
+                        if !tabs.is_empty() {
+                            self.start_suspended.insert(s.name.clone(), tabs);
+                        }
+                    }
+                }
                 if self.active.is_none()
                     && let Some(first) = self.sessions.first()
                 {
@@ -2387,7 +2401,8 @@ impl Workspace {
                 _ => None,
             }
         };
-        let launcher = tab.is_launcher();
+        let launcher = tab.is_launcher()
+            && self.start_suspended.get(&session.name).is_some_and(|tabs| tabs.contains(&tab.name));
         let suspended = tab.is_suspended();
         let diff = lazygit_dir(tab).and_then(|d| self.diff_stats.get(d).copied()).filter(|&(a, r)| a + r > 0);
         // Rough width of "+123 -45" at 11px, so the name fades out before it.
