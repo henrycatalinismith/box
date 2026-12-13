@@ -41,6 +41,11 @@ const LOG_LIMIT: u64 = 5 * 1024 * 1024;
 const WRITE_EVERY: Duration = Duration::from_secs(2);
 /// How often the zellij processes on the machine are looked at.
 const SCAN_EVERY: Duration = Duration::from_secs(30);
+/// A server using more CPU than this between scans counts as a problem.
+const BUSY_SERVER_CPU: f64 = 50.0;
+/// A pipe reopened this many times without the plugin sending anything
+/// counts as a problem.
+const SILENT_PIPE_PROBLEM: u32 = 3;
 /// Calls slower than this count as slow in `problems`.
 const SLOW_CALL: Duration = Duration::from_secs(1);
 
@@ -145,6 +150,9 @@ pub struct Pipe {
     pub updates: u64,
     pub closed_at: Option<u64>,
     pub closed_because: Option<String>,
+    /// Times in a row the pipe was closed for sending nothing and
+    /// reopened.
+    pub silent_in_a_row: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -181,6 +189,8 @@ pub struct Server {
     pub threads: Option<i32>,
     pub open_files: Option<usize>,
     pub cpu_secs: Option<f64>,
+    /// CPU use between the last two scans, where 100 is one core.
+    pub cpu_percent: Option<f64>,
     pub warnings: Vec<String>,
 }
 
@@ -329,6 +339,7 @@ struct Scan {
     servers: Vec<Server>,
     children: BTreeMap<String, usize>,
     orphans: Vec<Process>,
+    at: Option<Instant>,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
@@ -373,7 +384,8 @@ pub fn start() {
             let mut known: std::collections::HashSet<String> = Default::default();
             loop {
                 if scanned.is_none_or(|t| t.elapsed() >= SCAN_EVERY) {
-                    let scan = scan();
+                    let prev = state().scan.clone();
+                    let scan = scan(&prev);
                     state().scan = scan;
                     scanned = Some(Instant::now());
                 }
@@ -649,9 +661,19 @@ pub(crate) fn watch_change() {
 }
 
 pub(crate) fn pipe_opening(session: &str) {
-    let pipe = Pipe { session: session.into(), state: "opening", opened_at: now_ms(), ..Default::default() };
-    state().pipes.insert(session.into(), pipe);
+    let mut st = state();
+    let silent_in_a_row = st.pipes.get(session).map_or(0, |p| p.silent_in_a_row);
+    let pipe = Pipe { session: session.into(), state: "opening", opened_at: now_ms(), silent_in_a_row, ..Default::default() };
+    st.pipes.insert(session.into(), pipe);
+    drop(st);
     event("pipe-opening", Some(session), "");
+}
+
+pub(crate) fn pipe_silent(session: &str) {
+    if let Some(pipe) = state().pipes.get_mut(session) {
+        pipe.silent_in_a_row += 1;
+    }
+    event("pipe-silent", Some(session), "nothing sent, reopening it");
 }
 
 pub(crate) fn pipe_update(session: &str) {
@@ -659,6 +681,7 @@ pub(crate) fn pipe_update(session: &str) {
         pipe.state = "open";
         pipe.updates += 1;
         pipe.last_update = Some(now_ms());
+        pipe.silent_in_a_row = 0;
     }
 }
 
@@ -814,16 +837,17 @@ fn session_ids() -> HashMap<String, String> {
 }
 
 /// Look at every zellij process on the machine.
-fn scan() -> Scan {
+fn scan(prev: &Scan) -> Scan {
     let Ok(out) = Command::new("ps").args(["-axww", "-o", "pid=,ppid=,etime=,command="]).output() else {
         return Scan::default();
     };
+    let since_prev = prev.at.map(|t| t.elapsed().as_secs_f64()).filter(|s| *s > 0.0);
     let ours = std::process::id() as i32;
     let config = crate::config_path().map(|p| p.display().to_string()).unwrap_or_default();
     let own_dir = socket_dir();
     let ids = session_ids();
     let listing = state().listing.clone();
-    let mut scan = Scan::default();
+    let mut scan = Scan { at: Some(Instant::now()), ..Default::default() };
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut parts = line.split_whitespace();
         let (Some(pid), Some(ppid), Some(elapsed)) = (parts.next(), parts.next(), parts.next()) else { continue };
@@ -859,6 +883,10 @@ fn scan() -> Scan {
             };
             let (threads, cpu_secs) = task_info(pid).map_or((None, None), |(t, c)| (Some(t), Some(c)));
             let open_files = open_files(pid);
+            let cpu_percent = since_prev.and_then(|secs| {
+                let before = prev.servers.iter().find(|s| s.pid == pid)?.cpu_secs?;
+                Some(((cpu_secs? - before) / secs * 100.0).max(0.0).round())
+            });
             let mut warnings = Vec::new();
             if listed_as == "exited" {
                 warnings.push(if own_socket_dir {
@@ -875,6 +903,9 @@ fn scan() -> Scan {
             if open_files.is_some_and(|n| n > 200) {
                 warnings.push(format!("{} open files", open_files.unwrap_or(0)));
             }
+            if let Some(cpu) = cpu_percent.filter(|c| *c >= BUSY_SERVER_CPU) {
+                warnings.push(format!("using {cpu}% CPU since the last scan"));
+            }
             scan.servers.push(Server {
                 pid,
                 socket,
@@ -885,6 +916,7 @@ fn scan() -> Scan {
                 threads,
                 open_files,
                 cpu_secs,
+                cpu_percent,
                 warnings,
             });
             continue;
@@ -907,8 +939,12 @@ fn task_info(pid: i32) -> Option<(i32, f64)> {
     // SAFETY: a buffer of the size given.
     let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, (&mut info as *mut libc::proc_taskinfo).cast(), size) };
     (n == size).then(|| {
-        let ns = info.pti_total_user + info.pti_total_system;
-        (info.pti_threadnum, ns as f64 / 1e9)
+        // In mach ticks, which aren't nanoseconds on Apple Silicon.
+        let mut base = libc::mach_timebase_info { numer: 1, denom: 1 };
+        // SAFETY: fills in the struct it's given.
+        unsafe { libc::mach_timebase_info(&mut base) };
+        let ticks = (info.pti_total_user + info.pti_total_system) as f64;
+        (info.pti_threadnum, ticks * base.numer as f64 / base.denom.max(1) as f64 / 1e9)
     })
 }
 
@@ -1042,6 +1078,12 @@ fn problems(s: &Snapshot) -> Vec<String> {
             "Push pipe for {} closed ({}); the session is polled instead",
             pipe.session,
             pipe.closed_because.as_deref().unwrap_or("unknown")
+        ));
+    }
+    for pipe in s.pipes.iter().filter(|p| p.silent_in_a_row >= SILENT_PIPE_PROBLEM) {
+        out.push(format!(
+            "Push pipe for {} has been reopened {} times in a row without the plugin sending anything",
+            pipe.session, pipe.silent_in_a_row
         ));
     }
     if s.watch.watching == Some(false) {

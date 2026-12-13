@@ -22,8 +22,12 @@ use crate::{Pane, Tab, assemble, resolve, session_flag, split_key, zellij_for};
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// The plugin answers a new subscriber straight away, so a pipe that has
 /// sent nothing by now probably never will. It's closed and opened again
-/// at once, which has always worked so far.
+/// at once, which usually works.
 const FIRST_UPDATE_WITHIN: Duration = Duration::from_secs(3);
+/// After the first reopen, a pipe that keeps sending nothing waits twice
+/// as long each time, up to this. Each attempt makes the server load the
+/// plugin again, and reopening every few seconds has kept one at 200% CPU.
+const SILENT_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
 
 const PIPE_NAME: &str = "box-events";
 
@@ -46,6 +50,19 @@ struct Subscription {
     heard: Arc<std::sync::atomic::AtomicBool>,
     /// Closed for sending nothing, so it's opened again without waiting.
     silent: bool,
+    /// How many times in a row the session's pipe was closed for sending
+    /// nothing.
+    silences: u32,
+}
+
+impl Subscription {
+    fn retry_after(&self) -> Duration {
+        match (self.silent, self.silences) {
+            (false, _) => RETRY_AFTER,
+            (true, 0 | 1) => Duration::ZERO,
+            (true, n) => RETRY_AFTER.saturating_mul(1 << (n - 2).min(10)).min(SILENT_RETRY_MAX),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -145,20 +162,22 @@ pub(crate) fn tabs(session: &str) -> Option<Vec<Tab>> {
                 if !sub.heard.load(std::sync::atomic::Ordering::Relaxed) && sub.opened.elapsed() >= FIRST_UPDATE_WITHIN {
                     // Killing it ends the pipe's thread, which marks it
                     // closed, and the next call opens it again.
-                    crate::debug::event("pipe-silent", Some(session), "nothing sent, reopening it");
+                    crate::debug::pipe_silent(session);
                     if let Some(child) = sub.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                         let _ = child.kill();
                     }
                     sub.silent = true;
+                    sub.silences += 1;
                     return None;
                 }
                 return sub.tabs.lock().unwrap_or_else(|e| e.into_inner()).clone();
             }
-            Some(at) if at.elapsed() < RETRY_AFTER && !sub.silent => return None,
+            Some(at) if at.elapsed() < sub.retry_after() => return None,
             Some(_) => {}
         }
     }
-    subs.insert(session.to_string(), subscribe(session, url));
+    let silences = subs.get(session).filter(|s| s.silent).map_or(0, |s| s.silences);
+    subs.insert(session.to_string(), subscribe(session, url, silences));
     None
 }
 
@@ -186,7 +205,7 @@ pub(crate) fn loaded() -> Vec<String> {
     names
 }
 
-fn subscribe(session: &str, url: String) -> Subscription {
+fn subscribe(session: &str, url: String, silences: u32) -> Subscription {
     let sub = Subscription {
         child: Arc::new(Mutex::new(None)),
         tabs: Arc::new(Mutex::new(None)),
@@ -194,6 +213,7 @@ fn subscribe(session: &str, url: String) -> Subscription {
         opened: Instant::now(),
         heard: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         silent: false,
+        silences,
     };
     let (child_slot, tabs, closed, heard) = (sub.child.clone(), sub.tabs.clone(), sub.closed.clone(), sub.heard.clone());
     let session = session.to_string();

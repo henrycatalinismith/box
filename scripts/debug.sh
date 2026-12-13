@@ -91,10 +91,10 @@ case "${1:-summary}" in
       (if (.in_flight | length) == 0 then "  nothing" else (.in_flight[] | "  \(.running_ms)ms \(.session // "-") \(.command)") end),
       "",
       "Push pipes:",
-      (.pipes[] | "  \(.session | pad(24)) \(.state) updates=\(.updates)\(if .closed_because then " (" + .closed_because + ")" else "" end)"),
+      (.pipes[] | "  \(.session | pad(24)) \(.state) updates=\(.updates)\(if (.silent_in_a_row // 0) > 0 then " silent=\(.silent_in_a_row)" else "" end)\(if .closed_because then " (" + .closed_because + ")" else "" end)"),
       "",
       "Servers:",
-      (.servers[] | "  pid \(.pid | pad(7)) \(.session // "?" | pad(22)) listed \(.listed_as | pad(9)) threads=\(.threads) files=\(.open_files) up=\(.elapsed)\(if .own_socket_dir then "" else " (other socket dir)" end)"),
+      (.servers[] | "  pid \(.pid | pad(7)) \(.session // "?" | pad(22)) listed \(.listed_as | pad(9)) threads=\(.threads) files=\(.open_files)\(if .cpu_percent then " cpu=\(.cpu_percent)%" else "" end) up=\(.elapsed)\(if .own_socket_dir then "" else " (other socket dir)" end)"),
       (if (.orphans | length) > 0 then "", "Orphans:", (.orphans[] | "  \(.pid) \(.kind) \(.command)") else empty end),
       "",
       "zellij \(.env.zellij_version // "?") at \(.env.zellij_path // "?"), open file limit \(.env.open_file_limit[0])"
