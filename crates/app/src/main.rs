@@ -2626,7 +2626,10 @@ impl Workspace {
     }
 
     fn toggle_collapsed(&mut self, session: &str, cx: &mut Context<Self>) {
-        if !self.collapsed.remove(session) {
+        if self.collapsed.remove(session) {
+            box_action(Some(session), "ExpandSession");
+        } else {
+            box_action(Some(session), "CollapseSession");
             self.collapsed.insert(session.to_string());
         }
         cx.notify();
@@ -2709,6 +2712,7 @@ impl Workspace {
     }
 
     fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
+        box_action(self.active.as_deref(), &format!("{action:?}"));
         match action {
             MenuAction::NewTab(session) => self.new_tab(&session, cx),
             MenuAction::NewSession => self.new_session(cx),
@@ -3008,6 +3012,7 @@ impl Workspace {
             self.close_find(cx);
         }
         let active = self.active.clone();
+        box_action(active.as_deref(), &format!("{id:?}"));
         match id {
             CommandId::Find => self.open_find(cx),
             CommandId::FindNext | CommandId::FindPrevious => {
@@ -3273,7 +3278,10 @@ impl Workspace {
                 }
             }
             palette::Outcome::NewSession(project) => self.start_session(project, cx),
-            palette::Outcome::NewRemoteSession(Some(address)) => self.start_remote_session(address, cx),
+            palette::Outcome::NewRemoteSession(Some(address)) => {
+                box_action(None, &format!("StartRemoteSession {address}"));
+                self.start_remote_session(address, cx)
+            }
             palette::Outcome::NewRemoteSession(None) => self.new_host(cx),
             palette::Outcome::DeleteHost(_) => {}
             palette::Outcome::OpenPicker(setting) => self.palette = Some(Palette::picker(setting, self.fonts.clone())),
@@ -4006,8 +4014,9 @@ impl Workspace {
                     .child({
                         let summary = match tab {
                             debug_view::DebugTab::Logs => {
-                                let (calls, events, problems) = zellij::debug::log_counts();
+                                let (actions, calls, events, problems) = zellij::debug::log_counts();
                                 vec![
+                                    (actions.to_string(), theme.terminal.ansi[3]),
                                     (calls.to_string(), theme.tab_text_bright),
                                     (events.to_string(), theme.terminal.ansi[12]),
                                     (problems.to_string(), theme.error),
@@ -5484,10 +5493,10 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.run_command(CommandId::Paste, cx)))
             .on_action(cx.listener(|this, _: &ClearScreen, _, cx| this.run_command(CommandId::ClearScreen, cx)))
-            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.toggle_settings(cx)))
-            .on_action(cx.listener(|this, _: &IncreaseFontSize, _, cx| this.change_font_size(Some(1.0), cx)))
-            .on_action(cx.listener(|this, _: &DecreaseFontSize, _, cx| this.change_font_size(Some(-1.0), cx)))
-            .on_action(cx.listener(|this, _: &ResetFontSize, _, cx| this.change_font_size(None, cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.run_command(CommandId::Settings, cx)))
+            .on_action(cx.listener(|this, _: &IncreaseFontSize, _, cx| this.run_command(CommandId::IncreaseFontSize, cx)))
+            .on_action(cx.listener(|this, _: &DecreaseFontSize, _, cx| this.run_command(CommandId::DecreaseFontSize, cx)))
+            .on_action(cx.listener(|this, _: &ResetFontSize, _, cx| this.run_command(CommandId::ResetFontSize, cx)))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
                 this.run_command(CommandId::CommandPalette, cx)
             }))
@@ -5608,10 +5617,21 @@ impl Render for Workspace {
     }
 }
 
+/// Something the user asked Box to do, for the debug log.
+fn box_action(session: Option<&str>, what: &str) {
+    zellij::debug::event("box-action", session, what);
+}
+
 /// The macOS menu bar and its standard shortcuts.
 fn install_menus(cx: &mut App) {
-    cx.on_action(|_: &About, cx| about::open(cx));
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &About, cx| {
+        box_action(None, "About");
+        about::open(cx)
+    });
+    cx.on_action(|_: &Quit, cx| {
+        box_action(None, "Quit");
+        cx.quit()
+    });
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());

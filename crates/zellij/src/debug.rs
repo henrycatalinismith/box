@@ -546,18 +546,19 @@ pub fn recent_avg_ms() -> Option<u64> {
     (count > 0).then(|| total / count)
 }
 
-/// How many calls, events and problems the log holds.
-pub fn log_counts() -> (usize, usize, usize) {
+/// How many box actions, calls, events and problems the log holds.
+pub fn log_counts() -> (usize, usize, usize, usize) {
     let st = state();
-    let (mut calls, mut events, mut problems) = (0, 0, 0);
+    let (mut actions, mut calls, mut events, mut problems) = (0, 0, 0, 0);
     for entry in &st.log {
         match entry {
             Entry::Call(_) => calls += 1,
             Entry::Event(e) if e.kind == "problem" => problems += 1,
+            Entry::Event(e) if e.kind == "box-action" => actions += 1,
             Entry::Event(_) => events += 1,
         }
     }
-    (calls, events, problems)
+    (actions, calls, events, problems)
 }
 
 /// Every session named in the log, and `None` if some lines have none.

@@ -80,14 +80,15 @@ pub enum LogMenu {
     Types,
 }
 
-const TYPES: [&str; 3] = ["zellij-action", "event", "warning"];
+const TYPES: [&str; 4] = ["box-action", "zellij-action", "event", "problem"];
 /// How lines with no session are listed in the Session column and menu.
 const NO_SESSION: &str = "—";
 
 fn entry_type(entry: &Entry) -> &'static str {
     match entry {
         Entry::Call(_) => "zellij-action",
-        Entry::Event(e) if e.kind == "problem" => "warning",
+        Entry::Event(e) if e.kind == "problem" => "problem",
+        Entry::Event(e) if e.kind == "box-action" => "box-action",
         Entry::Event(_) => "event",
     }
 }
@@ -170,7 +171,10 @@ fn cells(entry: &Entry) -> ([String; 5], u32) {
             (cells, color)
         }
         Entry::Event(e) if e.kind == "problem" => {
-            ([clock(e.at), String::new(), session(&e.session), "warning".into(), e.detail.clone()], theme.error)
+            ([clock(e.at), String::new(), session(&e.session), "problem".into(), e.detail.clone()], theme.error)
+        }
+        Entry::Event(e) if e.kind == "box-action" => {
+            ([clock(e.at), String::new(), session(&e.session), "box-action".into(), e.detail.clone()], theme.terminal.ansi[3])
         }
         Entry::Event(e) => {
             let what = if e.detail.is_empty() { e.kind.clone() } else { format!("{} ({})", e.kind, e.detail) };
