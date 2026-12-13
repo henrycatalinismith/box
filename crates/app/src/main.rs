@@ -1226,6 +1226,19 @@ impl Workspace {
         crate::config::offset_size(base, offset)
     }
 
+    /// Which font size commands would change the active tab's size.
+    fn font_size_changes(&self) -> commands::FontSizeChanges {
+        if self.active_tab().is_none() {
+            return commands::FontSizeChanges::default();
+        }
+        let (base, size) = (crate::config::get().font_size, self.font_size());
+        commands::FontSizeChanges {
+            increase: size < crate::config::MAX_FONT_SIZE,
+            decrease: size > crate::config::MIN_FONT_SIZE,
+            reset: size != base,
+        }
+    }
+
     /// Move the active tab's font size by `delta`, or back to the
     /// configured size with `None`.
     fn change_font_size(&mut self, delta: Option<f32>, cx: &mut Context<Self>) {
@@ -2916,6 +2929,7 @@ impl Workspace {
             None => Some(Palette {
                 sidebar_visible: self.sidebar_visible,
                 remote: self.active.as_deref().is_some_and(zellij::is_remote),
+                font: self.font_size_changes(),
                 ..Palette::default()
             }),
         };

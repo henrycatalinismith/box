@@ -239,14 +239,38 @@ pub fn match_ranges(query: &str, name: &str) -> Vec<std::ops::Range<usize>> {
     if qi == query.len() { ranges } else { Vec::new() }
 }
 
+/// Which font size commands would change anything, for the palette to
+/// leave out the rest.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FontSizeChanges {
+    pub increase: bool,
+    pub decrease: bool,
+    pub reset: bool,
+}
+
+impl FontSizeChanges {
+    pub const ALL: Self = Self { increase: true, decrease: true, reset: true };
+
+    fn allows(&self, id: CommandId) -> bool {
+        match id {
+            CommandId::IncreaseFontSize => self.increase,
+            CommandId::DecreaseFontSize => self.decrease,
+            CommandId::ResetFontSize => self.reset,
+            _ => true,
+        }
+    }
+}
+
 /// Palette commands matching `query`, best first. Ties keep table order.
-/// Save Remote Host is only offered when the active session is remote, and
-/// Find Next and Find Previous only work from the find bar.
-pub fn filter(query: &str, sidebar_visible: bool, remote: bool) -> Vec<&'static Command> {
+/// Save Remote Host is only offered when the active session is remote,
+/// Find Next and Find Previous only work from the find bar, and font size
+/// commands are left out when they wouldn't change the size.
+pub fn filter(query: &str, sidebar_visible: bool, remote: bool, font: FontSizeChanges) -> Vec<&'static Command> {
     let mut matches: Vec<(i32, &Command)> = COMMANDS
         .iter()
         .filter(|c| !matches!(c.id, CommandId::CommandPalette | CommandId::FindNext | CommandId::FindPrevious))
         .filter(|c| remote || c.id != CommandId::SaveRemoteHost)
+        .filter(|c| font.allows(c.id))
         .filter_map(|c| Some((score(query, c.name_when(sidebar_visible))?, c)))
         .collect();
     matches.sort_by_key(|(s, _)| -s);
@@ -258,20 +282,20 @@ mod tests {
     use super::*;
 
     fn names(query: &str) -> Vec<&'static str> {
-        filter(query, true, true).iter().map(|c| c.name).collect()
+        filter(query, true, true, FontSizeChanges::ALL).iter().map(|c| c.name).collect()
     }
 
     #[test]
     fn sidebar_toggle_is_named_for_what_it_does() {
         assert_eq!(names("sidebar"), vec!["Hide Sidebar"]);
-        let hidden: Vec<_> = filter("sidebar", false, true).iter().map(|c| c.name_when(false)).collect();
+        let hidden: Vec<_> = filter("sidebar", false, true, FontSizeChanges::ALL).iter().map(|c| c.name_when(false)).collect();
         assert_eq!(hidden, vec!["Show Sidebar"]);
-        assert!(filter("show", true, true).iter().all(|c| c.id != CommandId::ToggleSidebar));
+        assert!(filter("show", true, true, FontSizeChanges::ALL).iter().all(|c| c.id != CommandId::ToggleSidebar));
     }
 
     #[test]
     fn save_remote_host_needs_a_remote_session() {
-        assert!(filter("save remote host", true, false).iter().all(|c| c.id != CommandId::SaveRemoteHost));
+        assert!(filter("save remote host", true, false, FontSizeChanges::ALL).iter().all(|c| c.id != CommandId::SaveRemoteHost));
         assert_eq!(names("save remote host")[0], "Save Remote Host");
     }
 
@@ -350,6 +374,11 @@ mod tests {
     #[test]
     fn font_size_commands() {
         assert_eq!(names("font size"), vec!["Increase Font Size", "Decrease Font Size", "Reset Font Size"]);
+        let unchanged = FontSizeChanges { increase: true, decrease: true, reset: false };
+        let at_max = FontSizeChanges { increase: false, decrease: true, reset: true };
+        let names_with = |font| filter("font size", true, true, font).iter().map(|c| c.name).collect::<Vec<_>>();
+        assert_eq!(names_with(unchanged), vec!["Increase Font Size", "Decrease Font Size"]);
+        assert_eq!(names_with(at_max), vec!["Decrease Font Size", "Reset Font Size"]);
         for (k, id) in [
             ("cmd-=", CommandId::IncreaseFontSize),
             ("cmd-shift-=", CommandId::IncreaseFontSize),

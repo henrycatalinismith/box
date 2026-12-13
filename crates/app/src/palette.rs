@@ -22,6 +22,9 @@ pub struct Palette {
     /// Whether the active session was remote when the palette opened,
     /// which decides whether Save Remote Host is offered.
     pub remote: bool,
+    /// Which font size commands would change the active tab's size when
+    /// the palette opened.
+    pub font: commands::FontSizeChanges,
     pub scroll: gpui::ScrollHandle,
     /// When set, the palette asks whether to close a session whose tabs
     /// still need attention.
@@ -385,7 +388,7 @@ impl Palette {
             items.push(Item::CloseSession);
             return items;
         }
-        commands::filter(&self.query, self.sidebar_visible, self.remote).into_iter().map(Item::Command).collect()
+        commands::filter(&self.query, self.sidebar_visible, self.remote, self.font).into_iter().map(Item::Command).collect()
     }
 
     /// What picking the result at `index` does.
