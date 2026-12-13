@@ -3,6 +3,7 @@ mod box_drawing;
 mod commands;
 mod config;
 mod context_menu;
+mod debug_view;
 mod dock;
 mod notify;
 mod env;
@@ -570,6 +571,20 @@ struct Workspace {
     /// Per session, the names of tabs whose project starts them suspended.
     /// Only these get a suspend button.
     start_suspended: HashMap<String, std::collections::HashSet<String>>,
+    /// The `box:debug` tab on screen instead of the active session, if any.
+    debug_tab: Option<debug_view::DebugTab>,
+    debug_filter: debug_view::LogFilter,
+    debug_log_scroll: gpui::ScrollHandle,
+    /// The log lines last shown, by their place in the log.
+    debug_log_shown: Vec<u64>,
+    /// Selected log lines, by their place in the log: where the selection
+    /// started and where it ends now.
+    debug_log_selection: Option<(u64, u64)>,
+    debug_log_dragging: bool,
+    /// The log's open dropdown, and the last one closed by clicking
+    /// outside it.
+    debug_log_menu: Option<debug_view::LogMenu>,
+    debug_log_menu_closed: Option<(debug_view::LogMenu, Instant)>,
 }
 
 /// Which way a divider between panes runs.
@@ -724,7 +739,22 @@ impl Workspace {
         }
         zellij::reap_orphans();
         zellij::debug::start();
+        // Keep box:debug current while it's shown.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(debug_view::REFRESH).await;
+                let Ok(()) = this.update(cx, |this, cx| {
+                    if this.debug_tab.is_some() {
+                        this.terminal_pane.update(cx, |_, cx| cx.notify());
+                    }
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
         cx.on_app_quit(|_, _| {
+            zellij::debug::event("box-quit", None, "");
             zellij::events::close_all();
             zellij::kill_remote_sessions();
             zellij::kill_clients();
@@ -984,6 +1014,14 @@ impl Workspace {
             focus_slide: None,
             diff_stats: HashMap::new(),
             start_suspended: HashMap::new(),
+            debug_tab: None,
+            debug_filter: debug_view::LogFilter::default(),
+            debug_log_scroll: gpui::ScrollHandle::new(),
+            debug_log_shown: Vec::new(),
+            debug_log_selection: None,
+            debug_log_dragging: false,
+            debug_log_menu: None,
+            debug_log_menu_closed: None,
         }
     }
 
@@ -1328,6 +1366,9 @@ impl Workspace {
     }
 
     fn active_tab(&self) -> Option<(&str, &zellij::Tab)> {
+        if self.debug_tab.is_some() {
+            return None;
+        }
         let name = self.active.as_deref()?;
         let session = self.sessions.iter().find(|s| s.name == name)?;
         Some((name, session.tabs.iter().find(|t| t.active)?))
@@ -2298,6 +2339,7 @@ impl Workspace {
         if self.creating.contains(name) {
             return;
         }
+        let was_debug = self.debug_tab.take().is_some();
         let dead = self.terminals.get(name).is_some_and(|t| t.has_exited());
         if dead || !self.terminals.contains_key(name) {
             let project = self.pending_projects.remove(name);
@@ -2342,6 +2384,8 @@ impl Workspace {
             if let Some(new) = self.terminals.get(name) {
                 new.report_focus(self.window_active);
             }
+        } else if was_debug && let Some(term) = self.terminals.get(name) {
+            term.report_focus(self.window_active);
         }
         self.active = Some(name.to_string());
         cx.notify();
@@ -2489,7 +2533,10 @@ impl Workspace {
         if self.focus_slide.is_some_and(|(_, start)| start.elapsed() >= FOCUS_SLIDE) {
             self.focus_slide = None;
         }
-        let focus = self.active_tab().map(|(s, t)| (s.to_string(), t.id));
+        let focus = match self.debug_tab {
+            Some(tab) => Some((debug_view::SESSION.to_string(), tab.id())),
+            None => self.active_tab().map(|(s, t)| (s.to_string(), t.id)),
+        };
         if focus == self.drawn_focus {
             return;
         }
@@ -2584,11 +2631,30 @@ impl Workspace {
 
     /// Tabs reachable with ctrl-tab: every tab of every live, expanded session.
     fn nav_order(&self) -> Vec<(String, u64)> {
-        self.sessions
-            .iter()
-            .filter(|s| !self.collapsed.contains(&s.name))
-            .flat_map(|s| s.tabs.iter().map(|t| (s.name.clone(), t.id)))
+        let debug = crate::config::get()
+            .debug_view
+            .then_some(debug_view::TABS.map(|t| (debug_view::SESSION.to_string(), t.id())))
+            .into_iter()
+            .flatten();
+        debug
+            .chain(
+                self.sessions
+                    .iter()
+                    .filter(|s| !self.collapsed.contains(&s.name))
+                    .flat_map(|s| s.tabs.iter().map(|t| (s.name.clone(), t.id))),
+            )
             .collect()
+    }
+
+    /// Go to a tab from `nav_order`, which may be one of box:debug's.
+    fn go_to(&mut self, session: &str, tab_id: u64, cx: &mut Context<Self>) {
+        if session == debug_view::SESSION {
+            if let Some(tab) = debug_view::TABS.into_iter().find(|t| t.id() == tab_id) {
+                self.select_debug_tab(tab, cx);
+            }
+        } else {
+            self.select_tab(session, tab_id, cx);
+        }
     }
 
     fn cycle_tab(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -2596,11 +2662,14 @@ impl Workspace {
         if order.is_empty() {
             return;
         }
-        let current = self.active.as_ref().and_then(|name| {
-            let session = self.sessions.iter().find(|s| &s.name == name)?;
-            let tab = session.tabs.iter().find(|t| t.active)?;
-            order.iter().position(|(s, id)| s == name && *id == tab.id)
-        });
+        let current = match self.debug_tab {
+            Some(tab) => order.iter().position(|(s, id)| s == debug_view::SESSION && *id == tab.id()),
+            None => self.active.as_ref().and_then(|name| {
+                let session = self.sessions.iter().find(|s| &s.name == name)?;
+                let tab = session.tabs.iter().find(|t| t.active)?;
+                order.iter().position(|(s, id)| s == name && *id == tab.id)
+            }),
+        };
         let len = order.len();
         let next = match (current, forward) {
             (Some(i), true) => (i + 1) % len,
@@ -2611,7 +2680,7 @@ impl Workspace {
                 .map_or(len - 1, |i| (i + len - 1) % len),
         };
         let (session, tab_id) = order[next].clone();
-        self.select_tab(&session, tab_id, cx);
+        self.go_to(&session, tab_id, cx);
     }
 
     /// When the active session is collapsed, the first nav entry belonging to
@@ -3202,7 +3271,7 @@ impl Workspace {
             palette::Outcome::OpenPicker(setting) => self.palette = Some(Palette::picker(setting, self.fonts.clone())),
             palette::Outcome::Back(setting) => self.palette = Some(Palette::settings(Some(setting))),
             palette::Outcome::Choose(choice) => {
-                if choice == palette::Choice::Toggle(true) {
+                if choice == palette::Choice::Toggle(palette::Setting::Notifications, true) {
                     notify::request_permission();
                 }
                 if let Err(e) = choice.save() {
@@ -3387,7 +3456,7 @@ impl Workspace {
         if let Some(n) = commands::tab_number(&event.keystroke) {
             cx.stop_propagation();
             if let Some((session, tab_id)) = self.nav_order().get(n - 1).cloned() {
-                self.select_tab(&session, tab_id, cx);
+                self.go_to(&session, tab_id, cx);
             }
             return;
         }
@@ -3407,6 +3476,19 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
+        if let Some(tab) = self.debug_tab {
+            let ks = &event.keystroke;
+            let m = &ks.modifiers;
+            if tab == debug_view::DebugTab::Logs && m.platform && !m.control && !m.alt && !m.shift {
+                match ks.key.as_str() {
+                    "c" => self.copy_debug_log(cx),
+                    "a" => self.select_all_debug_log(cx),
+                    _ => {}
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
         let Some(term) = self.active_terminal() else { return };
         if let Some(bytes) = keys::to_bytes(&event.keystroke, term.app_cursor()) {
             term.write(&bytes);
@@ -3417,7 +3499,7 @@ impl Workspace {
     fn render_tab_row(&self, session: &zellij::Session, tab: &zellij::Tab, show_session: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let name = session.name.clone();
         let tab_id = tab.id;
-        let selected = self.active.as_deref() == Some(&session.name) && tab.active;
+        let selected = self.debug_tab.is_none() && self.active.as_deref() == Some(&session.name) && tab.active;
         let look = tab_presentation(tab);
         let hovered = self.hovered_tab.as_ref().is_some_and(|(s, id)| *s == session.name && *id == tab_id);
         let badge_out = if show_session { 0.0 } else { self.badge_openness() };
@@ -3750,6 +3832,10 @@ impl Workspace {
                     .rounded_full()
                     .bg(rgb(crate::config::theme().selected_tab_bg))
             }));
+        let debug = crate::config::get().debug_view;
+        if debug {
+            list = list.child(self.render_debug_rows(cx));
+        }
         for (i, (session, leaving)) in with_departed(self.sessions.iter(), &self.departed_sessions).into_iter().enumerate() {
             let collapsed = self.collapsed.contains(&session.name);
             let name = session.name.clone();
@@ -3765,7 +3851,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .when(i > 0, |d| d.mt_2())
+                    .when(i > 0 || debug, |d| d.mt_2())
                     .pl(px(TAB_PADDING_X))
                     .pr_2()
                     .py_1()
@@ -3864,6 +3950,98 @@ impl Workspace {
         list
     }
 
+    /// `box:debug` in the session list: a heading and a row for each of
+    /// its tabs, looking like a session's.
+    fn render_debug_rows(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = crate::config::theme();
+        let mut rows = div().flex().flex_col().gap_0p5().child(
+            div()
+                .pl(px(TAB_PADDING_X))
+                .pr_2()
+                .py_1()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.muted_text))
+                .child(debug_view::SESSION),
+        );
+        let badge_out = self.badge_openness();
+        let order = if badge_out > 0.0 { self.nav_order() } else { vec![] };
+        for tab in debug_view::TABS {
+            let key = (debug_view::SESSION.to_string(), tab.id());
+            let shortcut = order.iter().position(|k| *k == key).filter(|i| *i < 9).map(|i| i + 1);
+            let selected = self.debug_tab == Some(tab);
+            let hovered = self.hovered_tab.as_ref() == Some(&key);
+            let bounds = self.tab_bounds.clone();
+            let bounds_key = key.clone();
+            rows = rows.child(
+                div()
+                    .id(SharedString::from(format!("debug-tab-{}", tab.id())))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(TAB_PADDING_X))
+                    .py_1()
+                    .rounded_full()
+                    .text_size(px(13.0))
+                    .text_color(rgb(if selected || hovered { theme.tab_text_bright } else { theme.tab_text }))
+                    .when(selected && self.focus_slide.is_none(), |d| d.bg(rgb(theme.selected_tab_bg)))
+                    .child(
+                        gpui::canvas(move |b, _, _| { bounds.borrow_mut().insert(bounds_key, b); }, |_, _, _, _| {})
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                    )
+                    .child(nerd_badge(tab.icon(), tab.badge()))
+                    .child(tab.name())
+                    .when_some(shortcut, |d, n| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right(px(TAB_PADDING_X - SHORTCUT_BADGE_ROOM * (1.0 - badge_out)))
+                                .opacity(badge_out)
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(rgb(theme.muted_text))
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(theme.muted_text))
+                                        .child(format!("⌘{n}")),
+                                ),
+                        )
+                    })
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.hovered_tab = Some(key.clone());
+                        } else if this.hovered_tab.as_ref() == Some(&key) {
+                            this.hovered_tab = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_debug_tab(tab, cx))),
+            );
+        }
+        rows
+    }
+
+    fn select_debug_tab(&mut self, tab: debug_view::DebugTab, cx: &mut Context<Self>) {
+        if self.debug_tab.is_none()
+            && let Some(old) = self.active_terminal()
+        {
+            old.report_focus(false);
+        }
+        self.debug_tab = Some(tab);
+        self.close_find(cx);
+        cx.notify();
+    }
+
     fn render_activity_list(&self, cx: &mut Context<Self>) -> gpui::Div {
         let mut list = div().flex().flex_col().gap_0p5().p_2();
         let mut tabs: Vec<_> = self
@@ -3924,6 +4102,12 @@ impl Workspace {
         let focused = self.focus.is_focused(window);
         if self.palette_fade.is_some() {
             window.request_animation_frame();
+        }
+        if !crate::config::get().debug_view {
+            self.debug_tab = None;
+        }
+        if let Some(tab) = self.debug_tab {
+            return self.render_debug(tab, cx);
         }
         if self.pane_regions().is_some() {
             self.update_pane_boxes(window);
@@ -4515,7 +4699,15 @@ impl Workspace {
     /// `at_window_top` makes the strip act as the window's titlebar: drag to
     /// move, double-click for the system titlebar action.
     fn render_pane_title(&self, at_window_top: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let look = self.active_tab().map(|(_, tab)| tab_presentation(tab));
+        let look = match self.debug_tab {
+            Some(tab) => Some(procinfo::Presentation {
+                icon: tab.icon(),
+                badge: tab.badge(),
+                name: tab.name().into(),
+                detail: Some(debug_view::SESSION.into()),
+            }),
+            None => self.active_tab().map(|(_, tab)| tab_presentation(tab)),
+        };
         div()
             .id("pane-title")
             .h(px(28.0))

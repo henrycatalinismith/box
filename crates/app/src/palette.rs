@@ -52,10 +52,17 @@ pub enum Setting {
     Font,
     FontSize,
     Notifications,
+    DebugView,
 }
 
-const SETTINGS: [Setting; 5] =
-    [Setting::Theme(Mode::Light), Setting::Theme(Mode::Dark), Setting::Font, Setting::FontSize, Setting::Notifications];
+const SETTINGS: [Setting; 6] = [
+    Setting::Theme(Mode::Light),
+    Setting::Theme(Mode::Dark),
+    Setting::Font,
+    Setting::FontSize,
+    Setting::Notifications,
+    Setting::DebugView,
+];
 
 impl Setting {
     pub fn label(self) -> &'static str {
@@ -65,6 +72,7 @@ impl Setting {
             Setting::Font => "Font",
             Setting::FontSize => "Font Size",
             Setting::Notifications => "Notifications",
+            Setting::DebugView => "Debug View",
         }
     }
 
@@ -74,7 +82,7 @@ impl Setting {
             Setting::Theme(mode) => config.theme_for(mode).name.into(),
             Setting::Font => config.font_family.to_string(),
             Setting::FontSize => format!("{}", config.font_size),
-            Setting::Notifications => Choice::Toggle(config.notifications).label(),
+            Setting::Notifications | Setting::DebugView => Choice::current(self).label(),
         }
     }
 
@@ -84,6 +92,7 @@ impl Setting {
             Setting::Font => "\u{f0284}",
             Setting::FontSize => "\u{f027f}",
             Setting::Notifications => "\u{f009a}",
+            Setting::DebugView => "\u{f00e4}",
         }
     }
 }
@@ -116,7 +125,7 @@ pub enum Choice {
     Theme(Mode, &'static str),
     Font(SharedString),
     Size(f32),
-    Toggle(bool),
+    Toggle(Setting, bool),
 }
 
 impl Choice {
@@ -125,7 +134,7 @@ impl Choice {
             Choice::Theme(_, name) => (*name).into(),
             Choice::Font(name) => name.to_string(),
             Choice::Size(size) => format!("{size}"),
-            Choice::Toggle(on) => (if *on { "On" } else { "Off" }).into(),
+            Choice::Toggle(_, on) => (if *on { "On" } else { "Off" }).into(),
         }
     }
 
@@ -135,7 +144,8 @@ impl Choice {
             Setting::Theme(mode) => Choice::Theme(mode, config.theme_for(mode).name),
             Setting::Font => Choice::Font(config.font_family),
             Setting::FontSize => Choice::Size(config.font_size),
-            Setting::Notifications => Choice::Toggle(config.notifications),
+            Setting::Notifications => Choice::Toggle(setting, config.notifications),
+            Setting::DebugView => Choice::Toggle(setting, config.debug_view),
         }
     }
 
@@ -147,7 +157,7 @@ impl Choice {
             Choice::Theme(_, name) => config.theme = crate::theme::by_name(name).unwrap_or(config.theme),
             Choice::Font(name) => config.font_family = name.clone(),
             Choice::Size(size) => config.font_size = size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
-            Choice::Toggle(_) => {}
+            Choice::Toggle(..) => {}
         }
     }
 
@@ -156,7 +166,10 @@ impl Choice {
         match self {
             Choice::Theme(mode, name) => config::set(mode.key(), KdlValue::String((*name).into())),
             Choice::Font(name) => config::set("font-family", KdlValue::String(name.to_string())),
-            Choice::Toggle(on) => config::set("notifications", KdlValue::Bool(*on)),
+            Choice::Toggle(setting, on) => {
+                let key = if *setting == Setting::DebugView { "debug-view" } else { "notifications" };
+                config::set(key, KdlValue::Bool(*on))
+            }
             Choice::Size(size) => {
                 let value = if size.fract() == 0.0 { KdlValue::Integer(*size as i128) } else { KdlValue::Float(*size as f64) };
                 config::set("font-size", value)
@@ -326,7 +339,9 @@ impl Palette {
                 }
                 sizes.into_iter().map(Choice::Size).collect()
             }
-            Some(Menu::Picker(Setting::Notifications)) => vec![Choice::Toggle(true), Choice::Toggle(false)],
+            Some(Menu::Picker(s @ (Setting::Notifications | Setting::DebugView))) => {
+                vec![Choice::Toggle(s, true), Choice::Toggle(s, false)]
+            }
             _ => vec![],
         };
         all.into_iter().filter(|c| c.label().to_lowercase().contains(&q)).collect()

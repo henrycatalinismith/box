@@ -27,13 +27,15 @@ use std::process::Command;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// How long calls are kept in memory, for the stats in `state.json`.
 const KEEP_FOR: Duration = Duration::from_secs(600);
 /// A cap on the calls kept, however busy things get.
 const KEEP_MAX: usize = 20_000;
 const KEEP_EVENTS: usize = 500;
+/// Calls and events kept for `box:debug`'s log.
+const KEEP_LOG: usize = 5_000;
 /// Log files are moved to `<name>.1` once they reach this size.
 const LOG_LIMIT: u64 = 5 * 1024 * 1024;
 const WRITE_EVERY: Duration = Duration::from_secs(2);
@@ -42,7 +44,7 @@ const SCAN_EVERY: Duration = Duration::from_secs(30);
 /// Calls slower than this count as slow in `problems`.
 const SLOW_CALL: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Outcome {
     Ok,
@@ -54,7 +56,7 @@ pub enum Outcome {
     SpawnFailed,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Call {
     /// Unix time in milliseconds when it started.
     pub at: u64,
@@ -85,7 +87,7 @@ impl Call {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
     pub at: u64,
     pub kind: String,
@@ -244,10 +246,74 @@ pub struct Snapshot {
     pub recent_events: Vec<Event>,
 }
 
+/// A line in the log `box:debug` shows.
+#[derive(Clone, Debug)]
+pub enum Entry {
+    Call(Call),
+    Event(Event),
+}
+
+impl Entry {
+    pub fn at(&self) -> u64 {
+        match self {
+            Entry::Call(c) => c.at,
+            Entry::Event(e) => e.at,
+        }
+    }
+}
+
+/// One session's p95 call time over the last few minutes, for the
+/// latency graph.
+#[derive(Clone, Debug)]
+pub struct Latency {
+    /// The session, or `None` for calls that aren't about one (e.g.
+    /// `list-sessions`).
+    pub session: Option<String>,
+    /// p95 in ms for each interval, oldest first; `None` where there
+    /// were no calls.
+    pub p95_ms: Vec<Option<u64>>,
+    /// Calls in each interval.
+    pub calls: Vec<usize>,
+    /// Calls in each interval that failed or timed out.
+    pub failed: Vec<usize>,
+}
+
+/// What the latency graph shows: each session's p95 call time in fixed
+/// intervals, and when Box started and stopped in that time.
+#[derive(Clone, Debug, Default)]
+pub struct LatencyGraph {
+    /// Unix ms where the first interval starts and the last one ends.
+    pub start: u64,
+    pub end: u64,
+    pub series: Vec<Latency>,
+    pub markers: Vec<Marker>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkerKind {
+    Started,
+    /// Box quit, or, for one that crashed, the last thing it recorded.
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Marker {
+    pub at: u64,
+    pub kind: MarkerKind,
+}
+
 #[derive(Default)]
 struct State {
     calls: VecDeque<Call>,
+    /// Calls earlier Boxes recorded in the last `KEEP_FOR`, read from
+    /// `calls.jsonl` on starting. Only the latency graph uses them.
+    history: Vec<Call>,
+    markers: Vec<Marker>,
     events: VecDeque<Event>,
+    /// Calls and events since Box started, up to `KEEP_LOG`.
+    log: VecDeque<Entry>,
+    /// Bumped whenever `log` changes.
+    log_version: u64,
     in_flight: HashMap<u64, (String, Option<String>, Instant)>,
     next_id: u64,
     pipes: BTreeMap<String, Pipe>,
@@ -298,15 +364,30 @@ pub fn start() {
         .name("box-debug".into())
         .spawn(|| {
             let _ = ENV.set(environment());
+            if let Some(dir) = dir() {
+                load_history(&dir);
+            }
             let mut scanned: Option<Instant> = None;
+            // Problems already logged, without their numbers, so one whose
+            // numbers keep changing (a call's running time) is logged once.
+            let mut known: std::collections::HashSet<String> = Default::default();
             loop {
                 if scanned.is_none_or(|t| t.elapsed() >= SCAN_EVERY) {
                     let scan = scan();
                     state().scan = scan;
                     scanned = Some(Instant::now());
                 }
+                let snap = snapshot();
+                let key = |p: &str| p.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
+                let now: std::collections::HashSet<String> = snap.problems.iter().map(|p| key(p)).collect();
+                for problem in &snap.problems {
+                    if !known.contains(&key(problem)) {
+                        event("problem", None, problem.clone());
+                    }
+                }
+                known = now;
                 if let Some(dir) = dir()
-                    && let Ok(json) = serde_json::to_vec_pretty(&snapshot())
+                    && let Ok(json) = serde_json::to_vec_pretty(&snap)
                 {
                     let tmp = dir.join("state.json.tmp");
                     if std::fs::write(&tmp, json).is_ok() {
@@ -390,6 +471,8 @@ pub(crate) fn finish(call: Started, outcome: Outcome, detail: Option<String>, fa
     let mut st = state();
     st.in_flight.remove(&id);
     let now = now_ms();
+    push_capped(&mut st.log, Entry::Call(call.clone()), KEEP_LOG);
+    st.log_version += 1;
     push(&mut st.calls, call, |c| c.at, now);
 }
 
@@ -398,12 +481,141 @@ pub fn event(kind: &str, session: Option<&str>, detail: impl Into<String>) {
     let event = Event { at: now_ms(), kind: kind.into(), session: session.map(String::from), detail: detail.into() };
     append("events.jsonl", &event);
     let mut st = state();
+    push_capped(&mut st.log, Entry::Event(event.clone()), KEEP_LOG);
+    st.log_version += 1;
     push_capped(&mut st.events, event, KEEP_EVENTS);
 }
 
 /// Bump a named counter, e.g. why the session list was read.
 pub fn count(name: &str) {
     *state().counters.entry(name.to_string()).or_default() += 1;
+}
+
+/// Bumped whenever a call or event is added to the log.
+pub fn log_version() -> u64 {
+    state().log_version
+}
+
+/// The newest `limit` log entries that `keep` accepts, oldest first, each
+/// with its place in the log since Box started.
+pub fn log(keep: impl Fn(&Entry) -> bool, limit: usize) -> Vec<(u64, Entry)> {
+    let st = state();
+    let first = st.log_version - st.log.len() as u64;
+    let mut out: Vec<(u64, Entry)> = st
+        .log
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, e)| keep(e))
+        .take(limit)
+        .map(|(i, e)| (first + i as u64, e.clone()))
+        .collect();
+    out.reverse();
+    out
+}
+
+/// Every session named in the log, and `None` if some lines have none.
+pub fn log_sessions() -> Vec<Option<String>> {
+    let st = state();
+    let mut names: std::collections::BTreeSet<Option<String>> = Default::default();
+    for entry in &st.log {
+        let session = match entry {
+            Entry::Call(c) => &c.session,
+            Entry::Event(e) => &e.session,
+        };
+        if !names.contains(session) {
+            names.insert(session.clone());
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Each session's p95 call time in `count` intervals of `every`, ending
+/// now, including calls earlier Boxes made. Only goes back `KEEP_FOR`.
+pub fn latency(count: usize, every: Duration) -> LatencyGraph {
+    let every = every.as_millis().max(1) as u64;
+    // Intervals start at multiples of `every`, so a call stays in the
+    // same one from one redraw to the next. The last is still filling.
+    let end = (now_ms() / every + 1) * every;
+    let start = end.saturating_sub(every * count as u64);
+    let mut by_session: BTreeMap<Option<String>, Vec<Vec<&Call>>> = BTreeMap::new();
+    let st = state();
+    for call in st.history.iter().chain(&st.calls).filter(|c| c.at >= start) {
+        let i = (((call.at - start) / every) as usize).min(count - 1);
+        by_session.entry(call.session.clone()).or_insert_with(|| vec![vec![]; count])[i].push(call);
+    }
+    let series = by_session
+        .into_iter()
+        .map(|(session, buckets)| Latency {
+            session,
+            p95_ms: buckets.iter().map(|b| p95(b)).collect(),
+            calls: buckets.iter().map(Vec::len).collect(),
+            failed: buckets.iter().map(|b| b.iter().filter(|c| c.outcome != Outcome::Ok).count()).collect(),
+        })
+        .collect();
+    let markers = st.markers.iter().filter(|m| m.at >= start).copied().collect();
+    LatencyGraph { start, end, series, markers }
+}
+
+/// Read what earlier Boxes recorded in the last `KEEP_FOR`: their calls,
+/// and when each started and stopped.
+fn load_history(dir: &Path) {
+    let since = STARTED.1.saturating_sub(KEEP_FOR.as_millis() as u64);
+    let read = |name: &str| -> Vec<String> {
+        [format!("{name}.1"), name.to_string()]
+            .iter()
+            .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+            .flat_map(|s| s.lines().map(String::from).collect::<Vec<_>>())
+            .collect()
+    };
+    let history: Vec<Call> = read("calls.jsonl")
+        .iter()
+        .filter_map(|l| serde_json::from_str::<Call>(l).ok())
+        .filter(|c| c.at >= since && c.at < STARTED.1)
+        .collect();
+    let events: Vec<Event> = read("events.jsonl")
+        .iter()
+        .filter_map(|l| serde_json::from_str::<Event>(l).ok())
+        .filter(|e| e.at >= since && e.at < STARTED.1)
+        .collect();
+    let mut markers = Vec::new();
+    let mut running = false;
+    // The last thing recorded so far, for a Box that crashed.
+    let mut last_seen = None;
+    let mut calls = history.iter().map(|c| c.at).peekable();
+    for event in &events {
+        while let Some(at) = calls.next_if(|at| *at <= event.at) {
+            last_seen = Some(at);
+        }
+        match event.kind.as_str() {
+            "box-started" => {
+                if running && let Some(at) = last_seen {
+                    markers.push(Marker { at, kind: MarkerKind::Stopped });
+                }
+                markers.push(Marker { at: event.at, kind: MarkerKind::Started });
+                running = true;
+            }
+            "box-quit" => {
+                markers.push(Marker { at: event.at, kind: MarkerKind::Stopped });
+                running = false;
+            }
+            _ => {}
+        }
+        last_seen = Some(last_seen.map_or(event.at, |s: u64| s.max(event.at)));
+    }
+    if running && let Some(at) = calls.last().or(last_seen) {
+        markers.push(Marker { at, kind: MarkerKind::Stopped });
+    }
+    markers.push(Marker { at: STARTED.1, kind: MarkerKind::Started });
+    let mut st = state();
+    st.history = history;
+    st.markers = markers;
+}
+
+fn p95(calls: &[&Call]) -> Option<u64> {
+    let mut took: Vec<u64> = calls.iter().map(|c| c.took_ms).collect();
+    took.sort_unstable();
+    Some(took[((took.len().checked_sub(1)?) as f64 * 0.95).round() as usize])
 }
 
 

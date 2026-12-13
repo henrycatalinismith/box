@@ -20,6 +20,10 @@ use crate::{Pane, Tab, assemble, resolve, session_flag, split_key, zellij_for};
 
 /// How long to wait before opening a session's pipe again after it closed.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// The plugin answers a new subscriber straight away, so a pipe that has
+/// sent nothing by now probably never will. It's closed and opened again
+/// at once, which has always worked so far.
+const FIRST_UPDATE_WITHIN: Duration = Duration::from_secs(3);
 
 const PIPE_NAME: &str = "box-events";
 
@@ -37,6 +41,11 @@ struct Subscription {
     tabs: Arc<Mutex<Option<Vec<Tab>>>>,
     /// When the pipe closed, if it has.
     closed: Arc<Mutex<Option<Instant>>>,
+    opened: Instant,
+    /// Whether the plugin has sent anything yet.
+    heard: Arc<std::sync::atomic::AtomicBool>,
+    /// Closed for sending nothing, so it's opened again without waiting.
+    silent: bool,
 }
 
 #[derive(Deserialize)]
@@ -130,10 +139,22 @@ pub(crate) fn tabs(session: &str) -> Option<Vec<Tab>> {
     }
     let mut subs = SUBSCRIPTIONS.lock().unwrap_or_else(|e| e.into_inner());
     let subs = subs.get_or_insert_with(HashMap::new);
-    if let Some(sub) = subs.get(session) {
+    if let Some(sub) = subs.get_mut(session) {
         match *sub.closed.lock().unwrap_or_else(|e| e.into_inner()) {
-            None => return sub.tabs.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-            Some(at) if at.elapsed() < RETRY_AFTER => return None,
+            None => {
+                if !sub.heard.load(std::sync::atomic::Ordering::Relaxed) && sub.opened.elapsed() >= FIRST_UPDATE_WITHIN {
+                    // Killing it ends the pipe's thread, which marks it
+                    // closed, and the next call opens it again.
+                    crate::debug::event("pipe-silent", Some(session), "nothing sent, reopening it");
+                    if let Some(child) = sub.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        let _ = child.kill();
+                    }
+                    sub.silent = true;
+                    return None;
+                }
+                return sub.tabs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            }
+            Some(at) if at.elapsed() < RETRY_AFTER && !sub.silent => return None,
             Some(_) => {}
         }
     }
@@ -170,8 +191,11 @@ fn subscribe(session: &str, url: String) -> Subscription {
         child: Arc::new(Mutex::new(None)),
         tabs: Arc::new(Mutex::new(None)),
         closed: Arc::new(Mutex::new(None)),
+        opened: Instant::now(),
+        heard: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        silent: false,
     };
-    let (child_slot, tabs, closed) = (sub.child.clone(), sub.tabs.clone(), sub.closed.clone());
+    let (child_slot, tabs, closed, heard) = (sub.child.clone(), sub.tabs.clone(), sub.closed.clone(), sub.heard.clone());
     let session = session.to_string();
     crate::debug::pipe_opening(&session);
     std::thread::spawn(move || {
@@ -194,6 +218,7 @@ fn subscribe(session: &str, url: String) -> Subscription {
                 *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
                 for line in stdout.map(std::io::BufReader::new).into_iter().flat_map(|r| r.lines()) {
                     let Ok(line) = line else { break };
+                    heard.store(true, std::sync::atomic::Ordering::Relaxed);
                     let Ok(update) = serde_json::from_str::<Update>(&line) else {
                         crate::debug::count("pipe.bad-update");
                         continue;
