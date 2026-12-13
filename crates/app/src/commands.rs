@@ -188,6 +188,18 @@ pub fn for_keystroke(ks: &Keystroke) -> Option<CommandId> {
         .map(|c| c.id)
 }
 
+/// The tab ⌘1 to ⌘9 jumps to, counting from 1 in sidebar order.
+pub fn tab_number(ks: &Keystroke) -> Option<usize> {
+    let m = &ks.modifiers;
+    if !m.platform || m.shift || m.alt || m.control {
+        return None;
+    }
+    match ks.key.parse::<usize>() {
+        Ok(n @ 1..=9) => Some(n),
+        _ => None,
+    }
+}
+
 /// Score `name` against `query`: every query character must appear in
 /// order (ignoring case). Matches at word starts and runs of consecutive
 /// matches score higher; gaps between matches score lower.
@@ -285,6 +297,19 @@ pub fn filter(query: &str, sidebar_visible: bool, pane_zoomed: bool, remote: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmd_digits_pick_tabs() {
+        let ks = |s: &str| Keystroke::parse(s).unwrap();
+        assert_eq!(tab_number(&ks("cmd-1")), Some(1));
+        assert_eq!(tab_number(&ks("cmd-9")), Some(9));
+        assert_eq!(tab_number(&ks("cmd-0")), None);
+        assert_eq!(tab_number(&ks("cmd-shift-1")), None);
+        assert_eq!(tab_number(&ks("1")), None);
+        for n in 1..=9 {
+            assert_eq!(for_keystroke(&ks(&format!("cmd-{n}"))), None);
+        }
+    }
 
     fn names(query: &str) -> Vec<&'static str> {
         filter(query, true, false, true, FontSizeChanges::ALL).iter().map(|c| c.name).collect()

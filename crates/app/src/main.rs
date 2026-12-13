@@ -99,6 +99,8 @@ const TITLE_START_WITHOUT_SIDEBAR: f32 = SIDEBAR_TOGGLE_X + SIDEBAR_TOGGLE_SIZE 
 const TAB_FADE_WIDTH: f32 = 12.0;
 /// Space kept clear for a tab's close button while the row is hovered.
 const CLOSE_BUTTON_ROOM: f32 = 28.0;
+/// Space kept clear for a tab's ⌘N badge while ⌘ is held.
+const SHORTCUT_BADGE_ROOM: f32 = 36.0;
 const DIFF_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Gap between the pane box and the window edges.
 const PANE_INSET: f32 = 10.0;
@@ -280,6 +282,8 @@ fn ease_out(t: f32) -> f32 {
 /// How long the palette takes to fade in, and out.
 const PALETTE_FADE_IN: Duration = Duration::from_millis(180);
 const PALETTE_FADE_OUT: Duration = Duration::from_millis(100);
+/// How long the ⌘N tab badges take to slide in or out.
+const BADGE_SLIDE: Duration = Duration::from_millis(150);
 
 
 /// How long tab rows take to slide aside during a drag.
@@ -460,6 +464,10 @@ struct Workspace {
     /// Tab under the mouse. Tracked here because gpui's hover styles don't
     /// change text colour: text is laid out before hover state is known.
     hovered_tab: Option<(String, u64)>,
+    /// ⌘ alone is held, so tab rows show their ⌘1–⌘9 shortcuts.
+    cmd_held: bool,
+    /// When the badges last started sliding, and how far out they were.
+    badge_slide: Option<(Instant, f32)>,
     /// The sidebar lists agent tabs by activity instead of by session.
     activity_view: bool,
     palette: Option<Palette>,
@@ -826,8 +834,12 @@ impl Workspace {
         })
         .detach();
 
-        cx.observe_window_activation(window, |this, window, _| {
+        cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
+            if !this.window_active && this.cmd_held {
+                this.set_cmd_held(false);
+                cx.notify();
+            }
             if let Some(term) = this.active_terminal() {
                 term.report_focus(this.window_active);
             }
@@ -885,6 +897,8 @@ impl Workspace {
             pane_drag: None,
             dragging_title: false,
             hovered_tab: None,
+            cmd_held: false,
+            badge_slide: None,
             activity_view: false,
             palette: None,
             palette_fade: None,
@@ -2960,6 +2974,21 @@ impl Workspace {
         from + (target - from) * ease_out(t)
     }
 
+    /// How far out the ⌘N badges are, from 0 (hidden) to 1 (shown), partway
+    /// through a slide.
+    fn badge_openness(&self) -> f32 {
+        let target = if self.cmd_held { 1.0 } else { 0.0 };
+        let Some((start, from)) = self.badge_slide else { return target };
+        let t = (start.elapsed().as_secs_f32() / BADGE_SLIDE.as_secs_f32()).min(1.0);
+        from + (target - from) * ease_out(t)
+    }
+
+    fn set_cmd_held(&mut self, held: bool) {
+        // Turns around from wherever a running slide had got to.
+        self.badge_slide = Some((Instant::now(), self.badge_openness()));
+        self.cmd_held = held;
+    }
+
     /// How far open the palette is, from 0 (hidden) to 1 (shown), partway
     /// through a fade.
     fn palette_openness(&self) -> f32 {
@@ -3252,6 +3281,13 @@ impl Workspace {
             self.run_command(id, cx);
             return;
         }
+        if let Some(n) = commands::tab_number(&event.keystroke) {
+            cx.stop_propagation();
+            if let Some((session, tab_id)) = self.nav_order().get(n - 1).cloned() {
+                self.select_tab(&session, tab_id, cx);
+            }
+            return;
+        }
         // Leave plain text unhandled so macOS text input gets it: it comes
         // back through the input handler (replace_text_in_range), which is
         // what makes dead keys, press-and-hold accents and IMEs work.
@@ -3281,6 +3317,12 @@ impl Workspace {
         let selected = self.active.as_deref() == Some(&session.name) && tab.active;
         let look = tab_presentation(tab);
         let hovered = self.hovered_tab.as_ref().is_some_and(|(s, id)| *s == session.name && *id == tab_id);
+        let badge_out = if show_session { 0.0 } else { self.badge_openness() };
+        let shortcut = (badge_out > 0.0)
+            .then(|| self.nav_order().iter().position(|(s, id)| *s == session.name && *id == tab_id))
+            .flatten()
+            .filter(|i| *i < 9)
+            .map(|i| i + 1);
         let busy = tab.is_busy();
         let theme = crate::config::theme();
         let status: Option<(&'static str, u32)> = if busy {
@@ -3306,7 +3348,33 @@ impl Workspace {
         // Rough width of "+123 -45" at 11px, so the name fades out before it.
         let diff_room = diff.map(|(a, r)| 6.5 * (format!("+{a} -{r}").len() as f32) + 4.0);
         let hover_room = if launcher && !suspended { 2.0 * CLOSE_BUTTON_ROOM } else { CLOSE_BUTTON_ROOM };
-        let trailing_room = if hovered { hover_room } else if status.is_some() { CLOSE_BUTTON_ROOM } else { 0.0 }.max(if hovered { 0.0 } else { diff_room.unwrap_or(0.0) });
+        let trailing_room = {
+            let base = if hovered { hover_room } else if status.is_some() { CLOSE_BUTTON_ROOM } else { 0.0 }.max(if hovered { 0.0 } else { diff_room.unwrap_or(0.0) });
+            match shortcut {
+                Some(_) if diff.is_some() && !hovered => base + SHORTCUT_BADGE_ROOM * badge_out,
+                Some(_) => base + (SHORTCUT_BADGE_ROOM.max(base) - base) * badge_out,
+                None => base,
+            }
+        };
+        let row_bg: Rgba = {
+            let theme = crate::config::theme();
+            let (window_bg, selected_bg) = (rgb(theme.window_bg), rgb(theme.selected_tab_bg));
+            // Mid-slide, match however much of the highlight is behind this
+            // row.
+            let highlight = if show_session { None } else { self.focus_highlight() };
+            match highlight {
+                Some(h) => {
+                    let key = (session.name.clone(), tab_id);
+                    let cover = self.painted_row(&key).map_or(0.0, |row| {
+                        let gap = (f32::from(h.origin.y) - f32::from(row.origin.y)).abs();
+                        (1.0 - gap / f32::from(row.size.height).max(1.0)).clamp(0.0, 1.0)
+                    });
+                    lerp_rgba(window_bg, selected_bg, cover)
+                }
+                None if selected => selected_bg,
+                None => window_bg,
+            }
+        };
         let shift = if show_session { 0.0 } else { self.tab_shift(&(session.name.clone(), tab_id)) };
         let entrance = self.tab_entrance(&(session.name.clone(), tab_id));
         let lifted = !show_session
@@ -3406,23 +3474,7 @@ impl Workspace {
                         )
                     })
                     .child({
-                        let theme = crate::config::theme();
-                        let (window_bg, selected_bg) = (rgb(theme.window_bg), rgb(theme.selected_tab_bg));
-                        // Mid-slide, match however much of the highlight is
-                        // behind this row.
-                        let highlight = if show_session { None } else { self.focus_highlight() };
-                        let bg: Rgba = match highlight {
-                            Some(h) => {
-                                let key = (session.name.clone(), tab_id);
-                                let cover = self.painted_row(&key).map_or(0.0, |row| {
-                                    let gap = (f32::from(h.origin.y) - f32::from(row.origin.y)).abs();
-                                    (1.0 - gap / f32::from(row.size.height).max(1.0)).clamp(0.0, 1.0)
-                                });
-                                lerp_rgba(window_bg, selected_bg, cover)
-                            }
-                            None if selected => selected_bg,
-                            None => window_bg,
-                        };
+                        let bg = row_bg;
                         div()
                             .absolute()
                             .top_0()
@@ -3442,7 +3494,7 @@ impl Workspace {
                             )
                     }),
             )
-            .when_some(status.filter(|_| !hovered && diff.is_none()), |d, (glyph, color)| {
+            .when_some(status.filter(|_| !hovered && diff.is_none() && shortcut.is_none()), |d, (glyph, color)| {
                 d.child(
                     div()
                         .absolute()
@@ -3464,18 +3516,56 @@ impl Workspace {
             })
             .when_some(diff.filter(|_| !hovered), |d, (added, removed)| {
                 let theme = crate::config::theme();
+                // The ⌘N badges push this left, under a fade that's
+                // stronger the further left it gets.
+                let out = if shortcut.is_some() { badge_out } else { 0.0 };
                 d.child(
                     div()
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .right(px(TAB_PADDING_X))
+                        .right(px(TAB_PADDING_X + SHORTCUT_BADGE_ROOM * out))
                         .flex()
                         .items_center()
-                        .gap_1()
-                        .text_size(px(11.0))
-                        .child(div().text_color(rgb(theme.terminal.ansi[10])).child(format!("+{added}")))
-                        .child(div().text_color(rgb(theme.terminal.ansi[9])).child(format!("-{removed}"))),
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .gap_1()
+                                .text_size(px(11.0))
+                                .child(div().text_color(rgb(theme.terminal.ansi[10])).child(format!("+{added}")))
+                                .child(div().text_color(rgb(theme.terminal.ansi[9])).child(format!("-{removed}")))
+                                .when(out > 0.0, |d| {
+                                    d.child(div().absolute().inset_0().bg(linear_gradient(
+                                        90.,
+                                        linear_color_stop(Rgba { a: (2.0 * out).min(1.0), ..row_bg }, 0.),
+                                        linear_color_stop(Rgba { a: out, ..row_bg }, 1.),
+                                    )))
+                                }),
+                        ),
+                )
+            })
+            .when_some(shortcut, |d, n| {
+                let theme = crate::config::theme();
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(px(TAB_PADDING_X - SHORTCUT_BADGE_ROOM * (1.0 - badge_out)))
+                        .opacity(badge_out)
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .px_1p5()
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(rgb(theme.muted_text))
+                                .text_size(px(11.0))
+                                .text_color(rgb(theme.muted_text))
+                                .child(format!("⌘{n}")),
+                        ),
                 )
             })
             .child({
@@ -3488,10 +3578,12 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .invisible()
-                    .group_hover(
-                        SharedString::from(format!("tab-row-{}-{tab_id}", session.name)),
-                        |s| s.visible(),
-                    )
+                    .when(shortcut.is_none(), |d| {
+                        d.group_hover(
+                            SharedString::from(format!("tab-row-{}-{tab_id}", session.name)),
+                            |s| s.visible(),
+                        )
+                    })
                     .when(launcher && !suspended, |d| {
                         let name = session.name.clone();
                         d.child(nerd_icon_button(format!("suspend-{}-{tab_id}", session.name), PAUSE_ICON, "Suspend", None).on_click(
@@ -5002,6 +5094,13 @@ impl Render for Workspace {
         if self.focus_slide.is_some() {
             window.request_animation_frame();
         }
+        if let Some((start, _)) = self.badge_slide {
+            if start.elapsed() < BADGE_SLIDE {
+                window.request_animation_frame();
+            } else {
+                self.badge_slide = None;
+            }
+        }
         if !self.departed_sessions.is_empty() || !self.departed_tabs.is_empty() {
             window.request_animation_frame();
         }
@@ -5024,6 +5123,12 @@ impl Render for Workspace {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, window, cx| {
                 this.update_hovered_link(window.mouse_position(), &e.modifiers, cx);
+                let m = &e.modifiers;
+                let held = m.platform && !m.shift && !m.alt && !m.control;
+                if held != this.cmd_held {
+                    this.set_cmd_held(held);
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.run_command(CommandId::Paste, cx)))
             .on_action(cx.listener(|this, _: &ClearScreen, _, cx| this.run_command(CommandId::ClearScreen, cx)))
