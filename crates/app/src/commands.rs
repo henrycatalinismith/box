@@ -22,6 +22,7 @@ pub enum CommandId {
     SplitLeft,
     SplitDown,
     SplitUp,
+    ToggleZoom,
     FocusLeft,
     FocusRight,
     FocusUp,
@@ -104,6 +105,7 @@ impl Shortcut {
         }
         match self.key {
             "tab" => s.push('⇥'),
+            "enter" => s.push('↩'),
             "left" => s.push('←'),
             "right" => s.push('→'),
             "up" => s.push('↑'),
@@ -143,6 +145,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::SplitLeft, name: "Split Pane Left", shortcut: Some(cmd_shift("left")), alt: None },
     Command { id: CommandId::SplitDown, name: "Split Pane Down", shortcut: Some(cmd_shift("down")), alt: None },
     Command { id: CommandId::SplitUp, name: "Split Pane Up", shortcut: Some(cmd_shift("up")), alt: None },
+    // Named for what it does now; see Command::name_when.
+    Command { id: CommandId::ToggleZoom, name: "Zoom Pane", shortcut: Some(cmd_shift("enter")), alt: None },
     Command { id: CommandId::FocusLeft, name: "Focus Pane Left", shortcut: Some(cmd_alt("left")), alt: None },
     Command { id: CommandId::FocusRight, name: "Focus Pane Right", shortcut: Some(cmd_alt("right")), alt: None },
     Command { id: CommandId::FocusUp, name: "Focus Pane Up", shortcut: Some(cmd_alt("up")), alt: None },
@@ -168,9 +172,10 @@ pub const COMMANDS: &[Command] = &[
 impl Command {
     /// The name shown in the palette, which for a toggle depends on the
     /// current state.
-    pub fn name_when(&self, sidebar_visible: bool) -> &'static str {
+    pub fn name_when(&self, sidebar_visible: bool, pane_zoomed: bool) -> &'static str {
         match self.id {
             CommandId::ToggleSidebar if !sidebar_visible => "Show Sidebar",
+            CommandId::ToggleZoom if pane_zoomed => "Restore Pane",
             _ => self.name,
         }
     }
@@ -265,13 +270,13 @@ impl FontSizeChanges {
 /// Save Remote Host is only offered when the active session is remote,
 /// Find Next and Find Previous only work from the find bar, and font size
 /// commands are left out when they wouldn't change the size.
-pub fn filter(query: &str, sidebar_visible: bool, remote: bool, font: FontSizeChanges) -> Vec<&'static Command> {
+pub fn filter(query: &str, sidebar_visible: bool, pane_zoomed: bool, remote: bool, font: FontSizeChanges) -> Vec<&'static Command> {
     let mut matches: Vec<(i32, &Command)> = COMMANDS
         .iter()
         .filter(|c| !matches!(c.id, CommandId::CommandPalette | CommandId::FindNext | CommandId::FindPrevious))
         .filter(|c| remote || c.id != CommandId::SaveRemoteHost)
         .filter(|c| font.allows(c.id))
-        .filter_map(|c| Some((score(query, c.name_when(sidebar_visible))?, c)))
+        .filter_map(|c| Some((score(query, c.name_when(sidebar_visible, pane_zoomed))?, c)))
         .collect();
     matches.sort_by_key(|(s, _)| -s);
     matches.into_iter().map(|(_, c)| c).collect()
@@ -282,20 +287,29 @@ mod tests {
     use super::*;
 
     fn names(query: &str) -> Vec<&'static str> {
-        filter(query, true, true, FontSizeChanges::ALL).iter().map(|c| c.name).collect()
+        filter(query, true, false, true, FontSizeChanges::ALL).iter().map(|c| c.name).collect()
     }
 
     #[test]
     fn sidebar_toggle_is_named_for_what_it_does() {
         assert_eq!(names("sidebar"), vec!["Hide Sidebar"]);
-        let hidden: Vec<_> = filter("sidebar", false, true, FontSizeChanges::ALL).iter().map(|c| c.name_when(false)).collect();
+        let hidden: Vec<_> = filter("sidebar", false, false, true, FontSizeChanges::ALL).iter().map(|c| c.name_when(false, false)).collect();
         assert_eq!(hidden, vec!["Show Sidebar"]);
-        assert!(filter("show", true, true, FontSizeChanges::ALL).iter().all(|c| c.id != CommandId::ToggleSidebar));
+        assert!(filter("show", true, false, true, FontSizeChanges::ALL).iter().all(|c| c.id != CommandId::ToggleSidebar));
+    }
+
+    #[test]
+    fn zoom_toggle_is_named_for_what_it_does() {
+        assert_eq!(names("zoom pane")[0], "Zoom Pane");
+        let zoomed: Vec<_> = filter("restore pane", true, true, true, FontSizeChanges::ALL).iter().map(|c| c.name_when(true, true)).collect();
+        assert_eq!(zoomed[0], "Restore Pane");
+        assert_eq!(for_keystroke(&Keystroke::parse("cmd-shift-enter").unwrap()), Some(CommandId::ToggleZoom));
+        assert_eq!(cmd_shift("enter").label(), "⇧⌘↩");
     }
 
     #[test]
     fn save_remote_host_needs_a_remote_session() {
-        assert!(filter("save remote host", true, false, FontSizeChanges::ALL).iter().all(|c| c.id != CommandId::SaveRemoteHost));
+        assert!(filter("save remote host", true, false, false, FontSizeChanges::ALL).iter().all(|c| c.id != CommandId::SaveRemoteHost));
         assert_eq!(names("save remote host")[0], "Save Remote Host");
     }
 
@@ -376,7 +390,7 @@ mod tests {
         assert_eq!(names("font size"), vec!["Increase Font Size", "Decrease Font Size", "Reset Font Size"]);
         let unchanged = FontSizeChanges { increase: true, decrease: true, reset: false };
         let at_max = FontSizeChanges { increase: false, decrease: true, reset: true };
-        let names_with = |font| filter("font size", true, true, font).iter().map(|c| c.name).collect::<Vec<_>>();
+        let names_with = |font| filter("font size", true, false, true, font).iter().map(|c| c.name).collect::<Vec<_>>();
         assert_eq!(names_with(unchanged), vec!["Increase Font Size", "Decrease Font Size"]);
         assert_eq!(names_with(at_max), vec!["Decrease Font Size", "Reset Font Size"]);
         for (k, id) in [

@@ -444,6 +444,9 @@ struct Workspace {
     /// was then (0 hidden, 1 shown).
     sidebar_slide: Option<(Instant, f32)>,
     pane_boxes: PaneBoxes,
+    /// Each zoomed tab's panes as they were before the zoom, keyed by
+    /// session and tab, so restoring can lay them out again at once.
+    unzoomed: HashMap<(String, u64), Vec<zellij::Pane>>,
     /// Whether the sidebar edge is being dragged.
     resizing_sidebar: bool,
     /// The window's bounds as last reported, for saving with the sidebar width.
@@ -877,6 +880,7 @@ impl Workspace {
             sidebar_visible: true,
             sidebar_slide: None,
             pane_boxes: PaneBoxes::default(),
+            unzoomed: HashMap::new(),
             resizing_sidebar: false,
             pane_drag: None,
             dragging_title: false,
@@ -1402,15 +1406,104 @@ impl Workspace {
         self.run_action(&session, vec!["focus-pane-id".into(), qualified], cx);
     }
 
-    /// The active tab's tiled panes, which box draws chrome around.
+    /// The active tab's tiled panes, which box draws chrome around. While
+    /// a pane is zoomed, the terminal panes it hides are left out.
     fn tiled_panes(&self) -> Vec<&zellij::Pane> {
         let Some((_, tab)) = self.active_tab() else { return vec![] };
         let bar = tab.bottom_bar().map(|p| p.id);
+        let zoomed = tab.panes.iter().any(|p| p.is_fullscreen);
         tab.panes
             .iter()
             .filter(|p| !p.is_floating && !p.is_suppressed && p.pane_columns > 0 && p.pane_rows > 0)
             .filter(|p| !(p.is_plugin && Some(p.id) == bar))
+            .filter(|p| !zoomed || p.is_fullscreen || p.is_plugin)
             .collect()
+    }
+
+    /// Whether the active tab's focused pane is zoomed to fill the tab.
+    fn pane_zoomed(&self) -> bool {
+        self.active_tab().and_then(|(_, t)| t.focused_pane()).is_some_and(|p| p.is_fullscreen)
+    }
+
+    /// Whether the active tab has more than one terminal pane to zoom
+    /// between, counting the ones a zoom hides.
+    fn can_zoom(&self) -> bool {
+        self.active_tab().is_some_and(|(_, t)| t.panes.iter().filter(|p| !p.is_plugin && !p.is_floating && !p.is_suppressed).count() > 1)
+    }
+
+    /// Zoom a pane in the active tab (the focused one if `pane_id` is
+    /// `None`) to fill the tab, or restore it if it's zoomed. Box lays the
+    /// tab out itself straight away, so the boxes slide to their new
+    /// places without waiting for zellij to be polled.
+    fn toggle_zoom(&mut self, pane_id: Option<u64>, cx: &mut Context<Self>) {
+        if !self.can_zoom() {
+            return;
+        }
+        let Some(session) = self.active.clone() else { return };
+        let Some(tab) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.name == session)
+            .and_then(|s| s.tabs.iter_mut().find(|t| t.active))
+        else {
+            return;
+        };
+        let key = (session.clone(), tab.id);
+        let tiled = |p: &zellij::Pane| !p.is_plugin && !p.is_floating && !p.is_suppressed;
+        let target = match pane_id {
+            Some(id) => tab.panes.iter().find(|p| p.id == id && tiled(p)),
+            None => tab.panes.iter().find(|p| p.is_focused && tiled(p)),
+        };
+        let Some(target) = target.map(|p| p.id) else { return };
+        let mut actions = vec![];
+        if let Some(p) = tab.panes.iter().find(|p| p.id == target && tiled(p) && !p.is_focused) {
+            actions.push(vec!["focus-pane-id".to_string(), p.qualified_id()]);
+        }
+        actions.push(vec!["toggle-fullscreen".to_string()]);
+        let zoomed = tab.panes.iter().any(|p| p.is_fullscreen);
+        let predicted = if !zoomed {
+            let panes = || tab.panes.iter().filter(|p| tiled(p));
+            let (x, y) = (panes().map(|p| p.pane_x).min(), panes().map(|p| p.pane_y).min());
+            let (right, bottom) =
+                (panes().map(|p| p.pane_x + p.pane_columns).max(), panes().map(|p| p.pane_y + p.pane_rows).max());
+            match (x, y, right, bottom) {
+                (Some(x), Some(y), Some(right), Some(bottom)) if bottom > y + 1 => {
+                    self.unzoomed.insert(key, tab.panes.clone());
+                    for p in tab.panes.iter_mut().filter(|p| tiled(p)) {
+                        p.is_focused = p.id == target;
+                    }
+                    let p = tab.panes.iter_mut().find(|p| p.id == target && tiled(p)).expect("target is tiled");
+                    p.is_fullscreen = true;
+                    (p.pane_x, p.pane_y, p.pane_columns, p.pane_rows) = (x, y, right - x, bottom - y);
+                    // Zellij keeps the frame's title row and drops the
+                    // divider, as the pane no longer has a neighbour.
+                    (p.pane_content_x, p.pane_content_y, p.pane_content_columns, p.pane_content_rows) =
+                        (x, y + 1, right - x, bottom - y - 1);
+                    true
+                }
+                _ => false,
+            }
+        } else if let Some(before) = self.unzoomed.remove(&key) {
+            for p in &mut tab.panes {
+                if let Some(old) = before.iter().find(|o| o.id == p.id && o.is_plugin == p.is_plugin) {
+                    (p.pane_x, p.pane_y, p.pane_columns, p.pane_rows) = (old.pane_x, old.pane_y, old.pane_columns, old.pane_rows);
+                    (p.pane_content_x, p.pane_content_y, p.pane_content_columns, p.pane_content_rows) =
+                        (old.pane_content_x, old.pane_content_y, old.pane_content_columns, old.pane_content_rows);
+                }
+                p.is_fullscreen = false;
+            }
+            true
+        } else {
+            false
+        };
+        if predicted {
+            // Drop session lists fetched before the zoom, which would undo it.
+            self.edits += 1;
+            cx.notify();
+        } else {
+            self.freeze(cx);
+        }
+        self.run_actions(&session, actions, cx);
     }
 
     /// Rows the active tab's bottom bar takes. They're added below the
@@ -2799,6 +2892,7 @@ impl Workspace {
             CommandId::SplitRight => self.split("right", cx),
             CommandId::SplitLeft => self.split("left", cx),
             CommandId::SplitDown => self.split("down", cx),
+            CommandId::ToggleZoom => self.toggle_zoom(None, cx),
             CommandId::SplitUp => self.split("up", cx),
             CommandId::FocusLeft => self.move_focus("left", cx),
             CommandId::FocusRight => self.move_focus("right", cx),
@@ -2928,6 +3022,7 @@ impl Workspace {
             Some(_) => None,
             None => Some(Palette {
                 sidebar_visible: self.sidebar_visible,
+                pane_zoomed: self.pane_zoomed(),
                 remote: self.active.as_deref().is_some_and(zellij::is_remote),
                 font: self.font_size_changes(),
                 ..Palette::default()
@@ -4106,6 +4201,9 @@ fn icon_button(id: String, label: &'static str, tooltip: impl Into<SharedString>
 const SPLIT_RIGHT_ICON: &str = "\u{eb56}";
 const SPLIT_DOWN_ICON: &str = "\u{eb57}";
 const CLOSE_ICON: &str = "\u{ea76}";
+/// nf-md-arrow_expand and nf-md-arrow_collapse.
+const ZOOM_ICON: &str = "\u{f0616}";
+const RESTORE_ICON: &str = "\u{f0615}";
 const SEARCH_ICON: &str = "\u{ea6d}";
 const CASE_SENSITIVE_ICON: &str = "\u{eab1}";
 const WHOLE_WORD_ICON: &str = "\u{eb7e}";
@@ -4122,6 +4220,11 @@ const CHEVRON_DOWN_ICON: &str = "\u{eab4}";
 const CHEVRON_RIGHT_ICON: &str = "\u{eab6}";
 
 /// An `icon_button` showing a Nerd Font glyph.
+/// The zoom button's icon and tooltip for a pane that is or isn't zoomed.
+fn zoom_look(zoomed: bool) -> (&'static str, &'static str) {
+    if zoomed { (RESTORE_ICON, "Restore Pane") } else { (ZOOM_ICON, "Zoom Pane") }
+}
+
 fn nerd_icon_button(id: String, icon: &'static str, tooltip: impl Into<SharedString>, command: Option<CommandId>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))
@@ -4289,6 +4392,14 @@ impl Workspace {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::SplitDown, cx))),
                         )
+                        .when(self.can_zoom(), |d| {
+                            let (icon, name) = zoom_look(self.pane_zoomed());
+                            d.child(
+                                nerd_icon_button("pane-zoom".into(), icon, name, Some(CommandId::ToggleZoom))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::ToggleZoom, cx))),
+                            )
+                        })
                         .child(
                             nerd_icon_button("pane-close".into(), CLOSE_ICON, "Close Pane", Some(CommandId::CloseTab))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -4348,6 +4459,7 @@ impl Workspace {
     }
 
     fn render_pane_chrome(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let can_zoom = self.can_zoom();
         self.pane_levels()
             .into_iter()
             .filter(|(p, _)| p.has_frame())
@@ -4453,6 +4565,19 @@ impl Workspace {
                                         this.split_pane(Some(pane_id), "down", cx);
                                     })),
                             )
+                            .when(can_zoom, |d| {
+                                let (icon, name) = zoom_look(pane.is_fullscreen);
+                                d.child(
+                                    nerd_icon_button(format!("pane-zoom-{pane_id}"), icon, name, pane.is_focused.then_some(CommandId::ToggleZoom))
+                                        .flex_none()
+                                        .size(title_height.min(px(20.0)))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_zoom(Some(pane_id), cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 nerd_icon_button(format!("pane-close-{pane_id}"), CLOSE_ICON, "Close Pane", pane.is_focused.then_some(CommandId::CloseTab))
                                     .flex_none()

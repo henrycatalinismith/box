@@ -19,6 +19,9 @@ pub struct Palette {
     /// Whether the sidebar was showing when the palette opened, which
     /// decides whether its toggle reads Hide or Show.
     pub sidebar_visible: bool,
+    /// Whether the focused pane was zoomed when the palette opened, which
+    /// decides whether its toggle reads Zoom or Restore.
+    pub pane_zoomed: bool,
     /// Whether the active session was remote when the palette opened,
     /// which decides whether Save Remote Host is offered.
     pub remote: bool,
@@ -388,7 +391,7 @@ impl Palette {
             items.push(Item::CloseSession);
             return items;
         }
-        commands::filter(&self.query, self.sidebar_visible, self.remote, self.font).into_iter().map(Item::Command).collect()
+        commands::filter(&self.query, self.sidebar_visible, self.pane_zoomed, self.remote, self.font).into_iter().map(Item::Command).collect()
     }
 
     /// What picking the result at `index` does.
@@ -589,7 +592,7 @@ pub fn render(
             .when(selected, |d| d.bg(rgb(theme.panel_selected_bg)));
         let row = match item {
             Item::Command(command) => {
-                let name = command.name_when(palette.sidebar_visible);
+                let name = command.name_when(palette.sidebar_visible, palette.pane_zoomed);
                 row.child(highlighted(name, commands::match_ranges(&palette.query, name), accent)).children(
                     command.shortcut.map(|s| div().text_xs().text_color(muted).child(s.label())),
                 )

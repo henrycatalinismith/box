@@ -42,6 +42,10 @@ pub struct Pane {
     pub is_focused: bool,
     pub is_floating: bool,
     pub is_suppressed: bool,
+    /// Whether the pane is zoomed to fill its tab. Zellij keeps reporting
+    /// the tab's other panes, with their old geometry, while it's hidden.
+    #[serde(default)]
+    pub is_fullscreen: bool,
     /// The command zellij reports for the pane's process.
     pub pane_command: Option<String>,
     pub pane_cwd: Option<String>,
