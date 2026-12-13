@@ -546,19 +546,14 @@ pub fn recent_avg_ms() -> Option<u64> {
     (count > 0).then(|| total / count)
 }
 
-/// How many box actions, calls, events and problems the log holds.
-pub fn log_counts() -> (usize, usize, usize, usize) {
-    let st = state();
-    let (mut actions, mut calls, mut events, mut problems) = (0, 0, 0, 0);
-    for entry in &st.log {
-        match entry {
-            Entry::Call(_) => calls += 1,
-            Entry::Event(e) if e.kind == "problem" => problems += 1,
-            Entry::Event(e) if e.kind == "box-action" => actions += 1,
-            Entry::Event(_) => events += 1,
-        }
+/// How many log entries fall in each of `N` buckets, with `bucket` giving
+/// each entry's index.
+pub fn log_counts<const N: usize>(bucket: impl Fn(&Entry) -> usize) -> [usize; N] {
+    let mut counts = [0; N];
+    for entry in &state().log {
+        counts[bucket(entry)] += 1;
     }
-    (actions, calls, events, problems)
+    counts
 }
 
 /// Every session named in the log, and `None` if some lines have none.

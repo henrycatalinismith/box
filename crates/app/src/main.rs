@@ -2367,11 +2367,14 @@ impl Workspace {
             // Start at the size the grid is shown at, so zellij's first
             // frame isn't drawn for 80×24 and then redrawn.
             let (cols, rows) = self.term_geometry.get().map_or((80, 24), |g| (g.cols, g.rows));
+            let command = argv.join(" ");
             match Terminal::spawn_with_wake(cmd, cols, rows, self.wake.clone()) {
                 Ok(t) => {
+                    zellij::debug::event("zellij-cmd", Some(name), &command);
                     self.terminals.insert(name.to_string(), Arc::new(t));
                 }
                 Err(e) => {
+                    zellij::debug::event("zellij-cmd", Some(name), &format!("{command} — couldn't start: {e}"));
                     self.show_error(env::missing_zellij().unwrap_or_else(|| format!("attach {name}: {e}")), cx);
                     self.pending_sessions.remove(name);
                     return;
@@ -4022,18 +4025,11 @@ impl Workspace {
                     .child(tab.name())
                     .child({
                         let summary = match tab {
-                            debug_view::DebugTab::Logs => {
-                                let (actions, calls, events, problems) = zellij::debug::log_counts();
-                                vec![
-                                    (actions.to_string(), theme.terminal.ansi[3]),
-                                    (calls.to_string(), theme.tab_text_bright),
-                                    (events.to_string(), theme.terminal.ansi[12]),
-                                    (problems.to_string(), theme.error),
-                                ]
+                            debug_view::DebugTab::Logs => debug_view::type_counts()
                                 .into_iter()
-                                .filter(|(n, _)| n != "0")
-                                .collect()
-                            }
+                                .filter(|(n, _)| *n != 0)
+                                .map(|(n, color)| (n.to_string(), color))
+                                .collect(),
                             debug_view::DebugTab::Latency => match zellij::debug::recent_avg_ms() {
                                 Some(ms) => {
                                     let color = if ms >= 1_000 { theme.terminal.ansi[11] } else { theme.tab_text_bright };

@@ -80,17 +80,35 @@ pub enum LogMenu {
     Types,
 }
 
-const TYPES: [&str; 4] = ["box-action", "zellij-action", "event", "problem"];
+const TYPES: [&str; 5] = ["box-action", "zellij-cmd", "zellij-action", "event", "problem"];
 /// How lines with no session are listed in the Session column and menu.
 const NO_SESSION: &str = "—";
 
 fn entry_type(entry: &Entry) -> &'static str {
     match entry {
         Entry::Call(_) => "zellij-action",
-        Entry::Event(e) if e.kind == "problem" => "problem",
-        Entry::Event(e) if e.kind == "box-action" => "box-action",
-        Entry::Event(_) => "event",
+        Entry::Event(e) => TYPES.into_iter().find(|t| *t == e.kind && *t != "zellij-action").unwrap_or("event"),
     }
+}
+
+/// The colour a log type is shown in.
+fn type_color(ty: &str) -> u32 {
+    let theme = crate::config::theme();
+    match ty {
+        "box-action" => theme.terminal.ansi[15],
+        "zellij-cmd" => theme.terminal.ansi[14],
+        "zellij-action" => theme.terminal.ansi[10],
+        "problem" => theme.error,
+        _ => theme.terminal.ansi[12],
+    }
+}
+
+/// How many lines of each type the log holds, with their colours, in
+/// `TYPES` order.
+pub fn type_counts() -> Vec<(usize, u32)> {
+    let counts: [usize; TYPES.len()] =
+        zellij::debug::log_counts(|e| TYPES.iter().position(|t| *t == entry_type(e)).unwrap_or(0));
+    TYPES.iter().zip(counts).map(|(t, n)| (n, type_color(t))).collect()
 }
 
 fn entry_session(entry: &Entry) -> &str {
@@ -154,7 +172,7 @@ fn cells(entry: &Entry) -> ([String; 5], u32) {
         Entry::Call(c) => {
             let color = match c.outcome {
                 Outcome::Ok if c.took_ms >= SLOW_MS => theme.terminal.ansi[11],
-                Outcome::Ok => theme.tab_text,
+                Outcome::Ok => type_color("zellij-action"),
                 _ => theme.error,
             };
             let mut what = c.command.clone();
@@ -170,15 +188,14 @@ fn cells(entry: &Entry) -> ([String; 5], u32) {
             let cells = [clock(c.at), format!("{} ms", c.took_ms), session(&c.session), "zellij-action".into(), what];
             (cells, color)
         }
-        Entry::Event(e) if e.kind == "problem" => {
-            ([clock(e.at), String::new(), session(&e.session), "problem".into(), e.detail.clone()], theme.error)
-        }
-        Entry::Event(e) if e.kind == "box-action" => {
-            ([clock(e.at), String::new(), session(&e.session), "box-action".into(), e.detail.clone()], theme.terminal.ansi[3])
-        }
         Entry::Event(e) => {
-            let what = if e.detail.is_empty() { e.kind.clone() } else { format!("{} ({})", e.kind, e.detail) };
-            ([clock(e.at), String::new(), session(&e.session), "event".into(), what], theme.terminal.ansi[12])
+            let ty = entry_type(entry);
+            let what = match ty {
+                "event" if !e.detail.is_empty() => format!("{} ({})", e.kind, e.detail),
+                "event" => e.kind.clone(),
+                _ => e.detail.clone(),
+            };
+            ([clock(e.at), String::new(), session(&e.session), ty.into(), what], type_color(ty))
         }
     }
 }
