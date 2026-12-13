@@ -490,12 +490,20 @@ pub(crate) fn finish(call: Started, outcome: Outcome, detail: Option<String>, fa
 
 /// Something worth knowing about that isn't a call.
 pub fn event(kind: &str, session: Option<&str>, detail: impl Into<String>) {
-    let event = Event { at: now_ms(), kind: kind.into(), session: session.map(String::from), detail: detail.into() };
+    let event = Event { at: now_ms(), kind: kind.into(), session: session.map(String::from), detail: redact_home(detail.into()) };
     append("events.jsonl", &event);
     let mut st = state();
     push_capped(&mut st.log, Entry::Event(event.clone()), KEEP_LOG);
     st.log_version += 1;
     push_capped(&mut st.events, event, KEEP_EVENTS);
+}
+
+/// Swap the home directory for `~` so shared logs don't carry the username.
+fn redact_home(text: String) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if home.len() > 1 => text.replace(home.trim_end_matches('/'), "~"),
+        _ => text,
+    }
 }
 
 /// Bump a named counter, e.g. why the session list was read.
