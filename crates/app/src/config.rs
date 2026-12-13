@@ -7,7 +7,6 @@
 //! light-theme "lightstar"
 //! dark-theme "darkstar"
 //! notifications #false
-//! debug-view #false
 //! ```
 //!
 //! Which of the two themes is used follows the system's light or dark
@@ -35,9 +34,6 @@ pub struct Config {
     /// Whether to show a macOS notification when an agent finishes or
     /// needs the user while Box is in the background.
     pub notifications: bool,
-    /// Whether the sidebar shows `box:debug`, with Box's zellij calls and
-    /// how long they take.
-    pub debug_view: bool,
 }
 
 /// The system appearance, which picks between the light and dark themes.
@@ -87,7 +83,7 @@ impl Default for Config {
     fn default() -> Self {
         let (light_theme, dark_theme) = (&theme::LIGHTSTAR, &theme::DARKSTAR);
         let theme = if mode() == Mode::Dark { dark_theme } else { light_theme };
-        Self { font_family: "Menlo".into(), font_size: 13.0, light_theme, dark_theme, theme, notifications: false, debug_view: false }
+        Self { font_family: "Menlo".into(), font_size: 13.0, light_theme, dark_theme, theme, notifications: false }
     }
 }
 
@@ -246,9 +242,6 @@ fn parse(text: &str) -> Result<Config, String> {
     if let Some(v) = doc.get_arg("notifications") {
         config.notifications = v.as_bool().ok_or("notifications should be #true or #false")?;
     }
-    if let Some(v) = doc.get_arg("debug-view") {
-        config.debug_view = v.as_bool().ok_or("debug-view should be #true or #false")?;
-    }
     config.theme = config.theme_for(mode());
     Ok(config)
 }
@@ -286,13 +279,6 @@ mod tests {
         assert!(!parse("").unwrap().notifications);
         assert!(parse("notifications #true").unwrap().notifications);
         assert!(parse("notifications 1").is_err());
-    }
-
-    #[test]
-    fn debug_view_defaults_to_off() {
-        assert!(!parse("").unwrap().debug_view);
-        assert!(parse("debug-view #true").unwrap().debug_view);
-        assert!(parse("debug-view 1").is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! `box:debug`: what Box has asked zellij since it started and how long
 //! zellij took, shown in the sidebar as if it were a session. Turned on
-//! with `debug-view #true`. It's drawn from `zellij::debug`'s records,
+//! with the Enable Debug View command (⇧⌘D). It's drawn from `zellij::debug`'s records,
 //! which are kept whether or not it's shown.
 
 use std::time::Duration;

@@ -22,6 +22,9 @@ pub struct Palette {
     /// Whether the focused pane was zoomed when the palette opened, which
     /// decides whether its toggle reads Zoom or Restore.
     pub pane_zoomed: bool,
+    /// Whether the debug view was showing when the palette opened, which
+    /// decides whether its toggle reads Enable or Disable.
+    pub debug_view: bool,
     /// Whether the active session was remote when the palette opened,
     /// which decides whether Save Remote Host is offered.
     pub remote: bool,
@@ -52,16 +55,14 @@ pub enum Setting {
     Font,
     FontSize,
     Notifications,
-    DebugView,
 }
 
-const SETTINGS: [Setting; 6] = [
+const SETTINGS: [Setting; 5] = [
     Setting::Theme(Mode::Light),
     Setting::Theme(Mode::Dark),
     Setting::Font,
     Setting::FontSize,
     Setting::Notifications,
-    Setting::DebugView,
 ];
 
 impl Setting {
@@ -72,7 +73,6 @@ impl Setting {
             Setting::Font => "Font",
             Setting::FontSize => "Font Size",
             Setting::Notifications => "Notifications",
-            Setting::DebugView => "Debug View",
         }
     }
 
@@ -82,7 +82,7 @@ impl Setting {
             Setting::Theme(mode) => config.theme_for(mode).name.into(),
             Setting::Font => config.font_family.to_string(),
             Setting::FontSize => format!("{}", config.font_size),
-            Setting::Notifications | Setting::DebugView => Choice::current(self).label(),
+            Setting::Notifications => Choice::current(self).label(),
         }
     }
 
@@ -92,7 +92,6 @@ impl Setting {
             Setting::Font => "\u{f0284}",
             Setting::FontSize => "\u{f027f}",
             Setting::Notifications => "\u{f009a}",
-            Setting::DebugView => "\u{f00e4}",
         }
     }
 }
@@ -145,7 +144,6 @@ impl Choice {
             Setting::Font => Choice::Font(config.font_family),
             Setting::FontSize => Choice::Size(config.font_size),
             Setting::Notifications => Choice::Toggle(setting, config.notifications),
-            Setting::DebugView => Choice::Toggle(setting, config.debug_view),
         }
     }
 
@@ -166,10 +164,7 @@ impl Choice {
         match self {
             Choice::Theme(mode, name) => config::set(mode.key(), KdlValue::String((*name).into())),
             Choice::Font(name) => config::set("font-family", KdlValue::String(name.to_string())),
-            Choice::Toggle(setting, on) => {
-                let key = if *setting == Setting::DebugView { "debug-view" } else { "notifications" };
-                config::set(key, KdlValue::Bool(*on))
-            }
+            Choice::Toggle(_, on) => config::set("notifications", KdlValue::Bool(*on)),
             Choice::Size(size) => {
                 let value = if size.fract() == 0.0 { KdlValue::Integer(*size as i128) } else { KdlValue::Float(*size as f64) };
                 config::set("font-size", value)
@@ -339,7 +334,7 @@ impl Palette {
                 }
                 sizes.into_iter().map(Choice::Size).collect()
             }
-            Some(Menu::Picker(s @ (Setting::Notifications | Setting::DebugView))) => {
+            Some(Menu::Picker(s @ (Setting::Notifications))) => {
                 vec![Choice::Toggle(s, true), Choice::Toggle(s, false)]
             }
             _ => vec![],
@@ -417,7 +412,7 @@ impl Palette {
             items.push(Item::CloseSession);
             return items;
         }
-        commands::filter(&self.query, self.sidebar_visible, self.pane_zoomed, self.remote, self.font).into_iter().map(Item::Command).collect()
+        commands::filter(&self.query, self.sidebar_visible, self.pane_zoomed, self.debug_view, self.remote, self.font).into_iter().map(Item::Command).collect()
     }
 
     /// What picking the result at `index` does.
@@ -618,7 +613,7 @@ pub fn render(
             .when(selected, |d| d.bg(rgb(theme.panel_selected_bg)));
         let row = match item {
             Item::Command(command) => {
-                let name = command.name_when(palette.sidebar_visible, palette.pane_zoomed);
+                let name = command.name_when(palette.sidebar_visible, palette.pane_zoomed, palette.debug_view);
                 row.child(highlighted(name, commands::match_ranges(&palette.query, name), accent)).children(
                     command.shortcut.map(|s| div().text_xs().text_color(muted).child(s.label())),
                 )

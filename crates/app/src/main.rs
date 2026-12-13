@@ -482,6 +482,8 @@ struct Workspace {
     badge_slide: Option<(Instant, f32)>,
     /// The sidebar lists agent tabs by activity instead of by session.
     activity_view: bool,
+    /// Whether the sidebar shows `box:debug`, toggled from the palette.
+    debug_view: bool,
     palette: Option<Palette>,
     /// When the palette last started fading in or out, and how open it
     /// was then (0 hidden, 1 shown).
@@ -971,6 +973,7 @@ impl Workspace {
             cmd_press: 0,
             badge_slide: None,
             activity_view: false,
+            debug_view: false,
             palette: None,
             palette_fade: None,
             palette_was_open: false,
@@ -2631,7 +2634,7 @@ impl Workspace {
 
     /// Tabs reachable with ctrl-tab: every tab of every live, expanded session.
     fn nav_order(&self) -> Vec<(String, u64)> {
-        let debug = crate::config::get()
+        let debug = self
             .debug_view
             .then_some(debug_view::TABS.map(|t| (debug_view::SESSION.to_string(), t.id())))
             .into_iter()
@@ -3088,6 +3091,10 @@ impl Workspace {
                 self.activity_view = !self.activity_view;
                 cx.notify();
             }
+            CommandId::ToggleDebugView => {
+                self.debug_view = !self.debug_view;
+                cx.notify();
+            }
             CommandId::Settings => self.toggle_settings(cx),
             CommandId::IncreaseFontSize => self.change_font_size(Some(1.0), cx),
             CommandId::DecreaseFontSize => self.change_font_size(Some(-1.0), cx),
@@ -3221,6 +3228,7 @@ impl Workspace {
             None => Some(Palette {
                 sidebar_visible: self.sidebar_visible,
                 pane_zoomed: self.pane_zoomed(),
+                debug_view: self.debug_view,
                 remote: self.active.as_deref().is_some_and(zellij::is_remote),
                 font: self.font_size_changes(),
                 ..Palette::default()
@@ -3832,7 +3840,7 @@ impl Workspace {
                     .rounded_full()
                     .bg(rgb(crate::config::theme().selected_tab_bg))
             }));
-        let debug = crate::config::get().debug_view;
+        let debug = self.debug_view;
         if debug {
             list = list.child(self.render_debug_rows(cx));
         }
@@ -4136,7 +4144,7 @@ impl Workspace {
         if self.palette_fade.is_some() {
             window.request_animation_frame();
         }
-        if !crate::config::get().debug_view {
+        if !self.debug_view {
             self.debug_tab = None;
         }
         if let Some(tab) = self.debug_tab {
