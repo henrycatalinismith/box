@@ -2785,6 +2785,9 @@ impl Workspace {
                 cx.notify();
             }
             CommandId::Settings => self.toggle_settings(cx),
+            CommandId::IncreaseFontSize => self.change_font_size(Some(1.0), cx),
+            CommandId::DecreaseFontSize => self.change_font_size(Some(-1.0), cx),
+            CommandId::ResetFontSize => self.change_font_size(None, cx),
             CommandId::Restart => cx.restart(),
             CommandId::CopyVersionInfo => about::copy_version_info(cx),
             CommandId::RenameSession => {

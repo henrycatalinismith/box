@@ -33,6 +33,9 @@ pub enum CommandId {
     ToggleActivity,
     CommandPalette,
     Settings,
+    IncreaseFontSize,
+    DecreaseFontSize,
+    ResetFontSize,
     Restart,
     CopyVersionInfo,
 }
@@ -103,6 +106,8 @@ impl Shortcut {
             "right" => s.push('→'),
             "up" => s.push('↑'),
             "down" => s.push('↓'),
+            "=" => s.push('+'),
+            "-" => s.push('−'),
             k => s.push_str(&k.to_uppercase()),
         }
         s
@@ -148,6 +153,10 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::ToggleActivity, name: "Toggle Activity View", shortcut: Some(cmd(".")), alt: None },
     Command { id: CommandId::CommandPalette, name: "Command Palette", shortcut: Some(cmd_shift("p")), alt: None },
     Command { id: CommandId::Settings, name: "Settings", shortcut: Some(cmd(",")), alt: None },
+    // Per tab, as an offset from the font-size setting.
+    Command { id: CommandId::IncreaseFontSize, name: "Increase Font Size", shortcut: Some(cmd("=")), alt: Some(cmd_shift("=")) },
+    Command { id: CommandId::DecreaseFontSize, name: "Decrease Font Size", shortcut: Some(cmd("-")), alt: None },
+    Command { id: CommandId::ResetFontSize, name: "Reset Font Size", shortcut: Some(cmd("0")), alt: None },
     Command { id: CommandId::Restart, name: "Restart Box", shortcut: None, alt: None },
     Command { id: CommandId::CopyVersionInfo, name: "Copy Version Info", shortcut: None, alt: None },
 ];
@@ -325,5 +334,20 @@ mod tests {
         assert_eq!(cmd("/").label(), "⌘/");
         assert_eq!(cmd(".").label(), "⌘.");
         assert_eq!(cmd_alt("left").label(), "⌥⌘←");
+        assert_eq!(cmd("=").label(), "⌘+");
+        assert_eq!(cmd("-").label(), "⌘−");
+    }
+
+    #[test]
+    fn font_size_commands() {
+        assert_eq!(names("font size"), vec!["Increase Font Size", "Decrease Font Size", "Reset Font Size"]);
+        for (k, id) in [
+            ("cmd-=", CommandId::IncreaseFontSize),
+            ("cmd-shift-=", CommandId::IncreaseFontSize),
+            ("cmd--", CommandId::DecreaseFontSize),
+            ("cmd-0", CommandId::ResetFontSize),
+        ] {
+            assert_eq!(for_keystroke(&Keystroke::parse(k).unwrap()), Some(id), "{k}");
+        }
     }
 }
