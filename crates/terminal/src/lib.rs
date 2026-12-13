@@ -12,7 +12,7 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, Handler, NamedColor, Processor, Rgb};
 use anyhow::Result;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -213,6 +213,9 @@ pub struct Terminal {
     /// Sends PTY sizes to the resizer thread, which applies them once
     /// they settle.
     resizer: mpsc::Sender<PtySize>,
+    /// Set to make the resizer nudge the size even if it hasn't changed,
+    /// so zellij redraws everything.
+    force_redraw: Arc<AtomicBool>,
     size: Arc<Mutex<Size>>,
     dirty: Arc<AtomicBool>,
     /// Set when the reader has woken the UI for new output, until the UI
@@ -305,10 +308,12 @@ impl Terminal {
             });
         }
 
+        let force_redraw = Arc::new(AtomicBool::new(false));
         Ok(Self {
             term,
             writer,
-            resizer: spawn_resizer(pair.master),
+            resizer: spawn_resizer(pair.master, force_redraw.clone()),
+            force_redraw,
             size: shared_size,
             dirty,
             woken,
@@ -319,6 +324,16 @@ impl Terminal {
 
     pub fn write(&self, bytes: &[u8]) {
         let _ = self.writer.send(bytes.to_vec());
+    }
+
+    /// Reset the terminal's state (modes, colours, cursor, screen), as if
+    /// it had just started, then have the program redraw everything.
+    pub fn reset(&self) {
+        lock(&self.term).reset_state();
+        self.dirty.store(true, Ordering::Release);
+        let size = *lock(&self.size);
+        self.force_redraw.store(true, Ordering::Release);
+        let _ = self.resizer.send(pty_size(size));
     }
 
     /// Resize to `cols` × `rows` cells of `cell_width` × `cell_height`
@@ -542,7 +557,7 @@ const RESIZE_SETTLE: Duration = Duration::from_millis(50);
 /// its startup size for good. So if the size changed during startup, it's
 /// set again once startup is over, with a one-row nudge so the kernel
 /// actually signals (it doesn't for an unchanged size).
-fn spawn_resizer(master: Box<dyn MasterPty + Send>) -> mpsc::Sender<PtySize> {
+fn spawn_resizer(master: Box<dyn MasterPty + Send>, force_redraw: Arc<AtomicBool>) -> mpsc::Sender<PtySize> {
     let (tx, rx) = mpsc::channel::<PtySize>();
     let startup_over = Instant::now() + STARTUP;
     thread::spawn(move || {
@@ -575,6 +590,9 @@ fn spawn_resizer(master: Box<dyn MasterPty + Send>) -> mpsc::Sender<PtySize> {
                         return;
                     }
                 }
+            }
+            if force_redraw.swap(false, Ordering::AcqRel) {
+                let _ = master.resize(PtySize { rows: size.rows.saturating_sub(1).max(1), ..size });
             }
             let _ = master.resize(size);
             if Instant::now() < startup_over {

@@ -45,6 +45,7 @@ actions!(
         Minimize,
         Zoom,
         Paste,
+        ClearScreen,
         OpenCommandPalette,
         OpenSettings,
         IncreaseFontSize,
@@ -2769,6 +2770,19 @@ impl Workspace {
                     term.paste_empty();
                 }
             }
+            CommandId::ClearScreen => {
+                // Clear the pane and its scrollback, then send Ctrl-L so the
+                // shell redraws its prompt at the top.
+                if let Some(session) = active {
+                    let actions = vec![vec!["clear".into()], vec!["write".into(), "12".into()]];
+                    self.run_actions(&session, actions, cx);
+                }
+            }
+            CommandId::ResetTerminal => {
+                if let Some(term) = self.active_terminal() {
+                    term.reset();
+                }
+            }
             CommandId::SplitRight => self.split("right", cx),
             CommandId::SplitLeft => self.split("left", cx),
             CommandId::SplitDown => self.split("down", cx),
@@ -4873,6 +4887,7 @@ impl Render for Workspace {
                 this.update_hovered_link(window.mouse_position(), &e.modifiers, cx);
             }))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.run_command(CommandId::Paste, cx)))
+            .on_action(cx.listener(|this, _: &ClearScreen, _, cx| this.run_command(CommandId::ClearScreen, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.toggle_settings(cx)))
             .on_action(cx.listener(|this, _: &IncreaseFontSize, _, cx| this.change_font_size(Some(1.0), cx)))
             .on_action(cx.listener(|this, _: &DecreaseFontSize, _, cx| this.change_font_size(Some(-1.0), cx)))
@@ -5010,6 +5025,7 @@ fn install_menus(cx: &mut App) {
         KeyBinding::new("alt-cmd-h", HideOthers, None),
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-v", Paste, None),
+        KeyBinding::new("cmd-k", ClearScreen, None),
         KeyBinding::new("cmd-shift-p", OpenCommandPalette, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-=", IncreaseFontSize, None),
@@ -5035,7 +5051,7 @@ fn install_menus(cx: &mut App) {
                 MenuItem::action("Quit Box", Quit),
             ],
         },
-        Menu { name: "Edit".into(), items: vec![MenuItem::action("Paste", Paste)] },
+        Menu { name: "Edit".into(), items: vec![MenuItem::action("Paste", Paste), MenuItem::action("Clear Terminal", ClearScreen)] },
         Menu {
             name: "View".into(),
             items: vec![

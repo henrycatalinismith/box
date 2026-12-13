@@ -11,6 +11,8 @@ pub enum CommandId {
     SaveRemoteHost,
     CloseSession,
     Paste,
+    ClearScreen,
+    ResetTerminal,
     Find,
     FindNext,
     FindPrevious,
@@ -132,6 +134,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::ToggleSuspended, name: "Run or Suspend Commands", shortcut: None, alt: None },
     Command { id: CommandId::CloseSession, name: "Close Session", shortcut: None, alt: None },
     Command { id: CommandId::Paste, name: "Paste", shortcut: Some(cmd("v")), alt: None },
+    Command { id: CommandId::ClearScreen, name: "Clear Terminal", shortcut: Some(cmd("k")), alt: None },
+    Command { id: CommandId::ResetTerminal, name: "Reset Terminal", shortcut: None, alt: None },
     Command { id: CommandId::Find, name: "Find in Pane", shortcut: Some(cmd("f")), alt: None },
     Command { id: CommandId::FindNext, name: "Find Next", shortcut: Some(cmd("g")), alt: None },
     Command { id: CommandId::FindPrevious, name: "Find Previous", shortcut: Some(cmd_shift("g")), alt: None },
@@ -324,6 +328,11 @@ mod tests {
         ] {
             assert_eq!(for_keystroke(&Keystroke::parse(k).unwrap()), Some(id), "{k}");
         }
+    }
+
+    #[test]
+    fn cmd_k_clears_screen() {
+        assert_eq!(for_keystroke(&Keystroke::parse("cmd-k").unwrap()), Some(CommandId::ClearScreen));
     }
 
     #[test]
