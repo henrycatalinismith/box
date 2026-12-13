@@ -6,6 +6,7 @@ mod context_menu;
 mod dock;
 mod env;
 mod fonts;
+mod find;
 mod keys;
 mod links;
 mod mouse;
@@ -477,6 +478,8 @@ struct Workspace {
     /// Text being composed by macOS text input (a dead key, the accent
     /// picker or an IME), shown at the cursor until it's committed.
     marked_text: Option<String>,
+    /// The find bar, when it's open over the focused pane.
+    find: Option<find::Find>,
     /// Scroll distance not yet sent, in lines. Trackpads scroll in pixels.
     scroll_lines: f32,
     started: Instant,
@@ -874,6 +877,7 @@ impl Workspace {
             mouse_button: None,
             hovered_link: None,
             marked_text: None,
+            find: None,
             scroll_lines: 0.0,
             started: Instant::now(),
             spinner_frame: 0,
@@ -2652,8 +2656,19 @@ impl Workspace {
     }
 
     fn run_command(&mut self, id: CommandId, cx: &mut Context<Self>) {
+        if self.find.is_some() && !matches!(id, CommandId::Find | CommandId::FindNext | CommandId::FindPrevious | CommandId::Paste) {
+            self.close_find(cx);
+        }
         let active = self.active.clone();
         match id {
+            CommandId::Find => self.open_find(cx),
+            CommandId::FindNext | CommandId::FindPrevious => {
+                if let Some(find) = &mut self.find {
+                    find.step(id == CommandId::FindNext);
+                } else {
+                    self.open_find(cx);
+                }
+            }
             CommandId::NewTab => {
                 if let Some(session) = active {
                     self.new_tab(&session, cx);
@@ -2680,6 +2695,15 @@ impl Workspace {
             }
             CommandId::Paste => {
                 let Some(item) = cx.read_from_clipboard() else { return };
+                if let Some(find) = &mut self.find {
+                    if let Some(text) = item.text()
+                        && find.paste(&text) == find::Outcome::Changed
+                    {
+                        find.search();
+                    }
+                    cx.notify();
+                    return;
+                }
                 let Some(term) = self.active_terminal() else { return };
                 if let Some(text) = item.text() {
                     term.paste(&text);
@@ -2877,6 +2901,66 @@ impl Workspace {
         }
     }
 
+    /// Open the find bar over the focused pane, or select its query if it's
+    /// already open.
+    fn open_find(&mut self, cx: &mut Context<Self>) {
+        if let Some(find) = &mut self.find {
+            find.all_selected = !find.query.is_empty();
+            cx.notify();
+            return;
+        }
+        let (Some(session), Some(term)) = (self.active.clone(), self.active_terminal().cloned()) else { return };
+        let pane = self.active_tab().and_then(|(_, t)| t.focused_pane()).map(|p| p.id);
+        let find = find::Find::new(term.clone(), session.clone(), pane);
+        let id = find.id;
+        self.find = Some(find);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { zellij::action(&session, &["switch-mode", "enter-search"]) })
+                .await;
+            // Let the switch reach Box's client before keystrokes do.
+            cx.background_executor().timer(Duration::from_millis(30)).await;
+            let _ = this.update(cx, |this, cx| {
+                let current = this.find.as_mut().filter(|f| f.id == id);
+                match (current, result) {
+                    (Some(find), Ok(())) => {
+                        find.ready = true;
+                        if !find.query.is_empty() {
+                            find.search();
+                        }
+                    }
+                    (Some(_), Err(e)) => {
+                        eprintln!("couldn't start searching: {e}");
+                        this.find = None;
+                        cx.notify();
+                    }
+                    // Closed before zellij switched, so switch it back.
+                    (None, Ok(())) => term.write(find::CLOSE),
+                    (None, Err(_)) => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn close_find(&mut self, cx: &mut Context<Self>) {
+        if let Some(find) = self.find.take() {
+            find.close();
+            cx.notify();
+        }
+    }
+
+    /// Close the find bar once focus has left the pane it's searching.
+    fn check_find_target(&mut self, cx: &mut Context<Self>) {
+        let Some(find) = &self.find else { return };
+        let pane = self.active_tab().and_then(|(_, t)| t.focused_pane()).map(|p| p.id);
+        if self.active.as_deref() != Some(find.session.as_str()) || (pane.is_some() && pane != find.pane) {
+            self.close_find(cx);
+        }
+    }
+
     /// Send a mouse event to the active terminal if its program wants it.
     fn send_mouse(&self, event: mouse::Event, position: Point<Pixels>, modifiers: &Modifiers) {
         let (Some(term), Some((col, row))) = (self.active_terminal(), self.cell_at(position)) else {
@@ -2890,6 +2974,7 @@ impl Workspace {
 
     fn on_terminal_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
+        self.close_find(cx);
         let Some(button) = to_mouse_button(event.button) else { return };
         if button == mouse::Button::Left
             && event.modifiers.platform
@@ -2965,6 +3050,19 @@ impl Workspace {
             cx.stop_propagation();
             let outcome = palette.on_key_down(event);
             self.apply_palette_outcome(outcome, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(find) = &mut self.find {
+            cx.stop_propagation();
+            match find.on_key_down(&event.keystroke) {
+                find::Outcome::Handled => {}
+                find::Outcome::Changed => find.search(),
+                find::Outcome::Older => find.step(true),
+                find::Outcome::Newer => find.step(false),
+                find::Outcome::Close => self.close_find(cx),
+                find::Outcome::Command(id) => self.run_command(id, cx),
+            }
             cx.notify();
             return;
         }
@@ -3510,6 +3608,7 @@ impl Workspace {
                     .size_full()
                 })
                 .children(if has_regions { self.render_pane_handles(cx) } else { vec![] })
+                .children(self.render_find(chrome, cx))
                 .into_any_element(),
             None => div()
                 .size_full()
@@ -3920,6 +4019,17 @@ fn icon_button(id: String, label: &'static str, tooltip: impl Into<SharedString>
 const SPLIT_RIGHT_ICON: &str = "\u{eb56}";
 const SPLIT_DOWN_ICON: &str = "\u{eb57}";
 const CLOSE_ICON: &str = "\u{ea76}";
+const SEARCH_ICON: &str = "\u{ea6d}";
+const CASE_SENSITIVE_ICON: &str = "\u{eab1}";
+const WHOLE_WORD_ICON: &str = "\u{eb7e}";
+const ARROW_UP_ICON: &str = "\u{eaa1}";
+const ARROW_DOWN_ICON: &str = "\u{ea9a}";
+const FIND_BAR_WIDTH: f32 = 340.0;
+const FIND_BAR_MARGIN: f32 = 8.0;
+
+fn find_caret() -> gpui::Div {
+    div().flex_none().w(px(2.0)).h(px(16.0)).bg(rgb(crate::config::theme().accent))
+}
 const ADD_ICON: &str = "\u{ea60}";
 const CHEVRON_DOWN_ICON: &str = "\u{eab4}";
 const CHEVRON_RIGHT_ICON: &str = "\u{eab6}";
@@ -4295,6 +4405,118 @@ impl Workspace {
             .collect()
     }
 
+    /// The find bar, in the top right corner of the pane it's searching.
+    fn render_find(&self, chrome: bool, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let find = self.find.as_ref()?;
+        let theme = crate::config::theme();
+        let width = px(FIND_BAR_WIDTH);
+        let pane = find.pane.filter(|_| chrome).and_then(|id| self.pane_box(id));
+        let toggle = |id: &str, icon: &'static str, label: &str, shortcut: &str, on: bool| {
+            nerd_icon_button(id.into(), icon, "", None)
+                .with_tooltip_shortcut(label.to_string(), Some(shortcut.to_string()))
+                .flex_none()
+                .size(px(22.0))
+                .rounded(px(4.0))
+                .when(on, |d| d.bg(rgb(theme.panel_selected_bg)).text_color(rgb(theme.accent)))
+        };
+        let input = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_sm()
+            .map(|d| {
+                if find.query.is_empty() {
+                    d.child(find_caret()).child(div().text_color(rgb(theme.muted_text)).child("Find in pane"))
+                } else {
+                    let text = div().text_color(rgb(theme.tab_text_bright)).child(find.query.clone());
+                    if find.all_selected {
+                        d.child(text.bg(rgb(theme.panel_selected_bg)))
+                    } else {
+                        d.child(text).child(find_caret())
+                    }
+                }
+            });
+        let bar = div()
+            .id("find-bar")
+            .absolute()
+            .map(|d| match pane {
+                Some(b) => d
+                    .left(b.origin.x + b.size.width - width - px(FIND_BAR_MARGIN))
+                    .top(b.origin.y + px(PANE_TITLE_HEIGHT + FIND_BAR_MARGIN)),
+                None => d.right(px(FIND_BAR_MARGIN)).top(px(FIND_BAR_MARGIN)),
+            })
+            .w(width)
+            .h(px(34.0))
+            .pl_2()
+            .pr_1()
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .bg(rgb(theme.panel_bg))
+            .border_1()
+            .border_color(rgb(theme.focused_pane_border))
+            .rounded(px(PANE_CHROME_RADIUS))
+            .shadow_lg()
+            .occlude()
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(nerd_icon(SEARCH_ICON).mr_1p5().text_color(rgb(theme.icon)))
+            .child(input)
+            .child(
+                toggle("find-case", CASE_SENSITIVE_ICON, "Match Case", "⌥⌘C", find.case_sensitive).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Some(find) = &mut this.find {
+                            find.case_sensitive = !find.case_sensitive;
+                            find.search();
+                            cx.notify();
+                        }
+                    },
+                )),
+            )
+            .child(
+                toggle("find-word", WHOLE_WORD_ICON, "Match Whole Word", "⌥⌘W", find.whole_word).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Some(find) = &mut this.find {
+                            find.whole_word = !find.whole_word;
+                            find.search();
+                            cx.notify();
+                        }
+                    },
+                )),
+            )
+            .child(
+                nerd_icon_button("find-older".into(), ARROW_UP_ICON, "Older Match", Some(CommandId::FindNext))
+                    .flex_none()
+                    .size(px(22.0))
+                    .on_click(cx.listener(|this, _, _, _| {
+                        if let Some(find) = &mut this.find {
+                            find.step(true);
+                        }
+                    })),
+            )
+            .child(
+                nerd_icon_button("find-newer".into(), ARROW_DOWN_ICON, "Newer Match", Some(CommandId::FindPrevious))
+                    .flex_none()
+                    .size(px(22.0))
+                    .on_click(cx.listener(|this, _, _, _| {
+                        if let Some(find) = &mut this.find {
+                            find.step(false);
+                        }
+                    })),
+            )
+            .child(
+                nerd_icon_button("find-close".into(), CLOSE_ICON, "Close", None)
+                    .with_tooltip_shortcut("Close", Some("⎋".into()))
+                    .flex_none()
+                    .size(px(22.0))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_find(cx))),
+            );
+        Some(bar.into_any_element())
+    }
+
     /// The open palette over a full-window backdrop that closes it on click.
     fn render_palette(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let closing = self.palette.is_none();
@@ -4564,6 +4786,7 @@ impl Render for Workspace {
         }
         self.note_departures();
         self.note_focus();
+        self.check_find_target(cx);
         if self.focus_slide.is_some() {
             window.request_animation_frame();
         }

@@ -11,6 +11,9 @@ pub enum CommandId {
     SaveRemoteHost,
     CloseSession,
     Paste,
+    Find,
+    FindNext,
+    FindPrevious,
     CloseTab,
     ToggleSuspended,
     SplitRight,
@@ -124,6 +127,9 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::ToggleSuspended, name: "Run or Suspend Commands", shortcut: None, alt: None },
     Command { id: CommandId::CloseSession, name: "Close Session", shortcut: None, alt: None },
     Command { id: CommandId::Paste, name: "Paste", shortcut: Some(cmd("v")), alt: None },
+    Command { id: CommandId::Find, name: "Find in Pane", shortcut: Some(cmd("f")), alt: None },
+    Command { id: CommandId::FindNext, name: "Find Next", shortcut: Some(cmd("g")), alt: None },
+    Command { id: CommandId::FindPrevious, name: "Find Previous", shortcut: Some(cmd_shift("g")), alt: None },
     Command { id: CommandId::SplitRight, name: "Split Pane Right", shortcut: Some(cmd_shift("right")), alt: None },
     Command { id: CommandId::SplitLeft, name: "Split Pane Left", shortcut: Some(cmd_shift("left")), alt: None },
     Command { id: CommandId::SplitDown, name: "Split Pane Down", shortcut: Some(cmd_shift("down")), alt: None },
@@ -221,11 +227,12 @@ pub fn match_ranges(query: &str, name: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 /// Palette commands matching `query`, best first. Ties keep table order.
-/// Save Remote Host is only offered when the active session is remote.
+/// Save Remote Host is only offered when the active session is remote, and
+/// Find Next and Find Previous only work from the find bar.
 pub fn filter(query: &str, sidebar_visible: bool, remote: bool) -> Vec<&'static Command> {
     let mut matches: Vec<(i32, &Command)> = COMMANDS
         .iter()
-        .filter(|c| c.id != CommandId::CommandPalette)
+        .filter(|c| !matches!(c.id, CommandId::CommandPalette | CommandId::FindNext | CommandId::FindPrevious))
         .filter(|c| remote || c.id != CommandId::SaveRemoteHost)
         .filter_map(|c| Some((score(query, c.name_when(sidebar_visible))?, c)))
         .collect();
@@ -256,8 +263,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_query_lists_everything_but_the_palette() {
-        assert_eq!(names("").len(), COMMANDS.len() - 1);
+    fn empty_query_lists_everything_but_the_palette_and_find_steps() {
+        assert_eq!(names("").len(), COMMANDS.len() - 3);
         assert_eq!(names("")[0], "New Tab");
     }
 

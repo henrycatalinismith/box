@@ -1027,9 +1027,25 @@ fn config_text(layout: &str, plugin: Option<&str>) -> String {
          web_sharing \"on\"\n\
          theme {theme:?}\n\
          {load_plugins}\
+         {SEARCH_KEYBINDS}\
          {kdl}"
     )
 }
+
+/// Keys the app's find bar (see app/src/find.rs) sends to drive zellij's
+/// scrollback search. The app only sends them while the bar is open, when
+/// none of the user's typing reaches zellij.
+const SEARCH_KEYBINDS: &str = "keybinds {
+    entersearch {
+        bind \"Ctrl c\" { ScrollToBottom; SwitchToMode \"Locked\"; }
+        bind \"Enter\" { SwitchToMode \"Search\"; }
+    }
+    search {
+        bind \"Ctrl c\" { ScrollToBottom; SwitchToMode \"Locked\"; }
+        bind \"Ctrl e\" { SwitchToMode \"EnterSearch\"; }
+    }
+}
+";
 
 /// Running sessions reload their config when it changes, so leave the file
 /// alone when it's already right, and otherwise replace it in one step so
