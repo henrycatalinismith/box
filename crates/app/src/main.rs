@@ -3257,6 +3257,13 @@ impl Workspace {
             return;
         }
         self.palette = None;
+        match &outcome {
+            palette::Outcome::Close => box_action(self.active.as_deref(), "ClosePalette"),
+            palette::Outcome::Rename(target, _) => box_action(self.active.as_deref(), &format!("Rename {target:?}")),
+            palette::Outcome::JumpToTab(session, tab_id) => box_action(Some(session), &format!("JumpToTab {tab_id}")),
+            palette::Outcome::ConfirmClose(target) => box_action(self.active.as_deref(), &format!("ConfirmClose {target:?}")),
+            _ => {}
+        }
         match outcome {
             palette::Outcome::Handled | palette::Outcome::Close => {}
             palette::Outcome::Run(id) => self.run_command(id, cx),
