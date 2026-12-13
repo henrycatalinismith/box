@@ -4,31 +4,26 @@ use std::rc::Rc;
 
 use gpui::{AnyElement, MouseButton, Pixels, Point, SharedString, anchored, deferred, div, prelude::*, px, rgb};
 
+use crate::action::Action;
 
-#[derive(Clone, Debug)]
-pub enum MenuAction {
-    NewTab(String),
-    NewSession,
-    RenameSession(String),
-    CloseSession(String),
-    SaveRemoteHost(String),
-    RenameTab { session: String, tab_id: u64 },
-    CloseTab { session: String, tab_id: u64 },
-    ToggleSuspended { session: String, tab_id: u64 },
-    RenamePane,
-    ClosePane,
-}
-
+#[derive(Clone)]
 pub struct ContextMenu {
     pub position: Point<Pixels>,
-    pub items: Vec<(&'static str, MenuAction)>,
+    pub items: Vec<(&'static str, Action)>,
+}
+
+/// Logged as its labels, since its items' actions are logged when picked.
+impl std::fmt::Debug for ContextMenu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.items.iter().map(|(label, _)| label)).finish()
+    }
 }
 
 /// The menu at its position over a full-window backdrop. `on_pick` gets the
 /// chosen action, or `None` when the menu is dismissed.
 pub fn render(
     menu: &ContextMenu,
-    on_pick: impl Fn(Option<MenuAction>, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_pick: impl Fn(Option<Action>, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let on_pick = Rc::new(on_pick);
     let mut list = div()

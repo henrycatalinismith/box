@@ -1,4 +1,5 @@
 mod about;
+mod action;
 mod box_drawing;
 mod commands;
 mod config;
@@ -26,12 +27,13 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 
 use gpui::{
-    App, Application, Bounds, ClipboardEntry, ClipboardItem, ElementInputHandler, EntityInputHandler, UTF16Selection, Context, KeyBinding, Menu, MenuItem, SystemMenuType, actions, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
+    App, Application, Bounds, ClipboardItem, ElementInputHandler, EntityInputHandler, UTF16Selection, Context, KeyBinding, Menu, MenuItem, SystemMenuType, actions, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, rgb, size, linear_gradient, linear_color_stop, Rgba,
 };
 use commands::CommandId;
-use context_menu::{ContextMenu, MenuAction};
+use action::Action;
+use context_menu::ContextMenu;
 use palette::{Palette, RenameTarget};
 use terminal::{Command, Terminal, UiEvent};
 use zellij::Session;
@@ -885,7 +887,7 @@ impl Workspace {
                     let exists = this.sessions.iter().any(|s| s.name == session && s.tabs.iter().any(|t| t.id == tab_id));
                     cx.activate(true);
                     if exists {
-                        this.select_tab(&session, tab_id, cx);
+                        this.dispatch(Action::SelectTab { session, tab_id }, cx);
                     }
                 }) else {
                     break;
@@ -1429,14 +1431,9 @@ impl Workspace {
         self.run_actions(&session, vec![vec!["move-focus".into(), direction.into()]], cx);
     }
 
-    /// Split the focused pane and focus the new one. Zellij can only split
-    /// right or down, so left and up split and then move the new pane over.
-    fn split(&mut self, direction: &str, cx: &mut Context<Self>) {
-        self.split_pane(None, direction, cx);
-    }
-
     /// Split a pane in the active tab (the focused one if `pane_id` is
-    /// `None`) and focus the new pane.
+    /// `None`) and focus the new pane. Zellij can only split right or
+    /// down, so left and up split and then move the new pane over.
     fn split_pane(&mut self, pane_id: Option<u64>, direction: &str, cx: &mut Context<Self>) {
         let Some(session) = self.active.clone() else { return };
         let (split, then_move) = match direction {
@@ -1497,16 +1494,10 @@ impl Workspace {
         self.run_actions(&session, actions, cx);
     }
 
-    /// Close the focused pane, or the whole tab if it's the tab's last
-    /// terminal pane (plugin panes alone would otherwise keep it open).
-    /// Zellij picks the pane: box's idea of focus lags clicks in the
-    /// terminal until the next poll.
-    fn close_focused_pane(&mut self, cx: &mut Context<Self>) {
-        self.close_pane(None, cx);
-    }
-
-    /// Close a pane in the active tab (the focused one if `pane_id` is
-    /// `None`), or the whole tab if it's the tab's last terminal pane.
+    /// Close a pane in the active tab, or the whole tab if it's the tab's
+    /// last terminal pane (plugin panes alone would otherwise keep it
+    /// open). With no `pane_id` zellij picks the focused pane: box's idea
+    /// of focus lags clicks in the terminal until the next poll.
     fn close_pane(&mut self, pane_id: Option<String>, cx: &mut Context<Self>) {
         let Some((session, tab)) = self.active_tab() else { return };
         let terminals = tab.panes.iter().filter(|p| !p.is_plugin && !p.is_suppressed).count();
@@ -2002,6 +1993,11 @@ impl Workspace {
         };
         let target = (drag.edge.cell as isize + cells).max(0) as usize;
         let (session, axis) = (drag.session.clone(), drag.edge.axis);
+        self.dispatch(Action::ResizePane { session, pane, axis, target }, cx);
+    }
+
+    /// Move the divider after `pane` along `axis` to cell `target`.
+    fn resize_pane(&mut self, session: String, pane: (u64, bool, String), axis: EdgeAxis, target: usize, cx: &mut Context<Self>) {
         // A fresh freeze for the resize, so a session list fetched during
         // the drag isn't taken for the result.
         self.freeze(cx);
@@ -2052,6 +2048,21 @@ impl Workspace {
         let x = ((position.x - g.origin.x) / g.cell_width).floor().max(0.0) as usize;
         let y = ((position.y - g.origin.y - region.offset_y) / g.line_height).floor().max(0.0) as usize;
         Some((x.clamp(r.x, r.x + r.cols.max(1) - 1), y.clamp(r.y, r.y + r.rows.max(1) - 1)))
+    }
+
+    /// The tiled terminal pane under a window position, unless it's
+    /// already focused.
+    fn unfocused_pane_at(&self, position: Point<Pixels>) -> Option<u64> {
+        let (col, row) = self.cell_at(position)?;
+        self.tiled_panes()
+            .into_iter()
+            .find(|p| {
+                !p.is_plugin
+                    && (p.pane_x..p.pane_x + p.pane_columns).contains(&col)
+                    && (p.pane_y..p.pane_y + p.pane_rows).contains(&row)
+            })
+            .filter(|p| !p.is_focused)
+            .map(|p| p.id)
     }
 
     /// The URL at a window position in the active terminal, if any.
@@ -2613,7 +2624,7 @@ impl Workspace {
         let Some(drag) = self.tab_drag.take() else { return };
         self.tab_shifts.retain(|(s, _), _| *s != drag.session);
         if drag.target != usize::MAX {
-            self.move_tab(&drag.session, drag.tab_id, drag.target, cx);
+            self.dispatch(Action::MoveTab { session: drag.session, tab_id: drag.tab_id, to: drag.target }, cx);
         }
         cx.notify();
     }
@@ -2629,10 +2640,7 @@ impl Workspace {
     }
 
     fn toggle_collapsed(&mut self, session: &str, cx: &mut Context<Self>) {
-        if self.collapsed.remove(session) {
-            box_action(Some(session), "ExpandSession");
-        } else {
-            box_action(Some(session), "CollapseSession");
+        if !self.collapsed.remove(session) {
             self.collapsed.insert(session.to_string());
         }
         cx.notify();
@@ -2705,46 +2713,11 @@ impl Workspace {
     fn open_context_menu(
         &mut self,
         position: Point<Pixels>,
-        items: Vec<(&'static str, MenuAction)>,
+        items: Vec<(&'static str, Action)>,
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
-        self.palette = None;
-        self.context_menu = Some(ContextMenu { position, items });
-        cx.notify();
-    }
-
-    fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
-        box_action(self.active.as_deref(), &format!("{action:?}"));
-        match action {
-            MenuAction::NewTab(session) => self.new_tab(&session, cx),
-            MenuAction::NewSession => self.new_session(cx),
-            MenuAction::RenameSession(session) => {
-                self.palette = Some(Palette::rename(RenameTarget::Session(session.clone()), session));
-            }
-            MenuAction::CloseSession(session) => self.request_close_session(&session, cx),
-            MenuAction::SaveRemoteHost(session) => self.save_remote_host(&session, cx),
-            MenuAction::RenameTab { session, tab_id } => {
-                let current = self
-                    .sessions
-                    .iter()
-                    .find(|s| s.name == session)
-                    .and_then(|s| s.tabs.iter().find(|t| t.id == tab_id))
-                    .map(|t| t.name.clone())
-                    .unwrap_or_default();
-                self.palette = Some(Palette::rename(RenameTarget::Tab { session, tab_id }, current));
-            }
-            MenuAction::CloseTab { session, tab_id } => self.request_close_tab(&session, tab_id, cx),
-            MenuAction::ToggleSuspended { session, tab_id } => self.toggle_suspended(&session, tab_id, cx),
-            MenuAction::RenamePane => {
-                let Some((session, tab)) = self.active_tab() else { return };
-                let Some(pane) = tab.focused_pane() else { return };
-                let target = RenameTarget::Pane { session: session.to_string(), pane_id: pane.qualified_id() };
-                self.palette = Some(Palette::rename(target, pane.title.clone()));
-            }
-            MenuAction::ClosePane => self.close_focused_pane(cx),
-        }
-        cx.notify();
+        self.dispatch(Action::OpenContextMenu(ContextMenu { position, items }), cx);
     }
 
     /// The attached client follows a renamed session, so move our state over
@@ -3010,127 +2983,6 @@ impl Workspace {
         .detach();
     }
 
-    fn run_command(&mut self, id: CommandId, cx: &mut Context<Self>) {
-        if self.find.is_some() && !matches!(id, CommandId::Find | CommandId::FindNext | CommandId::FindPrevious | CommandId::Paste) {
-            self.close_find(cx);
-        }
-        let active = self.active.clone();
-        box_action(active.as_deref(), &format!("{id:?}"));
-        match id {
-            CommandId::Find => self.open_find(cx),
-            CommandId::FindNext | CommandId::FindPrevious => {
-                if let Some(find) = &mut self.find {
-                    find.step(id == CommandId::FindNext);
-                } else {
-                    self.open_find(cx);
-                }
-            }
-            CommandId::NewTab => {
-                if let Some(session) = active {
-                    self.new_tab(&session, cx);
-                }
-            }
-            CommandId::NewSession => self.new_session(cx),
-            CommandId::NewRemoteSession => self.new_remote_session(cx),
-            CommandId::SaveRemoteHost => {
-                if let Some(session) = active {
-                    self.save_remote_host(&session, cx);
-                }
-            }
-            CommandId::CloseTab => self.close_focused_pane(cx),
-            CommandId::ToggleSuspended => {
-                if let Some((session, tab)) = self.active_tab() {
-                    let (session, tab_id) = (session.to_string(), tab.id);
-                    self.toggle_suspended(&session, tab_id, cx);
-                }
-            }
-            CommandId::CloseSession => {
-                if let Some(session) = active {
-                    self.request_close_session(&session, cx);
-                }
-            }
-            CommandId::Paste => {
-                let Some(item) = cx.read_from_clipboard() else { return };
-                if let Some(find) = &mut self.find {
-                    if let Some(text) = item.text()
-                        && find.paste(&text) == find::Outcome::Changed
-                    {
-                        find.search();
-                    }
-                    cx.notify();
-                    return;
-                }
-                let Some(term) = self.active_terminal() else { return };
-                if let Some(text) = item.text() {
-                    term.paste(&text);
-                } else if item.entries().iter().any(|e| matches!(e, ClipboardEntry::Image(_))) {
-                    // Like other terminals, signal an image paste with an empty
-                    // bracketed paste so programs such as opencode read the
-                    // image from the clipboard themselves.
-                    term.paste_empty();
-                }
-            }
-            CommandId::ClearScreen => {
-                // Clear the pane and its scrollback, then send Ctrl-L so the
-                // shell redraws its prompt at the top.
-                if let Some(session) = active {
-                    let actions = vec![vec!["clear".into()], vec!["write".into(), "12".into()]];
-                    self.run_actions(&session, actions, cx);
-                }
-            }
-            CommandId::ResetTerminal => {
-                if let Some(term) = self.active_terminal() {
-                    term.reset();
-                }
-            }
-            CommandId::SplitRight => self.split("right", cx),
-            CommandId::SplitLeft => self.split("left", cx),
-            CommandId::SplitDown => self.split("down", cx),
-            CommandId::ToggleZoom => self.toggle_zoom(None, cx),
-            CommandId::SplitUp => self.split("up", cx),
-            CommandId::FocusLeft => self.move_focus("left", cx),
-            CommandId::FocusRight => self.move_focus("right", cx),
-            CommandId::FocusUp => self.move_focus("up", cx),
-            CommandId::FocusDown => self.move_focus("down", cx),
-            CommandId::NextTab => self.cycle_tab(true, cx),
-            CommandId::PreviousTab => self.cycle_tab(false, cx),
-            CommandId::CommandPalette => self.toggle_palette(cx),
-            CommandId::ToggleActivity => {
-                self.activity_view = !self.activity_view;
-                cx.notify();
-            }
-            CommandId::ToggleDebugView => {
-                self.debug_view = !self.debug_view;
-                self.save_window_state(cx);
-                cx.notify();
-            }
-            CommandId::Settings => self.toggle_settings(cx),
-            CommandId::IncreaseFontSize => self.change_font_size(Some(1.0), cx),
-            CommandId::DecreaseFontSize => self.change_font_size(Some(-1.0), cx),
-            CommandId::ResetFontSize => self.change_font_size(None, cx),
-            CommandId::Restart => cx.restart(),
-            CommandId::CopyVersionInfo => about::copy_version_info(cx),
-            CommandId::RenameSession => {
-                if let Some(session) = active {
-                    self.run_menu_action(MenuAction::RenameSession(session), cx);
-                }
-            }
-            CommandId::RenameTab => {
-                if let Some((session, tab)) = self.active_tab() {
-                    let action = MenuAction::RenameTab { session: session.to_string(), tab_id: tab.id };
-                    self.run_menu_action(action, cx);
-                }
-            }
-            CommandId::RenamePane => self.run_menu_action(MenuAction::RenamePane, cx),
-            CommandId::ToggleSidebar => {
-                self.sidebar_slide = Some((Instant::now(), self.sidebar_openness()));
-                self.sidebar_visible = !self.sidebar_visible;
-                self.resizing_sidebar = false;
-                cx.notify();
-            }
-        }
-    }
-
     /// Save the window geometry and sidebar width once changes settle.
     fn save_window_state(&mut self, cx: &mut Context<Self>) {
         self.window_state_edits += 1;
@@ -3258,57 +3110,34 @@ impl Workspace {
             return;
         }
         if let palette::Outcome::DeleteHost(name) = outcome {
-            self.delete_host(&name, cx);
+            self.dispatch(Action::DeleteHost(name), cx);
             return;
         }
         self.palette = None;
-        match &outcome {
-            palette::Outcome::Close => box_action(self.active.as_deref(), "ClosePalette"),
-            palette::Outcome::Rename(target, _) => box_action(self.active.as_deref(), &format!("Rename {target:?}")),
-            palette::Outcome::JumpToTab(session, tab_id) => box_action(Some(session), &format!("JumpToTab {tab_id}")),
-            palette::Outcome::ConfirmClose(target) => box_action(self.active.as_deref(), &format!("ConfirmClose {target:?}")),
-            _ => {}
-        }
-        match outcome {
-            palette::Outcome::Handled | palette::Outcome::Close => {}
-            palette::Outcome::Run(id) => self.run_command(id, cx),
-            palette::Outcome::Rename(target, name) => self.rename(target, name, cx),
-            palette::Outcome::JumpToTab(session, tab_id) => self.select_tab(&session, tab_id, cx),
-            palette::Outcome::ConfirmClose(palette::CloseTarget::Session(session)) => self.close_session(&session, cx),
-            palette::Outcome::ConfirmClose(palette::CloseTarget::Tab { session, tab_id, .. }) => {
-                self.close_tab(&session, tab_id, cx)
+        let action = match outcome {
+            palette::Outcome::Handled | palette::Outcome::DeleteHost(_) => return,
+            palette::Outcome::OpenPicker(setting) => {
+                self.palette = Some(Palette::picker(setting, self.fonts.clone()));
+                return;
             }
-            palette::Outcome::ConfirmClose(palette::CloseTarget::Pane { session, tab_id, pane_id }) => {
-                // The confirmed pane may have become the tab's last one.
-                let last = self.find_tab(&session, tab_id).is_some_and(|t| {
-                    t.panes.iter().filter(|p| !p.is_plugin && !p.is_suppressed).count() <= 1
-                });
-                if last {
-                    self.close_tab(&session, tab_id, cx);
-                } else {
-                    self.close_pane_now(&session, Some(pane_id), cx);
-                }
+            palette::Outcome::Back(setting) => {
+                self.palette = Some(Palette::settings(Some(setting)));
+                return;
             }
-            palette::Outcome::NewSession(project) => self.start_session(project, cx),
-            palette::Outcome::NewRemoteSession(Some(address)) => {
-                box_action(None, &format!("StartRemoteSession {address}"));
-                self.start_remote_session(address, cx)
-            }
-            palette::Outcome::NewRemoteSession(None) => self.new_host(cx),
-            palette::Outcome::DeleteHost(_) => {}
-            palette::Outcome::OpenPicker(setting) => self.palette = Some(Palette::picker(setting, self.fonts.clone())),
-            palette::Outcome::Back(setting) => self.palette = Some(Palette::settings(Some(setting))),
-            palette::Outcome::Choose(choice) => {
-                if choice == palette::Choice::Toggle(palette::Setting::Notifications, true) {
-                    notify::request_permission();
-                }
-                if let Err(e) = choice.save() {
-                    eprintln!("couldn't save the setting: {e}");
-                    config::load();
-                }
-                self.previewing = None;
-            }
-        }
+            palette::Outcome::Close => Action::ClosePalette,
+            palette::Outcome::Run(id) => match self.command_action(id) {
+                Some(action) => action,
+                None => return,
+            },
+            palette::Outcome::Rename(target, name) => Action::Rename(target, name),
+            palette::Outcome::JumpToTab(session, tab_id) => Action::SelectTab { session, tab_id },
+            palette::Outcome::ConfirmClose(target) => Action::ConfirmClose(target),
+            palette::Outcome::NewSession(project) => Action::StartSession(project),
+            palette::Outcome::NewRemoteSession(Some(address)) => Action::StartRemoteSession(address),
+            palette::Outcome::NewRemoteSession(None) => Action::NewHost,
+            palette::Outcome::Choose(choice) => Action::ChooseSetting(choice),
+        };
+        self.dispatch(action, cx);
     }
 
     /// Open the find bar over the focused pane, or select its query if it's
@@ -3391,11 +3220,15 @@ impl Workspace {
             && let Some(link) = self.link_at(event.position)
         {
             cx.stop_propagation();
-            match link.target {
-                links::Target::Url(url) => open_url(url),
-                links::Target::Path { path, line } => self.open_in_editor(path, line, cx),
-            }
+            let action = match link.target {
+                links::Target::Url(url) => Action::OpenUrl(url),
+                links::Target::Path { path, line } => Action::OpenFile { path, line },
+            };
+            self.dispatch(action, cx);
             return;
+        }
+        if let Some(pane) = self.unfocused_pane_at(event.position) {
+            self.dispatch(Action::FocusPane(pane), cx);
         }
         self.mouse_button = Some(button);
         self.send_mouse(mouse::Event::Press(button), event.position, &event.modifiers);
@@ -3451,8 +3284,7 @@ impl Workspace {
         if self.context_menu.is_some() {
             cx.stop_propagation();
             if event.keystroke.key == "escape" {
-                self.context_menu = None;
-                cx.notify();
+                self.dispatch(Action::CloseContextMenu, cx);
             }
             return;
         }
@@ -3468,9 +3300,11 @@ impl Workspace {
             match find.on_key_down(&event.keystroke) {
                 find::Outcome::Handled => {}
                 find::Outcome::Changed => find.search(),
-                find::Outcome::Older => find.step(true),
-                find::Outcome::Newer => find.step(false),
-                find::Outcome::Close => self.close_find(cx),
+                find::Outcome::Older => self.dispatch(Action::FindNext, cx),
+                find::Outcome::Newer => self.dispatch(Action::FindPrevious, cx),
+                find::Outcome::ToggleCase => self.dispatch(Action::ToggleFindCase, cx),
+                find::Outcome::ToggleWord => self.dispatch(Action::ToggleFindWord, cx),
+                find::Outcome::Close => self.dispatch(Action::CloseFind, cx),
                 find::Outcome::Command(id) => self.run_command(id, cx),
             }
             cx.notify();
@@ -3483,8 +3317,8 @@ impl Workspace {
         }
         if let Some(n) = commands::tab_number(&event.keystroke) {
             cx.stop_propagation();
-            if let Some((session, tab_id)) = self.nav_order().get(n - 1).cloned() {
-                self.go_to(&session, tab_id, cx);
+            if let Some(action) = self.nav_order().get(n - 1).and_then(|(s, id)| self.go_to_action(s, *id)) {
+                self.dispatch(action, cx);
             }
             return;
         }
@@ -3656,7 +3490,7 @@ impl Workspace {
                         .child(nerd_badge(look.icon, look.badge))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.toggle_suspended(&name, tab_id, cx);
+                            this.dispatch(Action::ToggleSuspended { session: name.clone(), tab_id }, cx);
                         })),
                 )
             })
@@ -3802,14 +3636,14 @@ impl Workspace {
                         d.child(nerd_icon_button(format!("suspend-{}-{tab_id}", session.name), PAUSE_ICON, "Suspend", None).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.toggle_suspended(&name, tab_id, cx);
+                                this.dispatch(Action::ToggleSuspended { session: name.clone(), tab_id }, cx);
                             }),
                         ))
                     })
                     .child(icon_button(format!("close-{}-{tab_id}", session.name), "×", "Close Tab", None).on_click(
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.request_close_tab(&name, tab_id, cx);
+                            this.dispatch(Action::CloseTab { session: name.clone(), tab_id }, cx);
                         }),
                     ))
             })
@@ -3819,10 +3653,10 @@ impl Workspace {
                     let mut items = vec![];
                     if launcher {
                         let label = if suspended { "Run Command" } else { "Suspend Command" };
-                        items.push((label, MenuAction::ToggleSuspended { session: session.clone(), tab_id }));
+                        items.push((label, Action::ToggleSuspended { session: session.clone(), tab_id }));
                     }
-                    items.push(("Rename Tab", MenuAction::RenameTab { session: session.clone(), tab_id }));
-                    items.push(("Close Tab", MenuAction::CloseTab { session: session.clone(), tab_id }));
+                    items.push(("Rename Tab", Action::RenameTab { session: session.clone(), tab_id }));
+                    items.push(("Close Tab", Action::CloseTab { session: session.clone(), tab_id }));
                     this.open_context_menu(e.position, items, cx)
                 })
             })
@@ -3839,7 +3673,7 @@ impl Workspace {
                     }
                 }))
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.select_tab(&name, tab_id, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.dispatch(Action::SelectTab { session: name.clone(), tab_id }, cx)))
     }
     fn render_session_list(&self, cx: &mut Context<Self>) -> gpui::Div {
         let measured = self.tab_list_bounds.clone();
@@ -3915,7 +3749,7 @@ impl Workspace {
                                     nerd_icon_button(format!("new-tab-{name}"), ADD_ICON, "New Tab", None)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.new_tab(&new_tab_name, cx);
+                                            this.dispatch(Action::NewTab(new_tab_name.clone()), cx);
                                         })),
                                 )
                                 .child(
@@ -3927,7 +3761,7 @@ impl Workspace {
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.toggle_collapsed(&toggle_name, cx);
+                                        this.dispatch(Action::ToggleCollapsed(toggle_name.clone()), cx);
                                     })),
                                 ),
                         )
@@ -3936,17 +3770,17 @@ impl Workspace {
                         let name = session.name.clone();
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                             let mut items = vec![
-                                ("New Tab in Session", MenuAction::NewTab(name.clone())),
-                                ("Rename Session", MenuAction::RenameSession(name.clone())),
+                                ("New Tab in Session", Action::NewTab(name.clone())),
+                                ("Rename Session", Action::RenameSession(name.clone())),
                             ];
                             if zellij::is_remote(&name) {
-                                items.push(("Save Remote Host", MenuAction::SaveRemoteHost(name.clone())));
+                                items.push(("Save Remote Host", Action::SaveRemoteHost(name.clone())));
                             }
-                            items.push(("Close Session", MenuAction::CloseSession(name.clone())));
+                            items.push(("Close Session", Action::CloseSession(name.clone())));
                             this.open_context_menu(e.position, items, cx)
                         })
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| this.activate(&name, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.dispatch(Action::ActivateSession(name.clone()), cx))),
             );
             if collapsed {
                 continue;
@@ -4080,7 +3914,7 @@ impl Workspace {
                         }
                         cx.notify();
                     }))
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_debug_tab(tab, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.dispatch(Action::SelectDebugTab(tab), cx))),
             );
         }
         rows
@@ -4295,9 +4129,7 @@ impl Workspace {
             )
             .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
                 if event.click_count() == 2 {
-                    this.sidebar_width = SIDEBAR_WIDTH;
-                    this.save_window_state(cx);
-                    cx.notify();
+                    this.dispatch(Action::ResizeSidebar(SIDEBAR_WIDTH), cx);
                 }
             }));
 
@@ -4320,9 +4152,9 @@ impl Workspace {
                         cx.listener(|this, e: &MouseDownEvent, _, cx| {
                             let mut items = vec![];
                             if let Some(session) = this.active.clone() {
-                                items.push(("New Tab", MenuAction::NewTab(session)));
+                                items.push(("New Tab", Action::NewTab(session)));
                             }
-                            items.push(("New Session", MenuAction::NewSession));
+                            items.push(("New Session", Action::NewSession));
                             this.open_context_menu(e.position, items, cx)
                         }),
                     )
@@ -4338,11 +4170,11 @@ impl Workspace {
                     .py_2()
                     .child(
                         sidebar_header_button_above("sidebar-new-session", SELECT_MULTIPLE_ICON, "New Session", Some(CommandId::NewSession), false, 14.0)
-                            .on_click(cx.listener(|this, _, _, cx| this.new_session(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.dispatch(Action::NewSession, cx))),
                     )
                     .child(
                         sidebar_header_button_above("sidebar-new-remote", REMOTE_ICON, "New Remote Session", Some(CommandId::NewRemoteSession), false, 14.0)
-                            .on_click(cx.listener(|this, _, _, cx| this.new_remote_session(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.dispatch(Action::NewRemoteSession, cx))),
                     ),
             )
             .child(handle)
@@ -4798,7 +4630,7 @@ impl Workspace {
                     cx.listener(|this, e: &MouseDownEvent, _, cx| {
                         this.open_context_menu(
                             e.position,
-                            vec![("Rename Pane", MenuAction::RenamePane), ("Close Pane", MenuAction::ClosePane)],
+                            vec![("Rename Pane", Action::RenamePane(None)), ("Close Pane", Action::ClosePane(None))],
                             cx,
                         )
                     }),
@@ -4909,6 +4741,7 @@ impl Workspace {
             .map(|(pane, bounds)| {
                 let pane_id = pane.id;
                 let qualified = pane.qualified_id();
+                let menu_qualified = qualified.clone();
                 let at_window_top = pane.pane_y == 0;
                 let look = pane_presentation(pane);
                 let title_height = px(PANE_TITLE_HEIGHT);
@@ -4932,7 +4765,7 @@ impl Workspace {
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             window.focus(&this.focus);
-                            this.focus_pane(pane_id, cx);
+                            this.dispatch(Action::FocusPane(pane_id), cx);
                             this.dragging_title = at_window_top;
                         }),
                     )
@@ -4953,10 +4786,10 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            this.focus_pane(pane_id, cx);
+                            this.dispatch(Action::FocusPane(pane_id), cx);
                             this.open_context_menu(
                                 e.position,
-                                vec![("Rename Pane", MenuAction::RenamePane), ("Close Pane", MenuAction::ClosePane)],
+                                vec![("Rename Pane", Action::RenamePane(Some(pane_id))), ("Close Pane", Action::ClosePane(Some(menu_qualified.clone())))],
                                 cx,
                             )
                         }),
@@ -4994,7 +4827,7 @@ impl Workspace {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.split_pane(Some(pane_id), "right", cx);
+                                        this.dispatch(Action::SplitPane { pane: Some(pane_id), direction: "right" }, cx);
                                     })),
                             )
                             .child(
@@ -5004,7 +4837,7 @@ impl Workspace {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.split_pane(Some(pane_id), "down", cx);
+                                        this.dispatch(Action::SplitPane { pane: Some(pane_id), direction: "down" }, cx);
                                     })),
                             )
                             .when(can_zoom, |d| {
@@ -5016,7 +4849,7 @@ impl Workspace {
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.toggle_zoom(Some(pane_id), cx);
+                                            this.dispatch(Action::ToggleZoom(Some(pane_id)), cx);
                                         })),
                                 )
                             })
@@ -5027,7 +4860,7 @@ impl Workspace {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.close_pane(Some(qualified.clone()), cx);
+                                        this.dispatch(Action::ClosePane(Some(qualified.clone())), cx);
                                     })),
                             ),
                     );
@@ -5121,52 +4954,32 @@ impl Workspace {
             .child(input)
             .child(
                 toggle("find-case", CASE_SENSITIVE_ICON, "Match Case", "⌥⌘C", find.case_sensitive).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        if let Some(find) = &mut this.find {
-                            find.case_sensitive = !find.case_sensitive;
-                            find.search();
-                            cx.notify();
-                        }
-                    },
+                    |this, _, _, cx| this.dispatch(Action::ToggleFindCase, cx),
                 )),
             )
             .child(
                 toggle("find-word", WHOLE_WORD_ICON, "Match Whole Word", "⌥⌘W", find.whole_word).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        if let Some(find) = &mut this.find {
-                            find.whole_word = !find.whole_word;
-                            find.search();
-                            cx.notify();
-                        }
-                    },
+                    |this, _, _, cx| this.dispatch(Action::ToggleFindWord, cx),
                 )),
             )
             .child(
                 nerd_icon_button("find-older".into(), ARROW_UP_ICON, "Older Match", Some(CommandId::FindNext))
                     .flex_none()
                     .size(px(22.0))
-                    .on_click(cx.listener(|this, _, _, _| {
-                        if let Some(find) = &mut this.find {
-                            find.step(true);
-                        }
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.dispatch(Action::FindNext, cx))),
             )
             .child(
                 nerd_icon_button("find-newer".into(), ARROW_DOWN_ICON, "Newer Match", Some(CommandId::FindPrevious))
                     .flex_none()
                     .size(px(22.0))
-                    .on_click(cx.listener(|this, _, _, _| {
-                        if let Some(find) = &mut this.find {
-                            find.step(false);
-                        }
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.dispatch(Action::FindPrevious, cx))),
             )
             .child(
                 nerd_icon_button("find-close".into(), CLOSE_ICON, "Close", None)
                     .with_tooltip_shortcut("Close", Some("⎋".into()))
                     .flex_none()
                     .size(px(22.0))
-                    .on_click(cx.listener(|this, _, _, cx| this.close_find(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.dispatch(Action::CloseFind, cx))),
             );
         Some(bar.into_any_element())
     }
@@ -5194,10 +5007,7 @@ impl Workspace {
                     nerd_icon_button("palette-close".into(), CLOSE_ICON, "Close", Some(close_command))
                         .flex_none()
                         .size(px(20.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.palette = None;
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.dispatch(Action::ClosePalette, cx))),
                 )
                 .into_any_element();
         let panel = palette::render(
@@ -5238,10 +5048,7 @@ impl Workspace {
                 .when(!closing, |d| {
                     d.occlude().on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.palette = None;
-                            cx.notify();
-                        }),
+                        cx.listener(|this, _, _, cx| this.dispatch(Action::ClosePalette, cx)),
                     )
                 })
                 .flex()
@@ -5533,9 +5340,7 @@ impl Render for Workspace {
                 cx.listener(|this, _, _, cx| {
                     this.drop_pane_edge(cx);
                     if this.resizing_sidebar {
-                        this.resizing_sidebar = false;
-                        this.save_window_state(cx);
-                        cx.notify();
+                        this.dispatch(Action::ResizeSidebar(this.sidebar_width), cx);
                     }
                 }),
             )
@@ -5610,12 +5415,12 @@ impl Render for Workspace {
             .children(self.context_menu.as_ref().map(|menu| {
                 let this = cx.entity().downgrade();
                 context_menu::render(menu, move |action, _, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.context_menu = None;
-                        cx.notify();
-                        if let Some(action) = action {
-                            this.run_menu_action(action, cx);
+                    let _ = this.update(cx, |this, cx| match action {
+                        Some(action) => {
+                            this.context_menu = None;
+                            this.dispatch(action, cx);
                         }
+                        None => this.dispatch(Action::CloseContextMenu, cx),
                     });
                 })
             }))

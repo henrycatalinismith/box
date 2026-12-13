@@ -44,6 +44,8 @@ pub enum Outcome {
     Changed,
     Older,
     Newer,
+    ToggleCase,
+    ToggleWord,
     Close,
     /// A command other than the find bar's own, for the app to run.
     Command(CommandId),
@@ -89,14 +91,8 @@ impl Find {
                 q.pop();
                 self.set_query(q)
             }
-            "c" if m.alt && m.platform => {
-                self.case_sensitive = !self.case_sensitive;
-                Outcome::Changed
-            }
-            "w" if m.alt && m.platform => {
-                self.whole_word = !self.whole_word;
-                Outcome::Changed
-            }
+            "c" if m.alt && m.platform => Outcome::ToggleCase,
+            "w" if m.alt && m.platform => Outcome::ToggleWord,
             _ if m.platform || m.control => match commands::for_keystroke(ks) {
                 Some(CommandId::Find) => {
                     self.all_selected = !self.query.is_empty();
