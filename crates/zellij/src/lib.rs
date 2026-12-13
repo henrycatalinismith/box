@@ -627,6 +627,13 @@ pub fn list_sessions() -> Result<Vec<Session>> {
     list_sessions_where(|_| true).map(|l| l.sessions)
 }
 
+/// Like `list_sessions`, but reuses the last listing's names when no
+/// session has started, stopped or been renamed since (see
+/// `poll_sessions_where`). For refreshing after something that can't.
+pub fn refresh_sessions() -> Result<Vec<Session>> {
+    poll_sessions_where(|_| true).map(|l| l.sessions)
+}
+
 /// A session list and how long zellij took to list the sessions,
 /// without reading their tabs. `took` is None when the names were
 /// already known (see `poll_sessions_where`).

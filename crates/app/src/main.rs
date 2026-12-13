@@ -1238,7 +1238,7 @@ impl Workspace {
                         let args: Vec<&str> = args.iter().map(String::as_str).collect();
                         zellij::action(&session, &args)?;
                     }
-                    zellij::list_sessions()
+                    zellij::refresh_sessions()
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -1476,7 +1476,7 @@ impl Workspace {
                         if let Some(dir) = then_move {
                             zellij::action(&session, &["move-pane", dir])?;
                         }
-                        zellij::list_sessions()
+                        zellij::refresh_sessions()
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
@@ -2012,7 +2012,7 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move {
                     resize_edge(&session, pane, axis, target)?;
-                    zellij::list_sessions()
+                    zellij::refresh_sessions()
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -2193,7 +2193,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RESIZE_REFRESH_DELAY).await;
             let Ok(started) = this.read_with(cx, |this, _| this.edits) else { return };
-            let result = cx.background_executor().spawn(async { zellij::list_sessions() }).await;
+            let result = cx.background_executor().spawn(async { zellij::refresh_sessions() }).await;
             let _ = this.update(cx, |this, cx| {
                 this.refresh_pending = false;
                 this.layout_pending = false;
@@ -2412,7 +2412,7 @@ impl Workspace {
                 .spawn(async move {
                     let switched = zellij::go_to_tab(&session, tab_id);
                     let shown = session.clone();
-                    (switched, zellij::list_sessions_where(move |name| name == shown))
+                    (switched, zellij::poll_sessions_where(move |name| name == shown))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -3376,7 +3376,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CLICK_REFRESH_DELAY).await;
             let Ok(started) = this.read_with(cx, |this, _| this.edits) else { return };
-            let result = cx.background_executor().spawn(async { zellij::list_sessions() }).await;
+            let result = cx.background_executor().spawn(async { zellij::refresh_sessions() }).await;
             let _ = this.update(cx, |this, cx| this.apply_sessions(result, started, cx));
         })
         .detach();
