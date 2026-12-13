@@ -423,6 +423,9 @@ struct Workspace {
     tab_switches: usize,
     /// Sessions the app has started that zellij may not list yet.
     pending_sessions: HashSet<String>,
+    /// Whether a session listing has been applied yet, so a blank session
+    /// is only started when Box opens with none, not when the last closes.
+    listed: bool,
     /// Pending sessions on remote hosts still being started there, which
     /// can't be attached to yet.
     creating: HashSet<String>,
@@ -909,6 +912,7 @@ impl Workspace {
             font_offsets: HashMap::new(),
             tab_switches: 0,
             pending_sessions: HashSet::new(),
+            listed: false,
             creating: HashSet::new(),
             pending_projects: HashMap::new(),
             active: None,
@@ -1144,6 +1148,12 @@ impl Workspace {
                 {
                     let name = first.name.clone();
                     self.activate(&name, cx);
+                }
+                if !self.listed {
+                    self.listed = true;
+                    if self.sessions.is_empty() {
+                        self.start_session(None, cx);
+                    }
                 }
                 self.update_seen();
             }
