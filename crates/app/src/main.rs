@@ -1189,6 +1189,11 @@ impl Workspace {
         Some((name, session.tabs.iter().find(|t| t.active)?))
     }
 
+    fn move_focus(&mut self, direction: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.active.clone() else { return };
+        self.run_actions(&session, vec![vec!["move-focus".into(), direction.into()]], cx);
+    }
+
     /// Split the focused pane and focus the new one. Zellij can only split
     /// right or down, so left and up split and then move the new pane over.
     fn split(&mut self, direction: &str, cx: &mut Context<Self>) {
@@ -2689,6 +2694,10 @@ impl Workspace {
             CommandId::SplitLeft => self.split("left", cx),
             CommandId::SplitDown => self.split("down", cx),
             CommandId::SplitUp => self.split("up", cx),
+            CommandId::FocusLeft => self.move_focus("left", cx),
+            CommandId::FocusRight => self.move_focus("right", cx),
+            CommandId::FocusUp => self.move_focus("up", cx),
+            CommandId::FocusDown => self.move_focus("down", cx),
             CommandId::NextTab => self.cycle_tab(true, cx),
             CommandId::PreviousTab => self.cycle_tab(false, cx),
             CommandId::CommandPalette => self.toggle_palette(cx),

@@ -11,6 +11,10 @@
 | Split Pane Left | ⇧⌘← |
 | Split Pane Down | ⇧⌘↓ |
 | Split Pane Up | ⇧⌘↑ |
+| Focus Pane Left | ⌥⌘← |
+| Focus Pane Right | ⌥⌘→ |
+| Focus Pane Up | ⌥⌘↑ |
+| Focus Pane Down | ⌥⌘↓ |
 | Next Tab | ⌃⇥ or ⇧⌘] |
 | Previous Tab | ⌃⇧⇥ or ⇧⌘[ |
 | Hide or Show Sidebar | ⌘/ |

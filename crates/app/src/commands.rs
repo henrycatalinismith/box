@@ -17,6 +17,10 @@ pub enum CommandId {
     SplitLeft,
     SplitDown,
     SplitUp,
+    FocusLeft,
+    FocusRight,
+    FocusUp,
+    FocusDown,
     NextTab,
     PreviousTab,
     RenameSession,
@@ -36,22 +40,27 @@ pub struct Shortcut {
     pub cmd: bool,
     pub shift: bool,
     pub ctrl: bool,
+    pub alt: bool,
 }
 
 const fn cmd(key: &'static str) -> Shortcut {
-    Shortcut { key, cmd: true, shift: false, ctrl: false }
+    Shortcut { key, cmd: true, shift: false, ctrl: false, alt: false }
 }
 
 const fn cmd_shift(key: &'static str) -> Shortcut {
-    Shortcut { key, cmd: true, shift: true, ctrl: false }
+    Shortcut { key, cmd: true, shift: true, ctrl: false, alt: false }
+}
+
+const fn cmd_alt(key: &'static str) -> Shortcut {
+    Shortcut { key, cmd: true, shift: false, ctrl: false, alt: true }
 }
 
 const fn ctrl(key: &'static str) -> Shortcut {
-    Shortcut { key, cmd: false, shift: false, ctrl: true }
+    Shortcut { key, cmd: false, shift: false, ctrl: true, alt: false }
 }
 
 const fn ctrl_shift(key: &'static str) -> Shortcut {
-    Shortcut { key, cmd: false, shift: true, ctrl: true }
+    Shortcut { key, cmd: false, shift: true, ctrl: true, alt: false }
 }
 
 impl Shortcut {
@@ -67,7 +76,7 @@ impl Shortcut {
             && m.platform == self.cmd
             && shift == self.shift
             && m.control == self.ctrl
-            && !m.alt
+            && m.alt == self.alt
     }
 
     /// macOS-style label, e.g. "⌃⇧⇥" or "⌘⇧→".
@@ -75,6 +84,9 @@ impl Shortcut {
         let mut s = String::new();
         if self.ctrl {
             s.push('⌃');
+        }
+        if self.alt {
+            s.push('⌥');
         }
         if self.shift {
             s.push('⇧');
@@ -116,6 +128,10 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::SplitLeft, name: "Split Pane Left", shortcut: Some(cmd_shift("left")), alt: None },
     Command { id: CommandId::SplitDown, name: "Split Pane Down", shortcut: Some(cmd_shift("down")), alt: None },
     Command { id: CommandId::SplitUp, name: "Split Pane Up", shortcut: Some(cmd_shift("up")), alt: None },
+    Command { id: CommandId::FocusLeft, name: "Focus Pane Left", shortcut: Some(cmd_alt("left")), alt: None },
+    Command { id: CommandId::FocusRight, name: "Focus Pane Right", shortcut: Some(cmd_alt("right")), alt: None },
+    Command { id: CommandId::FocusUp, name: "Focus Pane Up", shortcut: Some(cmd_alt("up")), alt: None },
+    Command { id: CommandId::FocusDown, name: "Focus Pane Down", shortcut: Some(cmd_alt("down")), alt: None },
     Command { id: CommandId::NextTab, name: "Next Tab", shortcut: Some(ctrl("tab")), alt: Some(cmd_shift("]")) },
     Command { id: CommandId::PreviousTab, name: "Previous Tab", shortcut: Some(ctrl_shift("tab")), alt: Some(cmd_shift("[")) },
     Command { id: CommandId::RenameSession, name: "Rename Session", shortcut: None, alt: None },
@@ -282,11 +298,25 @@ mod tests {
     }
 
     #[test]
+    fn cmd_alt_arrows_move_focus() {
+        for (k, id) in [
+            ("cmd-alt-left", CommandId::FocusLeft),
+            ("cmd-alt-right", CommandId::FocusRight),
+            ("cmd-alt-up", CommandId::FocusUp),
+            ("cmd-alt-down", CommandId::FocusDown),
+            ("cmd-shift-left", CommandId::SplitLeft),
+        ] {
+            assert_eq!(for_keystroke(&Keystroke::parse(k).unwrap()), Some(id), "{k}");
+        }
+    }
+
+    #[test]
     fn labels() {
         assert_eq!(cmd("t").label(), "⌘T");
         assert_eq!(cmd_shift("right").label(), "⇧⌘→");
         assert_eq!(ctrl_shift("tab").label(), "⌃⇧⇥");
         assert_eq!(cmd("/").label(), "⌘/");
         assert_eq!(cmd(".").label(), "⌘.");
+        assert_eq!(cmd_alt("left").label(), "⌥⌘←");
     }
 }
