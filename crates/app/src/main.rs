@@ -285,6 +285,8 @@ const PALETTE_FADE_IN: Duration = Duration::from_millis(180);
 const PALETTE_FADE_OUT: Duration = Duration::from_millis(100);
 /// How long the ⌘N tab badges take to slide in or out.
 const BADGE_SLIDE: Duration = Duration::from_millis(150);
+/// How long ⌘ has to be held before the badges appear.
+const BADGE_DELAY: Duration = Duration::from_millis(512);
 
 
 /// How long tab rows take to slide aside during a drag.
@@ -467,6 +469,11 @@ struct Workspace {
     hovered_tab: Option<(String, u64)>,
     /// ⌘ alone is held, so tab rows show their ⌘1–⌘9 shortcuts.
     cmd_held: bool,
+    /// ⌘ alone is down right now; the badges wait BADGE_DELAY to follow.
+    cmd_down: bool,
+    /// Counts ⌘ presses and releases, so a release cancels a waiting
+    /// badge timer.
+    cmd_press: usize,
     /// When the badges last started sliding, and how far out they were.
     badge_slide: Option<(Instant, f32)>,
     /// The sidebar lists agent tabs by activity instead of by session.
@@ -860,6 +867,10 @@ impl Workspace {
 
         cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
+            if !this.window_active {
+                this.cmd_down = false;
+                this.cmd_press += 1;
+            }
             if !this.window_active && this.cmd_held {
                 this.set_cmd_held(false);
                 cx.notify();
@@ -922,6 +933,8 @@ impl Workspace {
             dragging_title: false,
             hovered_tab: None,
             cmd_held: false,
+            cmd_down: false,
+            cmd_press: 0,
             badge_slide: None,
             activity_view: false,
             palette: None,
@@ -5205,9 +5218,25 @@ impl Render for Workspace {
                 this.update_hovered_link(window.mouse_position(), &e.modifiers, cx);
                 let m = &e.modifiers;
                 let held = m.platform && !m.shift && !m.alt && !m.control;
-                if held != this.cmd_held {
-                    this.set_cmd_held(held);
-                    cx.notify();
+                if held != this.cmd_down {
+                    this.cmd_down = held;
+                    this.cmd_press += 1;
+                    if held {
+                        let press = this.cmd_press;
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(BADGE_DELAY).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.cmd_press == press && this.cmd_down {
+                                    this.set_cmd_held(true);
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    } else if this.cmd_held {
+                        this.set_cmd_held(false);
+                        cx.notify();
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.run_command(CommandId::Paste, cx)))
