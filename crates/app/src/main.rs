@@ -973,7 +973,7 @@ impl Workspace {
             cmd_press: 0,
             badge_slide: None,
             activity_view: false,
-            debug_view: false,
+            debug_view: window_state::load().is_some_and(|s| s.debug_view),
             palette: None,
             palette_fade: None,
             palette_was_open: false,
@@ -3098,6 +3098,7 @@ impl Workspace {
             }
             CommandId::ToggleDebugView => {
                 self.debug_view = !self.debug_view;
+                self.save_window_state(cx);
                 cx.notify();
             }
             CommandId::Settings => self.toggle_settings(cx),
@@ -3137,6 +3138,7 @@ impl Workspace {
                 (this.window_state_edits == edit).then_some(window_state::WindowState {
                     bounds: this.window_bounds,
                     sidebar_width: Some(this.sidebar_width),
+                    debug_view: this.debug_view,
                 })
             }) else {
                 return;

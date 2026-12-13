@@ -1,5 +1,5 @@
-//! Window geometry and sidebar width, remembered across restarts in
-//! ~/Library/Application Support/Box/window.kdl.
+//! Window geometry, sidebar width and the debug view, remembered across
+//! restarts in ~/Library/Application Support/Box/window.kdl.
 //!
 //! ```kdl
 //! x 120
@@ -8,6 +8,7 @@
 //! height 900
 //! state "windowed"
 //! sidebar-width 240
+//! debug-view #true
 //! ```
 
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use kdl::{KdlDocument, KdlValue};
 pub struct WindowState {
     pub bounds: WindowBounds,
     pub sidebar_width: Option<f32>,
+    pub debug_view: bool,
 }
 
 fn path() -> Option<PathBuf> {
@@ -61,6 +63,9 @@ fn serialize(state: WindowState) -> String {
     if let Some(w) = state.sidebar_width {
         out.push_str(&format!("sidebar-width {}\n", w.round()));
     }
+    if state.debug_view {
+        out.push_str("debug-view #true\n");
+    }
     out
 }
 
@@ -82,7 +87,8 @@ fn parse(text: &str) -> Option<WindowState> {
         Some("fullscreen") => WindowBounds::Fullscreen(b),
         _ => WindowBounds::Windowed(b),
     };
-    Some(WindowState { bounds, sidebar_width: get("sidebar-width") })
+    let debug_view = doc.get_arg("debug-view").and_then(|v| v.as_bool()).unwrap_or(false);
+    Some(WindowState { bounds, sidebar_width: get("sidebar-width"), debug_view })
 }
 
 /// Whether enough of `b` is on one of `displays` to grab the title bar.
@@ -101,10 +107,10 @@ mod tests {
     fn round_trips() {
         let b = Bounds::new(point(px(120.0), px(80.0)), size(px(1400.0), px(900.0)));
         for bounds in [WindowBounds::Windowed(b), WindowBounds::Maximized(b), WindowBounds::Fullscreen(b)] {
-            let state = WindowState { bounds, sidebar_width: Some(300.0) };
+            let state = WindowState { bounds, sidebar_width: Some(300.0), debug_view: true };
             assert_eq!(parse(&serialize(state)), Some(state));
         }
-        let state = WindowState { bounds: WindowBounds::Windowed(b), sidebar_width: None };
+        let state = WindowState { bounds: WindowBounds::Windowed(b), sidebar_width: None, debug_view: false };
         assert_eq!(parse(&serialize(state)), Some(state));
     }
 
