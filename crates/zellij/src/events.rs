@@ -38,6 +38,10 @@ static SUBSCRIPTIONS: Mutex<Option<HashMap<String, Subscription>>> = Mutex::new(
 /// Others, started before it was there, would have `zellij pipe` launch
 /// it as a floating pane instead, which gets no events, so they're polled.
 static LOADED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Sessions last polled with no client attached. zellij runs a plugin
+/// once per client, so with none there's no plugin to answer the pipe,
+/// and a pipe opened then stays silent even after a client attaches.
+static DETACHED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 struct Subscription {
     child: Arc<Mutex<Option<Child>>>,
@@ -126,8 +130,16 @@ fn grant(cache: &Path, plugin: &Path) -> Result<()> {
 }
 
 /// Note whether a session polled as `tabs` runs the plugin in the
-/// background, which is what lets it push.
-pub(crate) fn note_polled(session: &str, tabs: &[Tab]) {
+/// background, which is what lets it push, and whether it has a client
+/// for the plugin to run for.
+pub(crate) fn note_polled(session: &str, tabs: &[Tab], attached: bool) {
+    let mut detached = DETACHED.lock().unwrap_or_else(|e| e.into_inner());
+    let detached = detached.get_or_insert_with(HashSet::new);
+    if attached {
+        detached.remove(session);
+    } else {
+        detached.insert(session.to_string());
+    }
     let loaded = tabs.iter().flat_map(|t| &t.panes).any(|p| {
         p.is_plugin && !p.is_floating && p.plugin_url.as_deref().is_some_and(|u| u.ends_with("box-events.wasm"))
     });
@@ -152,6 +164,9 @@ pub(crate) fn tabs(session: &str) -> Option<Vec<Tab>> {
         None => format!("file:{}", plugin.to_string_lossy()),
     };
     if !LOADED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(session)) {
+        return None;
+    }
+    if DETACHED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(session)) {
         return None;
     }
     let mut subs = SUBSCRIPTIONS.lock().unwrap_or_else(|e| e.into_inner());

@@ -754,7 +754,7 @@ fn read_sessions(names: Vec<String>, took: Option<Duration>, read: impl Fn(&str)
             .iter()
             .map(|name| match events::tabs(name) {
                 Some(tabs) => Some(Ok(tabs)),
-                None => read(name).then(|| Err(scope.spawn(move || list_tabs(name)))),
+                None => read(name).then(|| Err(scope.spawn(move || list_tabs_and_clients(name)))),
             })
             .collect();
         names
@@ -763,10 +763,11 @@ fn read_sessions(names: Vec<String>, took: Option<Duration>, read: impl Fn(&str)
             .map(|(name, handle)| match handle {
                 Some(Ok(tabs)) => Session { name: name.clone(), stale: false, skipped: false, tabs },
                 Some(Err(handle)) => {
-                    let tabs = handle.join().ok().and_then(Result::ok);
-                    if let Some(tabs) = &tabs {
-                        events::note_polled(name, tabs);
+                    let polled = handle.join().ok().and_then(Result::ok);
+                    if let Some((tabs, attached)) = &polled {
+                        events::note_polled(name, tabs, *attached);
                     }
+                    let tabs = polled.map(|(tabs, _)| tabs);
                     Session { name: name.clone(), stale: tabs.is_none(), skipped: false, tabs: tabs.unwrap_or_default() }
                 }
                 None => Session { name: name.clone(), tabs: vec![], stale: false, skipped: true },
@@ -830,6 +831,11 @@ pub fn rename_session(session: &str, name: &str) -> Result<()> {
 }
 
 pub fn list_tabs(session: &str) -> Result<Vec<Tab>> {
+    list_tabs_and_clients(session).map(|(tabs, _)| tabs)
+}
+
+/// The session's tabs, and whether any client is attached to it.
+fn list_tabs_and_clients(session: &str) -> Result<(Vec<Tab>, bool)> {
     let (tabs, panes, focused) = std::thread::scope(|scope| {
         let panes = scope.spawn(|| list_panes(session));
         let focused = scope.spawn(|| client_panes(session));
@@ -842,7 +848,9 @@ pub fn list_tabs(session: &str) -> Result<Vec<Tab>> {
         let focused = focused.join().unwrap_or_else(|_| bail!("listing clients panicked"));
         (tabs, panes, focused)
     });
-    Ok(assemble(serde_json::from_str(&tabs?)?, panes?, &focused?))
+    let focused = focused?;
+    let attached = !focused.is_empty();
+    Ok((assemble(serde_json::from_str(&tabs?)?, panes?, &focused), attached))
 }
 
 /// Put each pane in its tab, with focus taken from the panes the
