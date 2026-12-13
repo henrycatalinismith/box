@@ -4,6 +4,7 @@ mod commands;
 mod config;
 mod context_menu;
 mod dock;
+mod notify;
 mod env;
 mod fonts;
 mod find;
@@ -489,6 +490,9 @@ struct Workspace {
     /// Tabs whose current Done/Blocked state the user has looked at.
     /// Cleared when the tab goes back to working.
     seen: HashSet<(String, u64)>,
+    /// The Done/Blocked state each tab was last in, so a notification is
+    /// only sent when it changes.
+    notified: HashMap<(String, u64), zellij::Activity>,
     /// Whether the dock icon currently shows the unseen-activity dot.
     dock_badge: bool,
     /// Agent tabs that worked and haven't been looked at since, so going
@@ -828,6 +832,26 @@ impl Workspace {
         })
         .detach();
 
+        // Jump to the tab of a clicked notification.
+        let mut clicks = notify::init();
+        if config::get().notifications {
+            notify::request_permission();
+        }
+        cx.spawn(async move |this, cx| {
+            while let Some((session, tab_id)) = clicks.next().await {
+                let Ok(()) = this.update(cx, |this, cx| {
+                    let exists = this.sessions.iter().any(|s| s.name == session && s.tabs.iter().any(|t| t.id == tab_id));
+                    cx.activate(true);
+                    if exists {
+                        this.select_tab(&session, tab_id, cx);
+                    }
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
+
         cx.observe_window_bounds(window, |this, window, cx| {
             this.window_bounds = window.window_bounds();
             this.save_window_state(cx);
@@ -909,6 +933,7 @@ impl Workspace {
             previewing: None,
             context_menu: None,
             seen: HashSet::new(),
+            notified: HashMap::new(),
             dock_badge: false,
             worked: HashSet::new(),
             worked_titles: HashMap::new(),
@@ -1211,19 +1236,71 @@ impl Workspace {
             .flat_map(|s| s.tabs.iter().filter(|t| finished(self, &s.name, t)).map(|t| (s.name.clone(), t.id)))
             .collect();
         self.seen.retain(|key| seen.contains(key));
+        self.notified.retain(|key, _| seen.contains(key));
         if let Some((session, tab)) = self.active_tab()
             && finished(self, session, tab)
         {
             let key = (session.to_string(), tab.id);
             self.worked.remove(&key);
-            self.seen.insert(key);
+            if self.seen.insert(key.clone()) {
+                notify::remove(&key.0, key.1);
+            }
         }
+        self.send_notifications();
         let unseen = self.sessions.iter().any(|s| {
             s.tabs.iter().any(|t| finished(self, &s.name, t) && !self.seen.contains(&(s.name.clone(), t.id)))
         });
         if unseen != self.dock_badge {
             self.dock_badge = unseen;
             dock::set_badge(unseen);
+        }
+    }
+
+    /// Post a notification for each tab that has just become Done or
+    /// Blocked while Box is in the background.
+    fn send_notifications(&mut self) {
+        let enabled = config::get().notifications;
+        let mut posts = vec![];
+        for s in &self.sessions {
+            for t in &s.tabs {
+                let Some(activity @ (zellij::Activity::Done | zellij::Activity::Blocked)) = self.tab_activity(&s.name, t) else {
+                    continue;
+                };
+                let key = (s.name.clone(), t.id);
+                let previous = self.notified.get(&key).copied();
+                if previous != Some(activity) {
+                    zellij::debug::event(
+                        "notify",
+                        Some(&s.name),
+                        format!(
+                            "tab {} {activity:?} seen={} window_active={} enabled={enabled}",
+                            t.id,
+                            self.seen.contains(&key),
+                            self.window_active
+                        ),
+                    );
+                }
+                if notify::should_notify(previous, activity, self.seen.contains(&key), self.window_active, enabled) {
+                    let body = match (activity, t.alert()) {
+                        (zellij::Activity::Done, _) => "Done",
+                        (_, Some(zellij::Alert::Failed)) => "Failed",
+                        (_, Some(zellij::Alert::Permission)) => "Needs permission",
+                        (_, Some(zellij::Alert::Auth)) => "Needs you to sign in",
+                        (_, Some(zellij::Alert::Question)) => "Has a question",
+                        _ => "Needs you",
+                    };
+                    let agent = self.worked_titles.get(&key).and_then(|titles| titles.first()).cloned();
+                    let body = match agent {
+                        Some(agent) => format!("{body}: {agent}"),
+                        None => body.to_string(),
+                    };
+                    posts.push((s.name.clone(), t.id, format!("{} › {}", s.name, t.name), body));
+                }
+                self.notified.insert(key, activity);
+            }
+        }
+        for (session, tab_id, title, body) in posts {
+            notify::post(&session, tab_id, &title, &body);
         }
     }
 
@@ -3102,6 +3179,9 @@ impl Workspace {
             palette::Outcome::OpenPicker(setting) => self.palette = Some(Palette::picker(setting, self.fonts.clone())),
             palette::Outcome::Back(setting) => self.palette = Some(Palette::settings(Some(setting))),
             palette::Outcome::Choose(choice) => {
+                if choice == palette::Choice::Toggle(true) {
+                    notify::request_permission();
+                }
                 if let Err(e) = choice.save() {
                     eprintln!("couldn't save the setting: {e}");
                     config::load();

@@ -6,6 +6,7 @@
 //! font-size 13
 //! light-theme "lightstar"
 //! dark-theme "darkstar"
+//! notifications #false
 //! ```
 //!
 //! Which of the two themes is used follows the system's light or dark
@@ -30,6 +31,9 @@ pub struct Config {
     /// The theme in use: whichever of the two matches the system
     /// appearance, or a theme being previewed.
     pub theme: &'static Theme,
+    /// Whether to show a macOS notification when an agent finishes or
+    /// needs the user while Box is in the background.
+    pub notifications: bool,
 }
 
 /// The system appearance, which picks between the light and dark themes.
@@ -79,7 +83,7 @@ impl Default for Config {
     fn default() -> Self {
         let (light_theme, dark_theme) = (&theme::LIGHTSTAR, &theme::DARKSTAR);
         let theme = if mode() == Mode::Dark { dark_theme } else { light_theme };
-        Self { font_family: "Menlo".into(), font_size: 13.0, light_theme, dark_theme, theme }
+        Self { font_family: "Menlo".into(), font_size: 13.0, light_theme, dark_theme, theme, notifications: false }
     }
 }
 
@@ -235,6 +239,9 @@ fn parse(text: &str) -> Result<Config, String> {
     if let Some(t) = theme_arg("dark-theme")? {
         config.dark_theme = t;
     }
+    if let Some(v) = doc.get_arg("notifications") {
+        config.notifications = v.as_bool().ok_or("notifications should be #true or #false")?;
+    }
     config.theme = config.theme_for(mode());
     Ok(config)
 }
@@ -265,6 +272,13 @@ mod tests {
         let config = parse("dark-theme \"dracula\"").unwrap();
         assert_eq!((config.light_theme.name, config.dark_theme.name), ("lightstar", "dracula"));
         assert!(parse("dark-theme \"nope\"").is_err());
+    }
+
+    #[test]
+    fn notifications_default_to_off() {
+        assert!(!parse("").unwrap().notifications);
+        assert!(parse("notifications #true").unwrap().notifications);
+        assert!(parse("notifications 1").is_err());
     }
 
     #[test]
