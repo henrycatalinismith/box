@@ -3995,6 +3995,39 @@ impl Workspace {
                     )
                     .child(nerd_badge(tab.icon(), tab.badge()))
                     .child(tab.name())
+                    .child({
+                        let summary = match tab {
+                            debug_view::DebugTab::Logs => {
+                                let (calls, events, problems) = zellij::debug::log_counts();
+                                vec![
+                                    (calls.to_string(), theme.tab_text_bright),
+                                    (events.to_string(), theme.terminal.ansi[12]),
+                                    (problems.to_string(), theme.error),
+                                ]
+                                .into_iter()
+                                .filter(|(n, _)| n != "0")
+                                .collect()
+                            }
+                            debug_view::DebugTab::Latency => match zellij::debug::recent_avg_ms() {
+                                Some(ms) => {
+                                    let color = if ms >= 1_000 { theme.terminal.ansi[11] } else { theme.tab_text_bright };
+                                    vec![(format!("{ms}ms"), color)]
+                                }
+                                None => vec![],
+                            },
+                        };
+                        let out = if shortcut.is_some() { badge_out } else { 0.0 };
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right(px(TAB_PADDING_X + SHORTCUT_BADGE_ROOM * out))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(11.0))
+                            .children(summary.into_iter().map(|(text, color)| div().text_color(rgb(color)).child(text)))
+                    })
                     .when_some(shortcut, |d, n| {
                         d.child(
                             div()

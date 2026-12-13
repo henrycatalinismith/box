@@ -526,6 +526,40 @@ pub fn log(keep: impl Fn(&Entry) -> bool, limit: usize) -> Vec<(u64, Entry)> {
     out
 }
 
+/// The average time zellij calls took over the last minute, in ms.
+pub fn recent_avg_ms() -> Option<u64> {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+        .saturating_sub(60_000);
+    let st = state();
+    let (mut total, mut count) = (0u64, 0u64);
+    for entry in &st.log {
+        if let Entry::Call(c) = entry
+            && c.at >= since
+        {
+            total += c.took_ms;
+            count += 1;
+        }
+    }
+    (count > 0).then(|| total / count)
+}
+
+/// How many calls, events and problems the log holds.
+pub fn log_counts() -> (usize, usize, usize) {
+    let st = state();
+    let (mut calls, mut events, mut problems) = (0, 0, 0);
+    for entry in &st.log {
+        match entry {
+            Entry::Call(_) => calls += 1,
+            Entry::Event(e) if e.kind == "problem" => problems += 1,
+            Entry::Event(_) => events += 1,
+        }
+    }
+    (calls, events, problems)
+}
+
 /// Every session named in the log, and `None` if some lines have none.
 pub fn log_sessions() -> Vec<Option<String>> {
     let st = state();
