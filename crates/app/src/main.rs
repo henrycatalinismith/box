@@ -34,7 +34,24 @@ use palette::{Palette, RenameTarget};
 use terminal::{Command, Terminal, UiEvent};
 use zellij::Session;
 
-actions!(app, [About, Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, Paste, OpenCommandPalette, OpenSettings]);
+actions!(
+    app,
+    [
+        About,
+        Quit,
+        Hide,
+        HideOthers,
+        ShowAll,
+        Minimize,
+        Zoom,
+        Paste,
+        OpenCommandPalette,
+        OpenSettings,
+        IncreaseFontSize,
+        DecreaseFontSize,
+        ResetFontSize
+    ]
+);
 
 /// Nerd Font icons (MIT licensed, see assets/fonts), used as a fallback
 /// for the terminal font.
@@ -390,6 +407,9 @@ struct Workspace {
     /// zellij stops listing them, since a list pushed between the close
     /// request and the close itself would bring them back for a moment.
     closing: HashMap<(String, u64), Instant>,
+    /// How far each tab's font size is moved from the configured one by
+    /// ⌘+ and ⌘−. Not saved, so every tab starts at 0 on launch.
+    font_offsets: HashMap<(String, u64), f32>,
     /// Tab switches sent to zellij that haven't finished. Session lists
     /// are ignored meanwhile, as they may still show the old tab.
     tab_switches: usize,
@@ -835,6 +855,7 @@ impl Workspace {
             sessions: vec![],
             edits: 0,
             closing: HashMap::new(),
+            font_offsets: HashMap::new(),
             tab_switches: 0,
             pending_sessions: HashSet::new(),
             creating: HashSet::new(),
@@ -1193,6 +1214,40 @@ impl Workspace {
         Some((name, session.tabs.iter().find(|t| t.active)?))
     }
 
+    /// The active tab's font size, after its offset.
+    fn font_size(&self) -> f32 {
+        let base = crate::config::get().font_size;
+        let offset = self
+            .active_tab()
+            .and_then(|(s, t)| self.font_offsets.get(&(s.to_string(), t.id)))
+            .copied()
+            .unwrap_or(0.0);
+        crate::config::offset_size(base, offset)
+    }
+
+    /// Move the active tab's font size by `delta`, or back to the
+    /// configured size with `None`.
+    fn change_font_size(&mut self, delta: Option<f32>, cx: &mut Context<Self>) {
+        let Some(key) = self.active_tab().map(|(s, t)| (s.to_string(), t.id)) else { return };
+        match delta {
+            Some(delta) => {
+                let base = crate::config::get().font_size;
+                let offset = self.font_offsets.get(&key).copied().unwrap_or(0.0);
+                let offset = crate::config::step_offset(base, offset, delta);
+                if offset == 0.0 {
+                    self.font_offsets.remove(&key);
+                } else {
+                    self.font_offsets.insert(key, offset);
+                }
+            }
+            None => {
+                self.font_offsets.remove(&key);
+            }
+        }
+        cx.notify();
+        self.terminal_pane.update(cx, |_, cx| cx.notify());
+    }
+
     fn move_focus(&mut self, direction: &str, cx: &mut Context<Self>) {
         let Some(session) = self.active.clone() else { return };
         self.run_actions(&session, vec![vec!["move-focus".into(), direction.into()]], cx);
@@ -1471,7 +1526,7 @@ impl Workspace {
     /// created or closed.
     fn update_pane_boxes(&mut self, window: &mut Window) {
         let Some(tab) = self.active_tab().map(|(s, t)| (s.to_string(), t.id)) else { return };
-        let (cw, lh) = terminal_view::cell_size(window);
+        let (cw, lh) = terminal_view::cell_size(window, self.font_size());
         let targets = self.pane_box_targets(cw, lh);
         // Once a dropped divider's resize has landed, slide from where the
         // boxes were dropped rather than jumping back first.
@@ -3568,7 +3623,7 @@ impl Workspace {
                     d.px_1()
                         .pb_1()
                         // Half a terminal line of space below the pane title.
-                        .pt(px((crate::config::get().font_size * terminal_view::LINE_HEIGHT / 2.0).round()))
+                        .pt(px((self.font_size() * terminal_view::LINE_HEIGHT / 2.0).round()))
                 })
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_terminal_mouse_down))
                 .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_terminal_mouse_down))
@@ -3595,6 +3650,7 @@ impl Workspace {
                     self.frozen.as_ref().map(|f| f.snapshot.clone()),
                     self.overlay_dim(),
                     self.hovered_link.as_ref().map(|l| l.spans.clone()),
+                    self.font_size(),
                 ))
                 .child({
                     let (focus, entity) = (self.focus.clone(), cx.entity());
@@ -4631,7 +4687,7 @@ impl Workspace {
                 .border_b_1()
                 .border_color(rgb(crate::config::theme().tab_text_bright))
                 .font_family(crate::config::get().font_family)
-                .text_size(px(crate::config::get().font_size))
+                .text_size(px(self.font_size()))
                 .text_color(rgb(crate::config::theme().tab_text_bright))
                 .child(text.clone()),
         )
@@ -4815,6 +4871,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.run_command(CommandId::Paste, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.toggle_settings(cx)))
+            .on_action(cx.listener(|this, _: &IncreaseFontSize, _, cx| this.change_font_size(Some(1.0), cx)))
+            .on_action(cx.listener(|this, _: &DecreaseFontSize, _, cx| this.change_font_size(Some(-1.0), cx)))
+            .on_action(cx.listener(|this, _: &ResetFontSize, _, cx| this.change_font_size(None, cx)))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
                 this.run_command(CommandId::CommandPalette, cx)
             }))
@@ -4950,6 +5009,11 @@ fn install_menus(cx: &mut App) {
         KeyBinding::new("cmd-v", Paste, None),
         KeyBinding::new("cmd-shift-p", OpenCommandPalette, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-=", IncreaseFontSize, None),
+        KeyBinding::new("cmd-+", IncreaseFontSize, None),
+        KeyBinding::new("cmd-shift-=", IncreaseFontSize, None),
+        KeyBinding::new("cmd--", DecreaseFontSize, None),
+        KeyBinding::new("cmd-0", ResetFontSize, None),
     ]);
     cx.set_menus(vec![
         Menu {
@@ -4971,7 +5035,13 @@ fn install_menus(cx: &mut App) {
         Menu { name: "Edit".into(), items: vec![MenuItem::action("Paste", Paste)] },
         Menu {
             name: "View".into(),
-            items: vec![MenuItem::action("Command Palette", OpenCommandPalette)],
+            items: vec![
+                MenuItem::action("Command Palette", OpenCommandPalette),
+                MenuItem::separator(),
+                MenuItem::action("Bigger", IncreaseFontSize),
+                MenuItem::action("Smaller", DecreaseFontSize),
+                MenuItem::action("Actual Size", ResetFontSize),
+            ],
         },
         Menu {
             name: "Window".into(),

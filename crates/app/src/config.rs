@@ -197,6 +197,17 @@ fn edit(text: &str, key: &str, value: KdlValue) -> Result<String, String> {
     Ok(out)
 }
 
+/// The font size `base` shifted by `offset`, kept in range.
+pub fn offset_size(base: f32, offset: f32) -> f32 {
+    (base + offset).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+}
+
+/// `offset` moved by `delta`, stopping where the size it gives stops
+/// changing so stepping back from a limit takes effect straight away.
+pub fn step_offset(base: f32, offset: f32, delta: f32) -> f32 {
+    offset_size(base, offset_size(base, offset) - base + delta) - base
+}
+
 fn parse(text: &str) -> Result<Config, String> {
     let doc: KdlDocument = text.parse().map_err(|e: kdl::KdlError| e.to_string())?;
     let mut config = Config::default();
@@ -264,5 +275,18 @@ mod tests {
         assert_eq!(parse("font-size 14.5").unwrap().font_size, 14.5);
         assert!(parse("font-size #nan").is_err());
         assert!(parse("font-size #inf").is_err());
+    }
+
+    #[test]
+    fn font_size_offset_stops_at_the_limits() {
+        assert_eq!(step_offset(13.0, 0.0, 1.0), 1.0);
+        assert_eq!(step_offset(13.0, -2.0, 1.0), -1.0);
+        let top = MAX_FONT_SIZE - 13.0;
+        assert_eq!(step_offset(13.0, top, 1.0), top);
+        assert_eq!(step_offset(13.0, top, -1.0), top - 1.0);
+        assert_eq!(offset_size(13.0, -1000.0), MIN_FONT_SIZE);
+        // An offset past the limit, left by the base size changing, steps
+        // back from the limit rather than from the offset.
+        assert_eq!(step_offset(13.0, -1000.0, 1.0), MIN_FONT_SIZE + 1.0 - 13.0);
     }
 }

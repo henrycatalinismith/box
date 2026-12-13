@@ -31,10 +31,9 @@ fn color(c: Rgb8) -> Hsla {
     Rgba { r: c.r as f32 / 255.0, g: c.g as f32 / 255.0, b: c.b as f32 / 255.0, a: 1.0 }.into()
 }
 
-pub fn cell_size(window: &Window) -> (Pixels, Pixels) {
+pub fn cell_size(window: &Window, size: f32) -> (Pixels, Pixels) {
     let text = window.text_system();
     let font_id = text.resolve_font(&terminal_font());
-    let size = crate::config::get().font_size;
     let width = text
         .advance(font_id, px(size), 'm')
         .map(|s| s.width)
@@ -51,7 +50,7 @@ struct Fonts {
 }
 
 impl Fonts {
-    fn current() -> Self {
+    fn new(size: f32) -> Self {
         let base = terminal_font();
         let variant = |bold: bool, italic: bool| {
             let mut f = base.clone();
@@ -65,7 +64,7 @@ impl Fonts {
         };
         Self {
             variants: [variant(false, false), variant(false, true), variant(true, false), variant(true, true)],
-            size: px(crate::config::get().font_size),
+            size: px(size),
         }
     }
 
@@ -400,10 +399,11 @@ pub fn terminal_element(
     frozen: Option<Arc<Snapshot>>,
     dim: f32,
     link: Option<Vec<(usize, std::ops::Range<usize>)>>,
+    font_size: f32,
 ) -> impl IntoElement {
     canvas(
         move |bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
-            let (cw, lh) = cell_size(window);
+            let (cw, lh) = cell_size(window, font_size);
             let cols = (bounds.size.width / cw).floor() as usize;
             let rows = ((bounds.size.height - reserved_y).max(px(0.0)) / lh).floor() as usize;
             let scale = window.scale_factor();
@@ -416,7 +416,7 @@ pub fn terminal_element(
                 cols: cols.max(2),
                 rows: rows.max(2),
             }));
-            (frozen.clone().unwrap_or_else(|| Arc::new(term.snapshot())), cw, lh, Fonts::current())
+            (frozen.clone().unwrap_or_else(|| Arc::new(term.snapshot())), cw, lh, Fonts::new(font_size))
         },
         move |bounds, (snap, cw, lh, fonts): (Arc<Snapshot>, Pixels, Pixels, Fonts), window, cx| {
             let origin = bounds.origin;
