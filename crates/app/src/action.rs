@@ -25,6 +25,7 @@ pub enum Action {
     ToggleCollapsed(String),
     RenameSession(String),
     CloseSession(String),
+    DetachSession(String),
     SaveRemoteHost(String),
 
     // Tabs
@@ -97,6 +98,7 @@ impl Action {
             | Action::ToggleCollapsed(s)
             | Action::RenameSession(s)
             | Action::CloseSession(s)
+            | Action::DetachSession(s)
             | Action::SaveRemoteHost(s)
             | Action::NewTab(s)
             | Action::ClearScreen(s)
@@ -131,7 +133,8 @@ impl Workspace {
             CommandId::NewSession => Action::NewSession,
             CommandId::NewRemoteSession => Action::NewRemoteSession,
             CommandId::SaveRemoteHost => Action::SaveRemoteHost(active()?),
-            CommandId::CloseSession => Action::CloseSession(active()?),
+            CommandId::CloseSession | CommandId::DeleteSession => Action::CloseSession(active()?),
+            CommandId::DetachSession => Action::DetachSession(active()?),
             CommandId::Paste => Action::Paste,
             CommandId::ClearScreen => Action::ClearScreen(active()?),
             CommandId::ResetTerminal => Action::ResetTerminal,
@@ -211,6 +214,7 @@ impl Workspace {
                 self.palette = Some(Palette::rename(RenameTarget::Session(session.clone()), session));
             }
             Action::CloseSession(session) => self.request_close_session(&session, cx),
+            Action::DetachSession(session) => self.detach_session(&session, cx),
             Action::SaveRemoteHost(session) => self.save_remote_host(&session, cx),
 
             Action::NewTab(session) => self.new_tab(&session, cx),

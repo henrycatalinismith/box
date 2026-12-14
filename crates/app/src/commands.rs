@@ -10,6 +10,8 @@ pub enum CommandId {
     NewRemoteSession,
     SaveRemoteHost,
     CloseSession,
+    DetachSession,
+    DeleteSession,
     Paste,
     ClearScreen,
     ResetTerminal,
@@ -136,6 +138,9 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::CloseTab, name: "Close Tab", shortcut: Some(cmd("w")), alt: None },
     Command { id: CommandId::ToggleSuspended, name: "Run or Suspend Commands", shortcut: None, alt: None },
     Command { id: CommandId::CloseSession, name: "Close Session", shortcut: None, alt: None },
+    // Remote sessions are detached (left running on the host) or deleted.
+    Command { id: CommandId::DetachSession, name: "Detach Session", shortcut: None, alt: None },
+    Command { id: CommandId::DeleteSession, name: "Delete Session", shortcut: None, alt: None },
     Command { id: CommandId::Paste, name: "Paste", shortcut: Some(cmd("v")), alt: None },
     Command { id: CommandId::ClearScreen, name: "Clear Terminal", shortcut: Some(cmd("k")), alt: None },
     Command { id: CommandId::ResetTerminal, name: "Reset Terminal", shortcut: None, alt: None },
@@ -283,14 +288,19 @@ impl FontSizeChanges {
 }
 
 /// Palette commands matching `query`, best first. Ties keep table order.
-/// Save Remote Host is only offered when the active session is remote,
+/// Save Remote Host, Detach Session and Delete Session are only offered
+/// when the active session is remote, and Close Session when it isn't;
 /// Find Next and Find Previous only work from the find bar, and font size
 /// commands are left out when they wouldn't change the size.
 pub fn filter(query: &str, sidebar_visible: bool, pane_zoomed: bool, debug_view: bool, remote: bool, font: FontSizeChanges) -> Vec<&'static Command> {
     let mut matches: Vec<(i32, &Command)> = COMMANDS
         .iter()
         .filter(|c| !matches!(c.id, CommandId::CommandPalette | CommandId::FindNext | CommandId::FindPrevious))
-        .filter(|c| remote || c.id != CommandId::SaveRemoteHost)
+        .filter(|c| match c.id {
+            CommandId::SaveRemoteHost | CommandId::DetachSession | CommandId::DeleteSession => remote,
+            CommandId::CloseSession => !remote,
+            _ => true,
+        })
         .filter(|c| font.allows(c.id))
         .filter_map(|c| Some((score(query, c.name_when(sidebar_visible, pane_zoomed, debug_view))?, c)))
         .collect();
@@ -351,8 +361,20 @@ mod tests {
     }
 
     #[test]
+    fn remote_sessions_detach_or_delete_instead_of_close() {
+        let ids = |remote| filter("session", true, false, false, remote, FontSizeChanges::ALL).iter().map(|c| c.id).collect::<Vec<_>>();
+        let local = ids(false);
+        assert!(local.contains(&CommandId::CloseSession));
+        assert!(!local.contains(&CommandId::DetachSession) && !local.contains(&CommandId::DeleteSession));
+        let remote = ids(true);
+        assert!(!remote.contains(&CommandId::CloseSession));
+        assert!(remote.contains(&CommandId::DetachSession) && remote.contains(&CommandId::DeleteSession));
+    }
+
+    #[test]
     fn empty_query_lists_everything_but_the_palette_and_find_steps() {
-        assert_eq!(names("").len(), COMMANDS.len() - 3);
+        // With a remote session, Close Session is left out too.
+        assert_eq!(names("").len(), COMMANDS.len() - 4);
         assert_eq!(names("")[0], "New Tab");
     }
 

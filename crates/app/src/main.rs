@@ -3202,6 +3202,32 @@ impl Workspace {
         .detach();
     }
 
+    /// Stop showing a remote session but leave it running on its host, where
+    /// the remote session picker can attach to it again.
+    fn detach_session(&mut self, session: &str, cx: &mut Context<Self>) {
+        if !zellij::is_remote(session) {
+            return;
+        }
+        self.terminals.remove(session);
+        self.pending_sessions.remove(session);
+        self.edits += 1;
+        let pos = self.sessions.iter().position(|s| s.name == session).unwrap_or(0);
+        self.sessions.retain(|s| s.name != session);
+        zellij::forget_remote_session(session);
+        if self.active.as_deref() == Some(session) {
+            self.active = None;
+            let next = self.sessions[pos.min(self.sessions.len())..]
+                .iter()
+                .chain(self.sessions.iter())
+                .next()
+                .map(|s| s.name.clone());
+            if let Some(next) = next {
+                self.activate(&next, cx);
+            }
+        }
+        cx.notify();
+    }
+
     /// Save the window geometry and sidebar width once changes settle.
     fn save_window_state(&mut self, cx: &mut Context<Self>) {
         self.window_state_edits += 1;
@@ -3997,7 +4023,12 @@ impl Workspace {
                             if zellij::is_remote(&name) {
                                 items.push(("Save Remote Host", Action::SaveRemoteHost(name.clone())));
                             }
-                            items.push(("Close Session", Action::CloseSession(name.clone())));
+                            if zellij::is_remote(&name) {
+                                items.push(("Detach Session", Action::DetachSession(name.clone())));
+                                items.push(("Delete Session", Action::CloseSession(name.clone())));
+                            } else {
+                                items.push(("Close Session", Action::CloseSession(name.clone())));
+                            }
                             this.open_context_menu(e.position, items, cx)
                         })
                     })

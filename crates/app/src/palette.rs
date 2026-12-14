@@ -213,6 +213,7 @@ pub enum CloseTarget {
 impl CloseTarget {
     fn label(&self) -> &'static str {
         match self {
+            CloseTarget::Session(name) if zellij::is_remote(name) => "Delete Session",
             CloseTarget::Session(_) => "Close Session",
             CloseTarget::Tab { .. } => "Close Tab",
             CloseTarget::Pane { .. } => "Close Pane",
@@ -221,6 +222,7 @@ impl CloseTarget {
 
     fn question(&self) -> String {
         match self {
+            CloseTarget::Session(name) if zellij::is_remote(name) => format!("Did you mean to delete {name}?"),
             CloseTarget::Session(name) | CloseTarget::Tab { name, .. } => format!("Did you mean to close {name}?"),
             CloseTarget::Pane { .. } => "Did you mean to close this command pane?".into(),
         }
