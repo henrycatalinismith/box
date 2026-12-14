@@ -117,7 +117,7 @@ table {
 
 .hero img {
     display: block;
-    margin: 0 0 1.25rem;
+    margin: 0 0 1rem;
 }
 
 .hero h1 {
@@ -182,10 +182,51 @@ table {
     opacity: 0.65;
 }
 
-.hero + p {
-    margin: 0;
+.showcase {
+    margin: 0 -2rem 4rem;
 }
 
-.hero + p img {
+.showcase img {
     display: block;
+    width: 100%;
+    border-radius: 12px;
+    border: 1px solid var(--theme-popup-border);
+    box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.45),
+        0 0 0 1px rgba(0, 0, 0, 0.05);
+}
+
+.venn {
+    --line: color-mix(in srgb, var(--fg) 30%, transparent);
+    max-width: 40em;
+    margin: 0 auto 4rem;
+    text-align: center;
+}
+
+.venn img {
+    display: block;
+    width: 100%;
+    max-width: 34em;
+    height: auto;
+    margin: 2.5rem auto 0;
+}
+
+.venn p {
+    margin: 0;
+    line-height: 1.6;
+    text-wrap: pretty;
+    color: color-mix(in srgb, var(--fg) 70%, transparent);
+}
+
+.venn p strong {
+    color: var(--fg);
+}
+
+body:has(.hero) .menu-title {
+    visibility: hidden;
+}
+
+@media (max-width: 700px) {
+    .showcase {
+        margin: 0 0 3rem;
+    }
 }

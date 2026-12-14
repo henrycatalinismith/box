@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 470" font-family="'Open Sans', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" text-anchor="middle">
+  <g fill="#7f9196" fill-opacity="0.08" stroke="#7f9196" stroke-opacity="0.6">
+    <circle cx="205" cy="210" r="200"/>
+    <circle cx="495" cy="210" r="200"/>
+  </g>
+  <g fill="#7f9196" font-size="24" font-weight="700" dominant-baseline="central">
+    <text x="205" y="210">Zellij</text>
+    <text x="350" y="210">Box</text>
+    <text x="495" y="210">Rex</text>
+  </g>
+  <g fill="#7f9196" font-size="18" dominant-baseline="hanging">
+    <text x="205" y="438">Open source</text>
+    <text x="495" y="438">Native macOS UI</text>
+  </g>
+</svg>

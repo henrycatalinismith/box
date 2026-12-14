@@ -1,5 +1,5 @@
 <div class="hero">
-<img src="icon.png" alt="" width="160" height="160">
+<img src="icon.png" alt="" width="96" height="96">
 <h1>Box</h1>
 <p>A native macOS client for Zellij</p>
 <div class="actions">
@@ -14,5 +14,11 @@ Download for macOS
 <p class="download-meta">Apple Silicon · macOS 13+ · <a href="installation.html">or install with Homebrew</a></p>
 </div>
 
-![Box with sessions, agent tabs and a split pane](screenshots/box.webp)
+<div class="showcase">
+<img src="screenshots/box.webp" alt="Box with sessions, agent tabs and a split pane">
+</div>
 
+<div class="venn">
+<p><strong>Love Zellij?</strong> But not the config tinkering or the modes and key chords? <strong>Love Rex?</strong> But not the part where it's closed source and VC&#8209;funded? <strong>Box is for you.</strong> It's Zellij under the hood, a beautiful native interface on top, and open source all the way through.</p>
+<img src="venn.svg" alt="Venn diagram with two circles, open source and native macOS UI. Zellij is open source, Rex has a native macOS UI, and Box, in the overlap, is both.">
+</div>

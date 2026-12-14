@@ -6,6 +6,8 @@
 
 <p align="center">A native macOS client for <a href="https://zellij.dev">Zellij</a> built on GPUI</p>
 
+Love Zellij but not the config tinkering or the modes and key chords? Love Rex but not the part where it's closed source and VC-funded? Box is for you. It's Zellij under the hood, a beautiful native interface on top, and open source all the way through.
+
 ![Box with sessions, agent tabs and a split pane](docs/src/screenshots/box.webp)
 
 Box draws its own chrome using  instead of relying on Zellij's TUIs
