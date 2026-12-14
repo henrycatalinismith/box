@@ -9,14 +9,6 @@ brew tap henrycatalinismith/box https://github.com/henrycatalinismith/box
 brew install --cask box
 ```
 
-Homebrew installs Zellij for you.
-
-To update:
-
-```sh
-brew upgrade --cask box
-```
-
 ## Download
 
 [Download Box.zip](https://github.com/henrycatalinismith/box/releases/latest/download/Box.zip), unzip it and move Box.app to Applications. You'll also need Zellij:
