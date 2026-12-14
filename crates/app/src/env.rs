@@ -77,12 +77,15 @@ fn posix_locale(apple: &str) -> Option<String> {
 
 /// A message for when zellij can't be found, or None if it can.
 pub fn missing_zellij() -> Option<String> {
-    (!on_path("zellij")).then(|| {
-        format!(
-            "zellij isn't installed, or isn't on PATH. Box looked in: {}",
-            env::var("PATH").unwrap_or_default().replace(':', ", ")
-        )
-    })
+    zellij::locate().is_none().then(|| "zellij isn't installed, or isn't on PATH".to_string())
+}
+
+/// Where Box looked for zellij, for showing when it isn't there.
+pub fn zellij_search_dirs() -> Vec<String> {
+    if let Some(path) = env::var_os(zellij::BINARY_ENV).filter(|v| !v.is_empty()) {
+        return vec![format!("{} (from {})", path.to_string_lossy(), zellij::BINARY_ENV)];
+    }
+    env::split_paths(&env::var_os("PATH").unwrap_or_default()).map(|d| d.display().to_string()).collect()
 }
 
 fn on_path(program: &str) -> bool {

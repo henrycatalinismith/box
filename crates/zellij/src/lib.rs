@@ -1,4 +1,5 @@
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -280,8 +281,32 @@ impl Tab {
     }
 }
 
+/// Where zellij is, as last found by `locate`.
+static BINARY: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// Overrides where zellij is looked for, e.g. `BOX_ZELLIJ_PATH=/nonexistent`
+/// to see what Box does without it.
+pub const BINARY_ENV: &str = "BOX_ZELLIJ_PATH";
+
+/// Look for zellij again: `$BOX_ZELLIJ_PATH` if set, otherwise on PATH. The
+/// result is what every zellij command run from then on uses.
+pub fn locate() -> Option<PathBuf> {
+    let found = match std::env::var_os(BINARY_ENV).filter(|v| !v.is_empty()) {
+        Some(path) => Some(PathBuf::from(path)).filter(|p| p.is_file()),
+        None => std::env::var_os("PATH")
+            .and_then(|p| std::env::split_paths(&p).map(|d| d.join("zellij")).find(|f| f.is_file())),
+    };
+    *BINARY.write().unwrap_or_else(|e| e.into_inner()) = found.clone();
+    found
+}
+
+/// The zellij to run: the one `locate` found, or `zellij` from PATH.
+pub fn binary() -> PathBuf {
+    BINARY.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "zellij".into())
+}
+
 fn zellij() -> Command {
-    let mut cmd = Command::new("zellij");
+    let mut cmd = Command::new(binary());
     // Allow driving zellij from inside a zellij pane.
     cmd.env_remove("ZELLIJ").env_remove("ZELLIJ_SESSION_NAME");
     cmd
@@ -1227,8 +1252,8 @@ fn with_tab_bar(source: &str) -> Option<String> {
 pub fn reap_orphans() {
     let Ok(config) = config_path() else { return };
     for pattern in [
-        format!("^zellij --config {} ", regex_escape(&config.to_string_lossy())),
-        "^zellij --session=.* action list-(clients|tabs|panes) ".to_string(),
+        format!("^([^ ]*/)?zellij --config {} ", regex_escape(&config.to_string_lossy())),
+        "^([^ ]*/)?zellij --session=.* action list-(clients|tabs|panes) ".to_string(),
     ] {
         let _ = Command::new("pkill").args(["-9", "-P", "1", "-f", "--", &pattern]).status();
     }
@@ -1253,7 +1278,7 @@ pub fn kill_remote_sessions() {
 /// unresponsive server doesn't outlive Box.
 pub fn kill_clients() {
     let Ok(config) = config_path() else { return };
-    let pattern = format!("^zellij --config {} ", regex_escape(&config.to_string_lossy()));
+    let pattern = format!("^([^ ]*/)?zellij --config {} ", regex_escape(&config.to_string_lossy()));
     let parent = std::process::id().to_string();
     let _ = Command::new("pkill").args(["-9", "-P", &parent, "-f", "--", &pattern]).status();
 }
@@ -1291,7 +1316,7 @@ pub fn attach_command(session: &str, project: Option<&std::path::Path>) -> Resul
         return Ok(argv);
     }
     let config = write_config()?;
-    let mut argv = vec!["zellij".into(), "--config".into(), config.to_string_lossy().into_owned()];
+    let mut argv = vec![binary().to_string_lossy().into_owned(), "--config".into(), config.to_string_lossy().into_owned()];
     match project {
         Some(path) => {
             let source = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;

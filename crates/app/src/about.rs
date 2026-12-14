@@ -81,7 +81,7 @@ pub fn copy_version_info(cx: &mut App) {
 }
 
 fn zellij_version() -> Option<String> {
-    let out = std::process::Command::new("zellij").arg("--version").output().ok()?;
+    let out = std::process::Command::new(zellij::binary()).arg("--version").output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     Some(text.trim().trim_start_matches("zellij").trim().to_string()).filter(|s| !s.is_empty())
 }

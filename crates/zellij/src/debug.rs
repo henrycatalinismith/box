@@ -820,10 +820,8 @@ pub(crate) fn fault(call: &Started) -> Option<Option<Duration>> {
 
 fn environment() -> Env {
     let path = std::env::var("PATH").ok();
-    let zellij_path = path.as_deref().and_then(|p| {
-        std::env::split_paths(p).map(|d| d.join("zellij")).find(|f| f.is_file()).map(|f| f.display().to_string())
-    });
-    let zellij_version = Command::new("zellij")
+    let zellij_path = crate::locate().map(|f| f.display().to_string());
+    let zellij_version = Command::new(crate::binary())
         .arg("--version")
         .output()
         .ok()

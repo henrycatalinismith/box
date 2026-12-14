@@ -440,6 +440,8 @@ struct Workspace {
     terminals: HashMap<String, Arc<Terminal>>,
     /// Why the last session poll failed; cleared by the next one that works.
     poll_error: Option<String>,
+    /// zellij couldn't be found, so the main area says how to install it.
+    zellij_missing: bool,
     /// When the poll last read each session's tabs. Sessions other than
     /// the one on screen are only read every `BACKGROUND_POLL_INTERVAL`.
     last_read: HashMap<String, Instant>,
@@ -734,12 +736,19 @@ impl Workspace {
         // `zellij::events`), which are applied as they come. Sessions
         // without it are polled.
         let (changed_tx, mut changed_rx) = futures::channel::mpsc::unbounded::<()>();
-        if let Some(wasm) = plugin_path()
-            && let Err(e) = zellij::events::enable(&wasm, move || {
-                let _ = changed_tx.unbounded_send(());
-            })
-        {
-            eprintln!("box: push updates unavailable: {e:#}");
+        let enable_push = move || {
+            let changed_tx = changed_tx.clone();
+            if let Some(wasm) = plugin_path()
+                && let Err(e) = zellij::events::enable(&wasm, move || {
+                    let _ = changed_tx.unbounded_send(());
+                })
+            {
+                eprintln!("box: push updates unavailable: {e:#}");
+            }
+        };
+        let zellij_missing = zellij::locate().is_none();
+        if !zellij_missing {
+            enable_push();
         }
         zellij::reap_orphans();
         zellij::debug::start();
@@ -777,6 +786,23 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let mut last_poll: Option<Instant> = None;
             loop {
+                // Without zellij there's nothing to poll: look for it each
+                // second instead, so installing it is picked up right away.
+                if this.read_with(cx, |this, _| this.zellij_missing).unwrap_or(false) {
+                    let found = cx.background_executor().spawn(async { zellij::locate().is_some() }).await;
+                    if found {
+                        enable_push();
+                        let Ok(()) = this.update(cx, |this, cx| {
+                            this.zellij_missing = false;
+                            cx.notify();
+                        }) else {
+                            break;
+                        };
+                    } else {
+                        cx.background_executor().timer(POLL_INTERVAL).await;
+                        continue;
+                    }
+                }
                 let Ok((active, started, shown, last_read, stuck)) = this.read_with(cx, |this, _| {
                     let stuck: HashSet<String> =
                         this.sessions.iter().filter(|s| this.is_stuck(&s.name)).map(|s| s.name.clone()).collect();
@@ -953,6 +979,7 @@ impl Workspace {
             collapsed: HashSet::new(),
             terminals: HashMap::new(),
             poll_error: None,
+            zellij_missing,
             last_read: HashMap::new(),
             failed_reads: HashMap::new(),
             slow_listings: (0, Duration::ZERO),
@@ -3998,6 +4025,9 @@ impl Workspace {
         if let Some(tab) = self.debug_tab {
             return self.render_debug(tab, cx);
         }
+        if self.zellij_missing {
+            return self.render_missing_zellij(cx);
+        }
         if self.pane_regions().is_some() {
             self.update_pane_boxes(window);
         }
@@ -4069,6 +4099,89 @@ impl Workspace {
                 .child("No zellij session")
                 .into_any_element(),
         }
+    }
+
+    /// The main area when zellij isn't installed: what to do about it.
+    fn render_missing_zellij(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = crate::config::theme();
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme.panel_border))
+                .text_sm()
+                .text_color(rgb(theme.tab_text_bright))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(theme.button_hover_bg)))
+                .child(label)
+        };
+        let install = "brew install zellij";
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .max_w(px(460.0))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .text_color(rgb(theme.tab_text))
+                    .child(div().text_lg().text_color(rgb(theme.tab_text_bright)).child("Zellij isn't installed"))
+                    .child(div().text_sm().child(
+                        "Box runs your sessions in Zellij, so it needs Zellij installed. Install it with Homebrew, \
+                         and Box will carry on as soon as it's there.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(rgb(theme.panel_bg))
+                                    .border_1()
+                                    .border_color(rgb(theme.panel_border))
+                                    .font_family(crate::config::get().font_family.clone())
+                                    .text_sm()
+                                    .text_color(rgb(theme.tab_text_bright))
+                                    .child(install),
+                            )
+                            .child(button("zellij-copy-install", "Copy").on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(install.into()))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(button("zellij-retry", "Try Again").on_click(cx.listener(|this, _, _, cx| {
+                                this.zellij_missing = zellij::locate().is_none();
+                                cx.notify();
+                            })))
+                            .child(
+                                button("zellij-website", "zellij.dev")
+                                    .on_click(|_, _, _| open_url("https://zellij.dev".into())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .text_xs()
+                            .text_color(rgb(theme.muted_text))
+                            .child("Box looked for it in:")
+                            .children(env::zellij_search_dirs().into_iter().map(|d| div().pl_2().child(d))),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
