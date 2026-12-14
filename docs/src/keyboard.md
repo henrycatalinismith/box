@@ -1,5 +1,10 @@
 # Keyboard shortcuts
 
+<div class="tip">
+The only shortcut you really need to remember is <kbd>⇧⌘P</kbd>. It opens the
+command palette, where you can look up any of the others whenever you need them.
+</div>
+
 | Command | Shortcut |
 | --- | --- |
 | Command Palette | ⇧⌘P |

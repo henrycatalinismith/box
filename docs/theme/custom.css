@@ -221,6 +221,25 @@ table {
     color: var(--fg);
 }
 
+.tip {
+    margin: 1.5rem 0;
+    line-height: 1.6;
+}
+
+.tip kbd {
+    display: inline-block;
+    padding: 0.2em 0.45em;
+    border: 1px solid var(--quote-border);
+    border-radius: 4px;
+    background: var(--bg);
+    font-family: inherit;
+    font-size: 0.9em;
+    line-height: 1;
+    vertical-align: baseline;
+    box-shadow: none;
+    white-space: nowrap;
+}
+
 body:has(.hero) .menu-title {
     visibility: hidden;
 }
