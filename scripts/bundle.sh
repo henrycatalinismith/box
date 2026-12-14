@@ -69,9 +69,20 @@ echo "Built $app"
 
 if [ "${1:-}" = "--install" ]; then
     mkdir -p "$HOME/Applications"
+    icon_changed=0
+    cmp -s assets/Box.icns "$HOME/Applications/Box.app/Contents/Resources/Box.icns" || icon_changed=1
     rm -rf "$HOME/Applications/box.app" "$HOME/Applications/Box.app"
     cp -R "$app" "$HOME/Applications/"
     echo "Installed to ~/Applications/Box.app"
+
+    # macOS caches app icons by path, so a new icon in a reinstalled bundle
+    # doesn't show in the Dock or app switcher until it's re-registered and
+    # the Dock restarts.
+    if [ $icon_changed = 1 ]; then
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$HOME/Applications/Box.app"
+        killall Dock 2>/dev/null || true
+        echo "Refreshed the icon cache"
+    fi
 
     # Restart a running Box so it picks up the new build. Sessions live in
     # the zellij server, so quitting loses nothing.
