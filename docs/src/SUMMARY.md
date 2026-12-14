@@ -1,6 +1,6 @@
 # Summary
 
-[Box](introduction.md)
+[Box](index.md)
 
 - [Installation](installation.md)
 - [Configuration](configuration.md)
