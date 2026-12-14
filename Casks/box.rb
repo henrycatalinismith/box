@@ -1,6 +1,6 @@
 cask "box" do
-  version "2026.12.13"
-  sha256 "e792b29a35cb6d51045eb9e404594e825ac0cfb74a080ff88d33afec84c4e81f"
+  version "2026.12.14"
+  sha256 "137e4bb1a1c388ed8c6e49d217cd58f59db81694a5b9626fa88ec746ca399d3e"
 
   url "https://github.com/henrycatalinismith/box/releases/download/v#{version}/Box.zip"
   name "Box"
