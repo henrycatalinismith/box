@@ -29,3 +29,9 @@
 ## Zellij 0.46 CLI
 
 `zellij action list-tabs --json` and `list-panes --json --all` expose tab ids, the active tab, running commands, cwd and an `attention` status (Idle/working/done/needs_you). This may cover most of what the planned plugin was for: polling these could provide process detection and busy status without one.
+
+## Opening tabs
+
+- ⌘T presses are queued per session and sent to zellij one `new-tab` at a time, with one session read once the queue is empty. Sent all at once (one `zellij action` process per press), they queue up inside the server: a burst of ~30 took up to ~1 s each and most hit zellij's own "did not complete within 1s, its outcome is unknown", though the tabs were usually still created.
+- Dead end: optimistic placeholder tabs. Box showed a "New Tab" row with a spinner and a blank "Waiting for zellij…" pane straight away, swapping each placeholder for the next tab zellij listed. It felt instant, but it meant box keeping its own idea of which tabs exist and which is active, and fighting zellij over focus: each `new-tab` focuses the tab it makes, the concurrent calls finished in any order, and after a burst zellij's plugin pushes still reported the active tab jumping through the new tabs at random for a second or so (seemingly as the short-lived `zellij action` clients went away). Pinning the newest placeholder, switching to its tab at the end and dropping stale lists each helped but didn't stop the highlight dancing. Sending the calls one at a time fixed both the lag and the dancing, so zellij stays the only source of tab state.
+- Untried: batching a burst into one call, either `new-tab --layout` with a layout of several tabs (unverified that 0.46 opens them all) or asking box's plugin to open them with `new_tabs_with_layout`.

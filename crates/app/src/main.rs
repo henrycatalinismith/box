@@ -19,7 +19,7 @@ mod theme;
 mod window_state;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -425,6 +425,12 @@ struct Workspace {
     /// zellij lists it so, since a list pushed before the switch reached
     /// the plugin would put the old tab back for a moment.
     switching: HashMap<String, (u64, Instant)>,
+    /// Each session's ⌘T presses zellij hasn't opened a tab for yet, as
+    /// the directory each should open in. They're sent one at a time: sent
+    /// at once, they queue up in the server and time out.
+    new_tabs: HashMap<String, VecDeque<Option<String>>>,
+    /// Sessions with a task working through `new_tabs`.
+    opening_tabs: HashSet<String>,
     /// How far each tab's font size is moved from the configured one by
     /// ⌘+ and ⌘−. Not saved, so every tab starts at 0 on launch.
     font_offsets: HashMap<(String, u64), f32>,
@@ -977,6 +983,8 @@ impl Workspace {
             edits: 0,
             closing: HashMap::new(),
             switching: HashMap::new(),
+            new_tabs: HashMap::new(),
+            opening_tabs: HashSet::new(),
             font_offsets: HashMap::new(),
             tab_switches: 0,
             pending_sessions: HashSet::new(),
@@ -2323,11 +2331,61 @@ impl Workspace {
     fn new_tab(&mut self, session: &str, cx: &mut Context<Self>) {
         self.collapsed.remove(session);
         self.activate(session, cx);
-        let mut args = vec!["new-tab".to_string()];
-        if let Some(cwd) = self.focused_cwd(session) {
-            args.extend(["--cwd".into(), cwd]);
+        let cwd = self.focused_cwd(session);
+        self.new_tabs.entry(session.to_string()).or_default().push_back(cwd);
+        if self.opening_tabs.insert(session.to_string()) {
+            self.open_queued_tabs(session.to_string(), cx);
         }
-        self.run_action(session, args, cx);
+    }
+
+    /// Open a session's queued tabs one after another, then refresh the
+    /// sidebar once they're all open.
+    fn open_queued_tabs(&mut self, session: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                // Stop in the same update that finds the queue empty, so a
+                // ⌘T after it starts a new task rather than being missed.
+                let next = this.update(cx, |this, _| match this.new_tabs.get_mut(&session).and_then(VecDeque::pop_front) {
+                    Some(cwd) => Ok(cwd),
+                    None => {
+                        this.new_tabs.remove(&session);
+                        this.opening_tabs.remove(&session);
+                        Err((this.edits, this.frozen.as_ref().map(|f| f.id)))
+                    }
+                });
+                let Ok(next) = next else { return };
+                let cwd = match next {
+                    Ok(cwd) => cwd,
+                    Err((started, freeze)) => {
+                        let result = cx.background_executor().spawn(async { zellij::refresh_sessions() }).await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.layout_pending = false;
+                            this.settle(freeze, result, started, cx);
+                        });
+                        return;
+                    }
+                };
+                let name = session.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut args = vec!["new-tab"];
+                        if let Some(cwd) = &cwd {
+                            args.extend(["--cwd", cwd]);
+                        }
+                        zellij::action(&name, &args)
+                    })
+                    .await;
+                // Zellij gives up waiting on a busy server after a second
+                // but usually still opens the tab.
+                if let Err(e) = result
+                    && !format!("{e:#}").contains("outcome is unknown")
+                {
+                    let _ = this.update(cx, |this, cx| this.show_error(format!("Couldn't open a tab: {e}"), cx));
+                }
+            }
+        })
+        .detach();
     }
 
     fn find_tab(&self, session: &str, tab_id: u64) -> Option<&zellij::Tab> {
