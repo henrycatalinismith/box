@@ -116,6 +116,9 @@ const ERROR_DURATION: Duration = Duration::from_secs(8);
 /// How long a closed tab stays hidden while zellij still lists it, in case
 /// the close failed.
 const CLOSING_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a tab switched to stays shown as active while zellij still
+/// lists another, in case the switch failed.
+const SWITCHING_TIMEOUT: Duration = Duration::from_secs(2);
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Failed reads in a row after which a session is shown as not
 /// responding. A read gives up after 2 s, so this is about 6 s of silence.
@@ -418,6 +421,10 @@ struct Workspace {
     /// zellij stops listing them, since a list pushed between the close
     /// request and the close itself would bring them back for a moment.
     closing: HashMap<(String, u64), Instant>,
+    /// Each session's tab box last switched to, shown as active until
+    /// zellij lists it so, since a list pushed before the switch reached
+    /// the plugin would put the old tab back for a moment.
+    switching: HashMap<String, (u64, Instant)>,
     /// How far each tab's font size is moved from the configured one by
     /// ⌘+ and ⌘−. Not saved, so every tab starts at 0 on launch.
     font_offsets: HashMap<(String, u64), f32>,
@@ -969,6 +976,7 @@ impl Workspace {
             sessions: vec![],
             edits: 0,
             closing: HashMap::new(),
+            switching: HashMap::new(),
             font_offsets: HashMap::new(),
             tab_switches: 0,
             pending_sessions: HashSet::new(),
@@ -1171,6 +1179,22 @@ impl Workspace {
                 for session in &mut sessions {
                     session.tabs.retain(|t| !self.closing.contains_key(&(session.name.clone(), t.id)));
                 }
+                self.switching.retain(|name, (id, since)| {
+                    let Some(session) = sessions.iter_mut().find(|s| &s.name == name) else { return false };
+                    if since.elapsed() >= SWITCHING_TIMEOUT || !session.tabs.iter().any(|t| t.id == *id) {
+                        return false;
+                    }
+                    if session.stale || session.skipped {
+                        return true;
+                    }
+                    if session.tabs.iter().any(|t| t.active && t.id == *id) {
+                        return false;
+                    }
+                    for tab in &mut session.tabs {
+                        tab.active = tab.id == *id;
+                    }
+                    true
+                });
                 for name in &self.pending_sessions {
                     sessions.push(Session { name: name.clone(), tabs: vec![], stale: false, skipped: false });
                 }
@@ -2443,6 +2467,7 @@ impl Workspace {
         self.edits += 1;
         self.tab_switches += 1;
         zellij::debug::count("tab-switch");
+        self.switching.insert(session.to_string(), (tab_id, Instant::now()));
         if let Some(s) = self.sessions.iter_mut().find(|s| s.name == session) {
             for tab in &mut s.tabs {
                 tab.active = tab.id == tab_id;
