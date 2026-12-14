@@ -42,5 +42,3 @@ This builds Box and installs it to `~/Applications/Box.app`. To preview these do
 ```sh
 brew uninstall --zap --cask box
 ```
-
-`--zap` also removes Box's files in `~/Library/Application Support`. Your settings and projects in `~/.config/box` are left alone.
