@@ -24,7 +24,7 @@ Download for macOS
 </div>
 
 <div class="feature">
-<p><strong>See what's running, everywhere.</strong> Builds, test runs, agents: any program can report its status with OSC 7501, and Box shows which tabs are busy and which need your attention.</p>
+<p><strong>See what's running, everywhere.</strong> Builds, test runs, agents: any program can report its status with OSC 7501, and Box's Activity view shows which tabs are busy and which need your attention.</p>
 </div>
 
 <div class="showcase">
