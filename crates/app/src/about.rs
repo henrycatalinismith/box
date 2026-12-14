@@ -7,7 +7,7 @@ use gpui::{
     Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 
-const ICON: &[u8] = include_bytes!("../../../assets/icon.svg");
+const ICON: &[u8] = include_bytes!("../../../assets/about-icon.png");
 
 pub struct AboutWindow {
     focus: FocusHandle,
@@ -54,25 +54,12 @@ pub fn open(cx: &mut App) {
                 });
             })
             .detach();
-            AboutWindow { focus, icon: Arc::new(Image::from_bytes(ImageFormat::Svg, swap_red_blue(ICON))), zellij: None, copied: false }
+            AboutWindow { focus, icon: Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec())), zellij: None, copied: false }
         })
     });
     if let Ok(handle) = handle {
         OPEN.with_borrow_mut(|h| *h = Some(handle));
     }
-}
-
-/// gpui rasterises SVG images with red and blue swapped, so swap them in
-/// the source's `#rrggbb` colours to cancel it out.
-fn swap_red_blue(svg: &[u8]) -> Vec<u8> {
-    let mut out = svg.to_vec();
-    for i in 0..out.len().saturating_sub(6) {
-        if out[i] == b'#' && out[i + 1..i + 7].iter().all(u8::is_ascii_hexdigit) {
-            out.swap(i + 1, i + 5);
-            out.swap(i + 2, i + 6);
-        }
-    }
-    out
 }
 
 fn version_info(zellij: Option<&str>) -> String {
