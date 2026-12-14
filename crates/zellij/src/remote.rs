@@ -38,8 +38,13 @@ pub(crate) fn plugin_url(host: &str) -> Option<String> {
     with_synced(|s| s.get(host).filter(|s| s.plugin).map(|s| format!("file:{}/plugins/box-events.wasm", s.dir)))
 }
 
+/// Held while syncing, so a poll and a new session syncing a host at the
+/// same time don't both copy the plugin over: the second finds it done.
+static SYNCING: Mutex<()> = Mutex::new(());
+
 /// Bring box's files on `host` up to date, copying only what changed.
 pub(crate) fn sync(host: &str) -> Result<()> {
+    let _syncing = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
     let dir = match with_synced(|s| s.get(host).map(|s| s.dir.clone())) {
         Some(dir) => dir,
         None => format!("{}/.local/share/box/zellij", home(host)?),

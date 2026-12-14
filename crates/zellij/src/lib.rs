@@ -313,8 +313,8 @@ fn zellij() -> Command {
 }
 
 /// Hosts Box has started sessions on, as given to ssh (e.g.
-/// `user@example.com`). Their sessions go by `host:name`. Only kept while
-/// Box runs.
+/// `user@example.com`). Their sessions go by `host:name`. Remembered
+/// across restarts with the sessions, in `remote_sessions_path`.
 static HOSTS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
 
 /// The `host:name` keys of the remote sessions Box started. Only these
@@ -331,6 +331,12 @@ const REMOTE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Show the session `name` on `host` from now on, returning its key.
 pub fn add_remote_session(host: &str, name: &str) -> String {
+    let key = remember_remote_session(host, name);
+    save_remote_sessions();
+    key
+}
+
+fn remember_remote_session(host: &str, name: &str) -> String {
     let mut hosts = HOSTS.write().unwrap_or_else(|e| e.into_inner());
     if !hosts.iter().any(|h| h == host) {
         hosts.push(host.to_string());
@@ -343,9 +349,97 @@ pub fn add_remote_session(host: &str, name: &str) -> String {
     key
 }
 
-/// Stop showing a remote session, e.g. one that couldn't be started.
+/// Stop showing a remote session, e.g. one that couldn't be started or
+/// was closed.
 pub fn forget_remote_session(key: &str) {
     REMOTE_SESSIONS.write().unwrap_or_else(|e| e.into_inner()).retain(|k| k != key);
+    RESTORED.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| k != key);
+    save_remote_sessions();
+}
+
+/// Remote sessions shown when Box last quit, which are shown again once
+/// their host lists them, and forgotten if it answers without them.
+static RESTORED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Where the remote sessions Box shows are remembered across restarts.
+///
+/// ```kdl
+/// session "user@example.com" "amber-river"
+/// ```
+fn remote_sessions_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(std::path::Path::new(&home).join("Library/Application Support/Box/remote-sessions.kdl"))
+}
+
+/// Show the remote sessions Box was showing when it last quit, once their
+/// hosts list them. Call once at startup.
+pub fn restore_remote_sessions() {
+    let Some(text) = remote_sessions_path().and_then(|p| std::fs::read_to_string(p).ok()) else { return };
+    let mut restored = RESTORED.lock().unwrap_or_else(|e| e.into_inner());
+    for (host, name) in parse_remote_sessions(&text) {
+        restored.push(remember_remote_session(&host, &name));
+    }
+}
+
+fn parse_remote_sessions(text: &str) -> Vec<(String, String)> {
+    let Ok(doc) = text.parse::<kdl::KdlDocument>() else { return vec![] };
+    doc.nodes()
+        .iter()
+        .filter(|n| n.name().value() == "session")
+        .filter_map(|n| {
+            let host = n.get(0)?.value().as_string()?;
+            let name = n.get(1)?.value().as_string()?;
+            Some((host.to_string(), name.to_string()))
+        })
+        .collect()
+}
+
+fn serialize_remote_sessions(sessions: &[(String, String)]) -> String {
+    let mut doc = kdl::KdlDocument::new();
+    for (host, name) in sessions {
+        let mut node = kdl::KdlNode::new("session");
+        node.push(kdl::KdlEntry::new(host.clone()));
+        node.push(kdl::KdlEntry::new(name.clone()));
+        doc.nodes_mut().push(node);
+    }
+    doc.to_string()
+}
+
+fn save_remote_sessions() {
+    let Some(path) = remote_sessions_path() else { return };
+    let keys = REMOTE_SESSIONS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let sessions: Vec<_> = keys
+        .iter()
+        .filter_map(|k| match split_key(k) {
+            (Some(host), name) => Some((host, name.to_string())),
+            (None, _) => None,
+        })
+        .collect();
+    let result = (|| {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("kdl.tmp");
+        std::fs::write(&tmp, serialize_remote_sessions(&sessions))?;
+        std::fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = result {
+        eprintln!("box: couldn't save remote sessions: {e}");
+    }
+}
+
+/// Forget the restored sessions on `host` that it no longer has.
+fn prune_restored(host: &str, running: &[String]) {
+    let gone: Vec<String> = {
+        let mut restored = RESTORED.lock().unwrap_or_else(|e| e.into_inner());
+        let (mine, others): (Vec<_>, Vec<_>) =
+            restored.drain(..).partition(|k| split_key(k).0.as_deref() == Some(host));
+        *restored = others;
+        mine.into_iter().filter(|k| !running.iter().any(|n| remote_key(host, n) == *k)).collect()
+    };
+    for key in gone {
+        forget_remote_session(&key);
+    }
 }
 
 fn is_started_remote_session(key: &str) -> bool {
@@ -476,7 +570,10 @@ pub fn create_remote_session(key: &str) -> Result<()> {
             .args(["--config", &config, "attach", "--create-background", name]),
         DELETE_TIMEOUT,
     )?;
-    for _ in 0..20 {
+    // Bounded by time rather than tries: each check is a round trip to the
+    // host, which can take half a second, and not every host shows it.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
         let panes = list_panes(key).unwrap_or_default();
         if let Some(welcome) = panes.iter().find(|p| p.is_plugin && p.plugin_url.as_deref() == Some("configuration")) {
             let _ = action(key, &["close-pane", "--pane-id", &welcome.qualified_id()]);
@@ -753,7 +850,10 @@ fn remote_names(fresh: bool) -> Vec<String> {
                     .and_then(|h| h.join().ok())
                     .and_then(|r| r.inspect_err(|e| eprintln!("box: listing sessions on {host}: {e:#}")).ok());
                 match (listed, previous(host)) {
-                    (Some(names), _) => (host.clone(), names, Instant::now()),
+                    (Some(names), _) => {
+                        prune_restored(host, &names);
+                        (host.clone(), names, Instant::now())
+                    }
                     (None, Some((_, old, _))) => (host.clone(), old.clone(), Instant::now()),
                     (None, None) => (host.clone(), vec![], Instant::now()),
                 }
@@ -825,6 +925,19 @@ fn running_sessions(out: &str) -> Vec<String> {
             (!words.any(|w| w.starts_with("(EXITED"))).then(|| name.to_string())
         })
         .collect()
+}
+
+/// The running sessions on `host`, for offering to attach to, with box's
+/// config and plugin brought up to date there so attaching can use them.
+pub fn list_remote_sessions(host: &str) -> Result<Vec<String>> {
+    let names = running_sessions(&session_lines_on(Some(host), REMOTE_TIMEOUT)?);
+    remote::sync(host)?;
+    Ok(names)
+}
+
+/// Bring box's config and plugin on `host` up to date.
+pub fn sync_remote_host(host: &str) -> Result<()> {
+    remote::sync(host)
 }
 
 /// Names of every session, including exited ones that can be resurrected.
@@ -1259,21 +1372,6 @@ pub fn reap_orphans() {
     }
 }
 
-/// Kill and delete every remote session Box started, all at once, since
-/// Box can't show them again after it restarts.
-pub fn kill_remote_sessions() {
-    let keys = REMOTE_SESSIONS.read().unwrap_or_else(|e| e.into_inner()).clone();
-    std::thread::scope(|scope| {
-        for key in &keys {
-            scope.spawn(move || {
-                if let Err(e) = delete_session(key) {
-                    eprintln!("box: killing {key}: {e:#}");
-                }
-            });
-        }
-    });
-}
-
 /// Kill this process's attach clients, so a client stuck on an
 /// unresponsive server doesn't outlive Box.
 pub fn kill_clients() {
@@ -1500,6 +1598,13 @@ mod tests {
         let args = ssh_target("user@example.com:2222");
         assert_eq!(args[args.len() - 3..], ["-p", "2222", "user@example.com"]);
         assert_eq!(ssh_target("pi").last().unwrap(), "pi");
+    }
+
+    #[test]
+    fn remembered_remote_sessions_round_trip() {
+        let sessions = vec![("user@example.com:2222".to_string(), "amber-river".to_string()), ("box-sprite".into(), "a \"b\"".into())];
+        assert_eq!(parse_remote_sessions(&serialize_remote_sessions(&sessions)), sessions);
+        assert!(parse_remote_sessions("nonsense {").is_empty());
     }
 
     #[test]

@@ -783,10 +783,10 @@ impl Workspace {
             }
         })
         .detach();
+        zellij::restore_remote_sessions();
         cx.on_app_quit(|_, _| {
             zellij::debug::event("box-quit", None, "");
             zellij::events::close_all();
-            zellij::kill_remote_sessions();
             zellij::kill_clients();
             async {}
         })
@@ -2940,7 +2940,7 @@ impl Workspace {
             RenameTarget::Pane { session, pane_id } => {
                 self.run_action(&session, vec!["rename-pane".into(), "--pane-id".into(), pane_id, "--".into(), name], cx);
             }
-            RenameTarget::RemoteHost => self.start_remote_session(name, cx),
+            RenameTarget::RemoteHost => self.pick_remote_session(name, cx),
             RenameTarget::SaveHost { address } => {
                 if let Err(e) = zellij::save_host(&name, &address) {
                     self.palette = Some(Palette::rename(RenameTarget::SaveHost { address }, name));
@@ -2994,12 +2994,10 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Start a session on the host at `address` (e.g.
-    /// `ssh://user@example.com`) and switch to it. Box shows the sessions it
-    /// starts this way until it quits, but not the host's other sessions.
-    /// The session is started in the background over ssh and attached to
-    /// once it's up.
-    fn start_remote_session(&mut self, address: String, cx: &mut Context<Self>) {
+    /// Offer the sessions running on the host at `address` (e.g.
+    /// `ssh://user@example.com`) to attach to, after New Session. They're
+    /// listed over ssh in the background while the picker is open.
+    fn pick_remote_session(&mut self, address: String, cx: &mut Context<Self>) {
         let host = match zellij::parse_host(&address) {
             Ok(host) => host,
             Err(e) => {
@@ -3008,7 +3006,77 @@ impl Workspace {
                 return;
             }
         };
-        let name = new_session_name(|n| self.sessions.iter().any(|s| s.name == format!("{host}:{n}")));
+        self.palette = Some(Palette::remote_session_picker(host.clone()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn({
+                let host = host.clone();
+                async move { zellij::list_remote_sessions(&host) }
+            });
+            let result = result.await;
+            let _ = this.update(cx, |this, cx| {
+                let listing = match result {
+                    Ok(names) => palette::RemoteListing::Loaded(
+                        names
+                            .into_iter()
+                            .map(|n| {
+                                let shown = this.sessions.iter().any(|s| s.name == format!("{host}:{n}"));
+                                (n, shown)
+                            })
+                            .collect(),
+                    ),
+                    Err(e) => palette::RemoteListing::Failed(format!("{e:#}")),
+                };
+                if let Some(palette) = &mut this.palette {
+                    palette.set_remote_sessions(&host, listing);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Show the running session `name` on `host` and switch to it.
+    fn attach_remote_session(&mut self, host: String, name: String, cx: &mut Context<Self>) {
+        let key = zellij::add_remote_session(&host, &name);
+        if self.sessions.iter().any(|s| s.name == key) {
+            self.activate(&key, cx);
+            return;
+        }
+        self.sessions.push(Session { name: key.clone(), tabs: vec![], stale: false, skipped: false });
+        self.session_entrances.insert(key.clone(), Instant::now());
+        self.pending_sessions.insert(key.clone());
+        self.creating.insert(key.clone());
+        self.edits += 1;
+        cx.notify();
+        // Attaching uses box's config on the host, which listing copied
+        // over; make sure it's there in case that failed.
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn({
+                let host = host.clone();
+                async move { zellij::sync_remote_host(&host) }
+            });
+            let result = result.await;
+            let _ = this.update(cx, |this, cx| {
+                this.creating.remove(&key);
+                if let Err(e) = result {
+                    eprintln!("box: setting up {host}: {e:#}");
+                }
+                this.activate(&key, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Start a new session on `host` (e.g. `user@example.com`) and switch
+    /// to it. Box shows the sessions it starts or attaches to on a host,
+    /// but not the host's other sessions, which keep running when Box
+    /// quits and can be attached to again. The session is
+    /// started in the background over ssh and attached to once it's up.
+    fn start_remote_session(&mut self, host: String, taken: Vec<String>, cx: &mut Context<Self>) {
+        let name = new_session_name(|n| {
+            taken.iter().any(|t| t == n) || self.sessions.iter().any(|s| s.name == format!("{host}:{n}"))
+        });
         let key = zellij::add_remote_session(&host, &name);
         self.sessions.push(Session { name: key.clone(), tabs: vec![], stale: false, skipped: false });
         self.session_entrances.insert(key.clone(), Instant::now());
@@ -3120,6 +3188,9 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move {
                     zellij::delete_session(&session)?;
+                    if zellij::is_remote(&session) {
+                        zellij::forget_remote_session(&session);
+                    }
                     zellij::list_sessions()
                 })
                 .await;
@@ -3283,6 +3354,8 @@ impl Workspace {
             palette::Outcome::NewSession(project) => Action::StartSession(project),
             palette::Outcome::NewRemoteSession(Some(address)) => Action::StartRemoteSession(address),
             palette::Outcome::NewRemoteSession(None) => Action::NewHost,
+            palette::Outcome::CreateRemoteSession { host, taken } => Action::CreateRemoteSession { host, taken },
+            palette::Outcome::AttachRemoteSession { host, name } => Action::AttachRemoteSession { host, name },
             palette::Outcome::Choose(choice) => Action::ChooseSetting(choice),
         };
         self.dispatch(action, cx);

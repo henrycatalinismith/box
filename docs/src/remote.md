@@ -8,9 +8,9 @@ Click the console icon at the bottom right of the sidebar and type the machine's
 ssh://user@example.com
 ```
 
-Box starts a new session there and switches to it. It appears in the sidebar, named after the machine, like `user@example.com:mellow-otter`. Box only shows the sessions it starts this way, not any others running on the machine.
+Box then lists the sessions already running there. Pick **New Session** at the top to start a new one, or pick a running session to attach to it. Either way it appears in the sidebar, named after the machine, like `user@example.com:mellow-otter`. Box only shows the sessions you start or attach to this way, not any others running on the machine.
 
-Quitting Box ends these sessions and everything running in them.
+Quitting Box leaves these sessions running. When Box starts again it shows them in the sidebar once the machine lists them. Closing one from the sidebar ends it on the machine.
 
 The other machine needs:
 

@@ -17,6 +17,8 @@ pub enum Action {
     NewRemoteSession,
     StartSession(Option<zellij::Project>),
     StartRemoteSession(String),
+    CreateRemoteSession { host: String, taken: Vec<String> },
+    AttachRemoteSession { host: String, name: String },
     NewHost,
     DeleteHost(String),
     ActivateSession(String),
@@ -86,7 +88,11 @@ impl Action {
     /// The session the action is about, if it names one.
     fn session(&self) -> Option<&str> {
         match self {
-            Action::StartRemoteSession(_) | Action::NewHost | Action::DeleteHost(_) => None,
+            Action::StartRemoteSession(_)
+            | Action::CreateRemoteSession { .. }
+            | Action::AttachRemoteSession { .. }
+            | Action::NewHost
+            | Action::DeleteHost(_) => None,
             Action::ActivateSession(s)
             | Action::ToggleCollapsed(s)
             | Action::RenameSession(s)
@@ -194,7 +200,9 @@ impl Workspace {
             Action::NewSession => self.new_session(cx),
             Action::NewRemoteSession => self.new_remote_session(cx),
             Action::StartSession(project) => self.start_session(project, cx),
-            Action::StartRemoteSession(address) => self.start_remote_session(address, cx),
+            Action::StartRemoteSession(address) => self.pick_remote_session(address, cx),
+            Action::CreateRemoteSession { host, taken } => self.start_remote_session(host, taken, cx),
+            Action::AttachRemoteSession { host, name } => self.attach_remote_session(host, name, cx),
             Action::NewHost => self.new_host(cx),
             Action::DeleteHost(name) => self.delete_host(&name, cx),
             Action::ActivateSession(name) => self.activate(&name, cx),

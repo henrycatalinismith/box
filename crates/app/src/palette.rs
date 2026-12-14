@@ -41,6 +41,9 @@ pub struct Palette {
     pub projects: Option<Vec<zellij::Project>>,
     /// When set, the palette picks the host for a new remote session.
     pub hosts: Option<Vec<zellij::SavedHost>>,
+    /// When set, the palette picks a session on a remote host to attach
+    /// to, or a new one.
+    pub remote_sessions: Option<RemoteSessions>,
     /// When set, the palette is the settings menu or one of its pickers.
     pub menu: Option<Menu>,
     /// Installed monospace fonts, for the font picker.
@@ -240,8 +243,26 @@ pub enum Item<'a> {
     Project(&'a zellij::Project),
     NewHost,
     SavedHost(&'a zellij::SavedHost),
+    NewRemoteSession,
+    /// A running session on the host, and whether Box already shows it.
+    RemoteSession(&'a str, bool),
     Setting(Setting),
     Choice(Choice),
+}
+
+/// The sessions on a host, as offered by the remote session picker.
+#[derive(Clone)]
+pub struct RemoteSessions {
+    pub host: String,
+    pub sessions: RemoteListing,
+}
+
+#[derive(Clone)]
+pub enum RemoteListing {
+    Loading,
+    /// Each running session, and whether Box already shows it.
+    Loaded(Vec<(String, bool)>),
+    Failed(String),
 }
 
 #[derive(Clone, Debug)]
@@ -266,6 +287,11 @@ pub enum Outcome {
     NewSession(Option<zellij::Project>),
     /// Start a remote session on a saved host's address, or ask for one.
     NewRemoteSession(Option<String>),
+    /// Start a new session on `host`, not named any of `taken`, the
+    /// sessions already running there.
+    CreateRemoteSession { host: String, taken: Vec<String> },
+    /// Attach to the running session `name` on `host`.
+    AttachRemoteSession { host: String, name: String },
     /// Delete the saved host with this name.
     DeleteHost(String),
     OpenPicker(Setting),
@@ -296,6 +322,20 @@ impl Palette {
     /// Picks the host for a new remote session, starting on New Host.
     pub fn host_picker(hosts: Vec<zellij::SavedHost>) -> Self {
         Self { hosts: Some(hosts), ..Default::default() }
+    }
+
+    /// Picks a session on `host` to attach to, starting on New Session.
+    /// Its sessions are `Loading` until `set_remote_sessions`.
+    pub fn remote_session_picker(host: String) -> Self {
+        Self { remote_sessions: Some(RemoteSessions { host, sessions: RemoteListing::Loading }), ..Default::default() }
+    }
+
+    /// Fill in the remote session picker for `host`, if it's still open.
+    pub fn set_remote_sessions(&mut self, host: &str, sessions: RemoteListing) {
+        if let Some(r) = self.remote_sessions.as_mut().filter(|r| r.host == host) {
+            r.sessions = sessions;
+            self.selected = self.selected.min(self.results().len().saturating_sub(1));
+        }
     }
 
     /// The settings menu, starting on `selected`.
@@ -363,7 +403,7 @@ impl Palette {
             (Some(RenameTarget::SaveHost { .. }), _) => (crate::REMOTE_ICON, "Save Remote Host"),
             (_, Some(c)) => ("\u{f0026}", c.target.label()),
             _ if self.projects.is_some() => ("\u{f0415}", "New Session"),
-            _ if self.hosts.is_some() => (crate::REMOTE_ICON, "New Remote Session"),
+            _ if self.hosts.is_some() || self.remote_sessions.is_some() => (crate::REMOTE_ICON, "New Remote Session"),
             _ => ("\u{f0633}", "Command Palette"),
         }
     }
@@ -401,6 +441,23 @@ impl Palette {
                 )
                 .collect();
         }
+        if let Some(remote) = &self.remote_sessions {
+            let q = self.query.to_lowercase();
+            let new = "new session".contains(&q).then_some(Item::NewRemoteSession);
+            let sessions: &[(String, bool)] = match &remote.sessions {
+                RemoteListing::Loaded(s) => s,
+                _ => &[],
+            };
+            return new
+                .into_iter()
+                .chain(
+                    sessions
+                        .iter()
+                        .filter(|(name, _)| name.to_lowercase().contains(&q))
+                        .map(|(name, shown)| Item::RemoteSession(name, *shown)),
+                )
+                .collect();
+        }
         if let Some(confirm) = &self.close_confirm {
             let q = self.query.to_lowercase();
             let mut items: Vec<_> = confirm
@@ -427,6 +484,18 @@ impl Palette {
             Some(Item::Project(project)) => Outcome::NewSession(Some((*project).clone())),
             Some(Item::NewHost) => Outcome::NewRemoteSession(None),
             Some(Item::SavedHost(host)) => Outcome::NewRemoteSession(Some(host.address.clone())),
+            Some(Item::NewRemoteSession) => {
+                let remote = self.remote_sessions.as_ref();
+                let taken = match remote.map(|r| &r.sessions) {
+                    Some(RemoteListing::Loaded(s)) => s.iter().map(|(n, _)| n.clone()).collect(),
+                    _ => vec![],
+                };
+                Outcome::CreateRemoteSession { host: remote.map(|r| r.host.clone()).unwrap_or_default(), taken }
+            }
+            Some(Item::RemoteSession(name, _)) => Outcome::AttachRemoteSession {
+                host: self.remote_sessions.as_ref().map(|r| r.host.clone()).unwrap_or_default(),
+                name: name.to_string(),
+            },
             Some(Item::Setting(s)) => Outcome::OpenPicker(*s),
             Some(Item::Choice(c)) => Outcome::Choose(c.clone()),
             None => Outcome::Handled,
@@ -554,6 +623,9 @@ pub fn render(
                 (_, Some(c)) => c.target.question(),
                 _ if palette.projects.is_some() => "New session".to_string(),
                 _ if palette.hosts.is_some() => "Search hosts".to_string(),
+                _ if palette.remote_sessions.is_some() => {
+                    format!("Sessions on {}", palette.remote_sessions.as_ref().map_or("", |r| r.host.as_str()))
+                }
                 _ if palette.menu == Some(Menu::Settings) => "Search settings".to_string(),
                 _ if matches!(palette.menu, Some(Menu::Picker(Setting::Theme(_)))) => "Search themes".to_string(),
                 _ if palette.menu == Some(Menu::Picker(Setting::Font)) => "Search fonts".to_string(),
@@ -589,6 +661,7 @@ pub fn render(
             Some(Menu::Picker(_)) => "No matches",
             None if palette.projects.is_some() => "No matching sessions",
             None if palette.hosts.is_some() => "No matching hosts",
+            None if palette.remote_sessions.is_some() => "No matching sessions",
             None => "No matching commands",
         };
         list = list.child(div().px_3().py_2().text_sm().text_color(rgb(crate::config::theme().muted_text)).child(empty));
@@ -638,6 +711,12 @@ pub fn render(
                 row.child(highlighted(&project.name, substring_range(&palette.query, &project.name).into_iter().collect(), accent))
             }
             Item::NewHost => row.child(highlighted("New Host", substring_range(&palette.query, "New Host").into_iter().collect(), accent)),
+            Item::NewRemoteSession => {
+                row.child(highlighted("New Session", substring_range(&palette.query, "New Session").into_iter().collect(), accent))
+            }
+            Item::RemoteSession(name, shown) => row
+                .child(highlighted(name, substring_range(&palette.query, name).into_iter().collect(), accent))
+                .when(*shown, |d| d.child(div().text_xs().text_color(muted).child("Open"))),
             Item::SavedHost(host) => {
                 let group = SharedString::from(format!("palette-host-{i}"));
                 let delete = on_delete.clone();
@@ -690,6 +769,14 @@ pub fn render(
         list = list.child(
             div().when(separate, |d| d.mt_1().pt_1p5().border_t_1().border_color(rgb(theme.panel_border))).child(row),
         );
+    }
+    let note = match palette.remote_sessions.as_ref().map(|r| &r.sessions) {
+        Some(RemoteListing::Loading) => Some("Looking for sessions…".to_string()),
+        Some(RemoteListing::Failed(e)) => Some(format!("Couldn't list sessions: {e}")),
+        _ => None,
+    };
+    if let Some(note) = note {
+        list = list.child(div().px_3().py_2().text_xs().text_color(rgb(crate::config::theme().muted_text)).child(note));
     }
 
     let theme = crate::config::theme();
