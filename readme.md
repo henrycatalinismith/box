@@ -1,6 +1,10 @@
-# box
+<p align="center">
+  <img src="assets/about-icon.png" alt="" width="160" height="160">
+</p>
 
-A native macOS client for [Zellij](https://zellij.dev) built on GPUI
+<h1 align="center">box</h1>
+
+<p align="center">A native macOS client for <a href="https://zellij.dev">Zellij</a> built on GPUI</p>
 
 ![Box with sessions, agent tabs and a split pane](docs/src/screenshots/box.webp)
 
