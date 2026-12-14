@@ -594,6 +594,10 @@ struct Workspace {
     debug_tab: Option<debug_view::DebugTab>,
     debug_filter: debug_view::LogFilter,
     debug_log_scroll: gpui::ScrollHandle,
+    sidebar_scroll: gpui::ScrollHandle,
+    /// The focused tab changed and should be scrolled into view once its
+    /// row has been painted.
+    reveal_focus: bool,
     /// The log lines last shown, by their place in the log.
     debug_log_shown: Vec<u64>,
     /// Selected log lines, by their place in the log: where the selection
@@ -1065,6 +1069,8 @@ impl Workspace {
             debug_tab: None,
             debug_filter: debug_view::LogFilter::default(),
             debug_log_scroll: gpui::ScrollHandle::new(),
+            sidebar_scroll: gpui::ScrollHandle::new(),
+            reveal_focus: false,
             debug_log_shown: Vec::new(),
             debug_log_selection: None,
             debug_log_dragging: false,
@@ -2671,6 +2677,38 @@ impl Workspace {
         let to = focus.as_ref().and_then(|f| self.painted_row(f));
         self.focus_slide = from.zip(to).map(|(from, _)| (from, Instant::now()));
         self.drawn_focus = focus;
+        self.reveal_focus = true;
+    }
+
+    /// Scroll the sidebar the least distance that shows the whole focused
+    /// tab, once it has been painted.
+    fn reveal_focused_tab(&mut self) {
+        if !self.reveal_focus {
+            return;
+        }
+        let Some(focus) = self.drawn_focus.as_ref() else {
+            self.reveal_focus = false;
+            return;
+        };
+        let Some(row) = self.tab_bounds.borrow().get(focus).copied() else { return };
+        let view = self.sidebar_scroll.bounds();
+        if view.size.height <= px(0.0) {
+            return;
+        }
+        self.reveal_focus = false;
+        let margin = px(4.0);
+        let offset = self.sidebar_scroll.offset();
+        let (top, bottom) = (row.top() - margin, row.bottom() + margin);
+        let shift = if top < view.top() {
+            view.top() - top
+        } else if bottom > view.bottom() {
+            view.bottom() - bottom
+        } else {
+            return;
+        };
+        let max = self.sidebar_scroll.max_offset().height;
+        let y = (offset.y + shift).min(px(0.0)).max(-max);
+        self.sidebar_scroll.set_offset(point(offset.x, y));
     }
 
     fn tab_entering(&self) -> bool {
@@ -4342,6 +4380,7 @@ impl Workspace {
                     .id("sidebar")
                     .flex_1()
                     .overflow_y_scroll()
+                    .track_scroll(&self.sidebar_scroll)
                     .on_drop(cx.listener(|this, _: &DraggedTab, _, cx| this.drop_tab(cx)))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -5443,6 +5482,10 @@ impl Render for Workspace {
         }
         self.note_departures();
         self.note_focus();
+        self.reveal_focused_tab();
+        if self.reveal_focus {
+            window.request_animation_frame();
+        }
         self.check_find_target(cx);
         if self.focus_slide.is_some() {
             window.request_animation_frame();
