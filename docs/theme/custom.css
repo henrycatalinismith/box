@@ -227,6 +227,10 @@ table {
     text-align: center;
 }
 
+.showcase + .feature {
+    margin-top: 12rem;
+}
+
 .feature p {
     margin: 0;
     line-height: 1.6;
@@ -269,5 +273,9 @@ body:has(.hero) .menu-title {
 
     .showcase {
         margin: 0 0 3rem;
+    }
+
+    .showcase + .feature {
+        margin-top: 7.5rem;
     }
 }

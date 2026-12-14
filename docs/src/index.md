@@ -30,3 +30,11 @@ Download for macOS
 <div class="showcase">
 <img src="screenshots/activity.webp" alt="The sidebar's activity view, showing which tabs are busy across every session">
 </div>
+
+<div class="feature">
+<p><strong>Still Zellij underneath.</strong> You can open your Box sessions from another terminal with <code>zellij attach</code>, in a browser with <code>zellij web</code>, or over SSH. Or connect Box to a Zellij server on a remote machine via SSH.</p>
+</div>
+
+<div class="showcase">
+<img src="screenshots/web.webp" alt="The same session in Zellij's web client">
+</div>

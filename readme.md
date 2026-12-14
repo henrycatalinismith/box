@@ -20,18 +20,6 @@ Box draws its own chrome using  instead of relying on Zellij's TUIs
 
 ![The sidebar's activity view](docs/src/screenshots/activity.webp)
 
-## Still Zellij underneath
-
-Box talks to an ordinary Zellij server. You can open the same session from another terminal with `zellij attach`, in a browser with `zellij web`, or over SSH, and your programs keep running after Box quits.
-
-These are the same live session, in Box and in Zellij's web client:
-
-| In box | In `zellij web` |
-| --- | --- |
-| ![The box session in Box](docs/src/screenshots/box.webp) | ![The same session in the zellij web client](docs/src/screenshots/web.webp) |
-
-Box hides Zellij's compact bar in its own window, but other clients still see it.
-
 ## Installing
 
 ```sh
