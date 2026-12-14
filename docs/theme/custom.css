@@ -198,7 +198,7 @@ table {
 .venn {
     --line: color-mix(in srgb, var(--fg) 30%, transparent);
     max-width: 40em;
-    margin: 0 auto 4rem;
+    margin: 12rem auto;
     text-align: center;
 }
 
@@ -218,6 +218,23 @@ table {
 }
 
 .venn p strong {
+    color: var(--fg);
+}
+
+.feature {
+    max-width: 40em;
+    margin: 0 auto 2.5rem;
+    text-align: center;
+}
+
+.feature p {
+    margin: 0;
+    line-height: 1.6;
+    text-wrap: pretty;
+    color: color-mix(in srgb, var(--fg) 70%, transparent);
+}
+
+.feature p strong {
     color: var(--fg);
 }
 
@@ -245,6 +262,11 @@ body:has(.hero) .menu-title {
 }
 
 @media (max-width: 700px) {
+    .venn {
+        margin-top: 7.5rem;
+        margin-bottom: 7.5rem;
+    }
+
     .showcase {
         margin: 0 0 3rem;
     }

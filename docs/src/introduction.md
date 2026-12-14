@@ -22,3 +22,11 @@ Download for macOS
 <p><strong>Love Zellij?</strong> But not the config tinkering or the modes and key chords? <strong>Love Rex?</strong> But not the part where it's closed source and VC&#8209;funded? <strong>Box is for you.</strong> It's Zellij under the hood, a beautiful native interface on top, and open source all the way through.</p>
 <img src="venn.svg" alt="Venn diagram with two circles, open source and native macOS UI. Zellij is open source, Rex has a native macOS UI, and Box, in the overlap, is both.">
 </div>
+
+<div class="feature">
+<p><strong>See what's running, everywhere.</strong> Builds, test runs, agents: any program can report its status with OSC 7501, and Box shows which tabs are busy and which need your attention.</p>
+</div>
+
+<div class="showcase">
+<img src="screenshots/activity.webp" alt="The sidebar's activity view, showing which tabs are busy across every session">
+</div>
