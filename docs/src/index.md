@@ -3,7 +3,7 @@
 <h1>Box</h1>
 <p>A native macOS client for Zellij</p>
 <div class="actions">
-<a class="download" href="https://github.com/henrycatalinismith/box/releases/latest/download/Box.zip">
+<a class="download" href="installation.html">
 <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
 Download for macOS
 </a>
