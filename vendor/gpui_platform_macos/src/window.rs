@@ -272,6 +272,11 @@ unsafe fn build_classes() {
                 sel!(characterIndexForPoint:),
                 character_index_for_point as extern "C" fn(_, Sel, NSPoint) -> NSUInteger,
             );
+            decl.add_method(
+                sel!(accessibilityFocusedUIElement),
+                accessibility_focused_ui_element as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+
             native_views::add_view_methods(&mut decl);
             crate::quick_look::add_view_methods(&mut decl);
             decl.register()
@@ -3999,6 +4004,23 @@ extern "C" fn view_did_change_effective_appearance(this: &AnyObject, _: Sel) {
         // AppKit can relayout the standard traffic light buttons as part of
         // applying a new appearance, so reapply GPUI's custom position.
         state.lock().move_traffic_light();
+    }
+}
+
+/// AccessKit answers which element is focused from the window's content
+/// view, but AppKit asks the first responder, which is this view inside
+/// it. Without passing the question on, assistive technology is told the
+/// window itself is focused and doesn't follow focus inside it.
+extern "C" fn accessibility_focused_ui_element(this: &AnyObject, _: Sel) -> *mut AnyObject {
+    unsafe {
+        let superview: *mut AnyObject = msg_send![this, superview];
+        if !superview.is_null() {
+            let focused: *mut AnyObject = msg_send![superview, accessibilityFocusedUIElement];
+            if !focused.is_null() {
+                return focused;
+            }
+        }
+        msg_send![super(this, class!(NSView)), accessibilityFocusedUIElement]
     }
 }
 
