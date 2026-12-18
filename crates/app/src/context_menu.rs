@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, MouseButton, Pixels, Point, SharedString, anchored, deferred, div, prelude::*, px, rgb};
+use gpui::{AnyElement, MouseButton, Pixels, Point, Role, SharedString, anchored, deferred, div, prelude::*, px, rgb};
 
 use crate::action::Action;
 
@@ -28,6 +28,7 @@ pub fn render(
     let on_pick = Rc::new(on_pick);
     let mut list = div()
         .id("context-menu")
+        .role(Role::Menu)
         .min_w(px(180.0))
         .p_1()
         .flex()
@@ -46,6 +47,8 @@ pub fn render(
         list = list.child(
             div()
                 .id(SharedString::from(format!("context-menu-{i}")))
+                .role(Role::MenuItem)
+                .aria_label(*label)
                 .px_3()
                 .py_1()
                 .rounded_md()

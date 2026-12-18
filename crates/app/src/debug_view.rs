@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use gpui::{Bounds, Context, Hsla, Pixels, SharedString, div, point, prelude::*, px, rgb, size};
+use gpui::{Bounds, Context, Hsla, Pixels, Role, SharedString, Toggled, div, point, prelude::*, px, rgb, size};
 use zellij::debug::{Entry, Outcome};
 
 use crate::Workspace;
@@ -314,6 +314,9 @@ impl Workspace {
         };
         let open = self.debug_log_menu == Some(menu);
         let button = filter_button(&format!("debug-menu-{label}"), hidden_count > 0)
+            .role(Role::Button)
+            .aria_label(format!("{label}: {summary}"))
+            .aria_expanded(open)
             .child(format!("{label}: {summary}"))
             .child(crate::nerd_icon(crate::CHEVRON_DOWN_ICON))
             .on_mouse_down(
@@ -333,6 +336,9 @@ impl Workspace {
             let id = SharedString::from(format!("debug-menu-{label}-{option}"));
             div()
                 .id(id)
+                .role(Role::MenuItemCheckBox)
+                .aria_label(option.clone())
+                .aria_toggled(if shown { Toggled::True } else { Toggled::False })
                 .flex()
                 .items_center()
                 .gap_2()
@@ -375,6 +381,8 @@ impl Workspace {
             d.child(gpui::deferred(
                 div()
                     .id(SharedString::from(format!("debug-menu-list-{label}")))
+                    .role(Role::Menu)
+                    .aria_label(label)
                     .occlude()
                     .absolute()
                     .top_full()
@@ -441,6 +449,9 @@ impl Workspace {
             .child(self.render_log_menu(LogMenu::Types, TYPES.map(String::from).to_vec(), cx))
             .child(
                 filter_button("debug-slow", filter.slow)
+                    .role(Role::CheckBox)
+                    .aria_label("Slow")
+                    .aria_toggled(if filter.slow { Toggled::True } else { Toggled::False })
                     .child(nerd_check(filter.slow))
                     .child("Slow")
                     .on_click(cx.listener(|this, _, _, cx| {

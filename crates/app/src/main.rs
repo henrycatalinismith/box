@@ -30,6 +30,7 @@ use gpui::{
     App, Bounds, ClipboardItem, ElementInputHandler, EntityInputHandler, UTF16Selection, Context, KeyBinding, Menu, MenuItem, SystemMenuType, actions, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, rgb, size, linear_gradient, linear_color_stop, Rgba,
+    Role, Toggled,
 };
 use commands::CommandId;
 use action::Action;
@@ -3681,8 +3682,47 @@ impl Workspace {
             name: look.name.to_string(),
             width: self.sidebar_width - 16.0,
         });
+        let state = if suspended {
+            Some("suspended")
+        } else if busy {
+            Some("working")
+        } else {
+            match self.tab_activity(&session.name, tab) {
+                Some(zellij::Activity::Blocked) => Some(match tab.alert() {
+                    Some(zellij::Alert::Failed) => "failed",
+                    Some(zellij::Alert::Permission) => "needs permission",
+                    Some(zellij::Alert::Auth) => "needs authentication",
+                    Some(zellij::Alert::Question) => "has a question",
+                    _ => "blocked",
+                }),
+                Some(zellij::Activity::Done) if self.worked.contains(&(session.name.clone(), tab_id)) => Some("done"),
+                _ => None,
+            }
+        };
+        let description = [
+            look.detail.as_ref().map(|d| d.to_string()),
+            show_session.then(|| session.name.clone()),
+            state.map(String::from),
+            diff.map(|(a, r)| format!("{a} lines added, {r} removed")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ");
+        let nav_shortcut = self
+            .nav_order()
+            .iter()
+            .position(|(s, id)| *s == session.name && *id == tab_id)
+            .filter(|i| *i < 9)
+            .map(|i| format!("⌘{}", i + 1));
+        let tab_name = look.name.to_string();
         div()
             .id(SharedString::from(format!("tab-{}-{tab_id}", session.name)))
+            .role(Role::Tab)
+            .aria_label(tab_name.clone())
+            .aria_selected(selected)
+            .when(!description.is_empty(), |d| d.aria_description(description))
+            .when_some(nav_shortcut, |d, s| d.aria_keyshortcuts(s))
             .relative()
             .top(px(shift))
             .left(px((1.0 - entrance) * TAB_ENTER_OFFSET))
@@ -3734,6 +3774,7 @@ impl Workspace {
                         .cursor_pointer()
                         .hover(|d| d.opacity(0.75))
                         .with_tooltip("Run", None)
+                        .aria_label(format!("Run {tab_name}"))
                         .child(nerd_badge(look.icon, look.badge))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -3880,14 +3921,14 @@ impl Workspace {
                     })
                     .when(launcher && !suspended, |d| {
                         let name = session.name.clone();
-                        d.child(nerd_icon_button(format!("suspend-{}-{tab_id}", session.name), PAUSE_ICON, "Suspend", None).on_click(
+                        d.child(nerd_icon_button(format!("suspend-{}-{tab_id}", session.name), PAUSE_ICON, "Suspend", None).aria_label(format!("Suspend {tab_name}")).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.dispatch(Action::ToggleSuspended { session: name.clone(), tab_id }, cx);
                             }),
                         ))
                     })
-                    .child(icon_button(format!("close-{}-{tab_id}", session.name), "×", "Close Tab", None).on_click(
+                    .child(icon_button(format!("close-{}-{tab_id}", session.name), "×", "Close Tab", None).aria_label(format!("Close {tab_name}")).on_click(
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.dispatch(Action::CloseTab { session: name.clone(), tab_id }, cx);
@@ -3953,6 +3994,11 @@ impl Workspace {
             list = list.child(
                 div()
                     .id(SharedString::from(format!("session-{name}{}", if leaving < 1.0 { "-leaving" } else { "" })))
+                    .role(Role::Heading)
+                    .aria_level(2)
+                    .aria_label(name.clone())
+                    .aria_expanded(!collapsed)
+                    .when(self.is_stuck(&session.name), |d| d.aria_description("not responding"))
                     .relative()
                     .left(px((1.0 - entrance) * TAB_ENTER_OFFSET))
                     .when(entrance < 1.0, |d| d.opacity(entrance))
@@ -3994,6 +4040,7 @@ impl Workspace {
                                 .group_hover(group, |s| s.visible())
                                 .child(
                                     nerd_icon_button(format!("new-tab-{name}"), ADD_ICON, "New Tab", None)
+                                        .aria_label(format!("New Tab in {name}"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.dispatch(Action::NewTab(new_tab_name.clone()), cx);
@@ -4006,6 +4053,8 @@ impl Workspace {
                                         if collapsed { "Expand" } else { "Collapse" },
                                         None,
                                     )
+                                    .aria_label(format!("{} {name}", if collapsed { "Expand" } else { "Collapse" }))
+                                    .aria_expanded(!collapsed)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.dispatch(Action::ToggleCollapsed(toggle_name.clone()), cx);
@@ -4070,6 +4119,10 @@ impl Workspace {
         let theme = crate::config::theme();
         let mut rows = div().flex().flex_col().gap_0p5().child(
             div()
+                .id("debug-session")
+                .role(Role::Heading)
+                .aria_level(2)
+                .aria_label(debug_view::SESSION)
                 .pl(px(TAB_PADDING_X))
                 .pr_2()
                 .py_1()
@@ -4090,6 +4143,10 @@ impl Workspace {
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("debug-tab-{}", tab.id())))
+                    .role(Role::Tab)
+                    .aria_label(tab.name())
+                    .aria_selected(selected)
+                    .when_some(shortcut, |d, n| d.aria_keyshortcuts(format!("⌘{n}")))
                     .relative()
                     .flex()
                     .items_center()
@@ -4202,7 +4259,7 @@ impl Workspace {
                     .py_1()
                     .text_xs()
                     .text_color(rgb(crate::config::theme().muted_text))
-                    .child("No agent activity"),
+                    .child(gpui::text!(id = "no-activity", "No agent activity")),
             );
         }
         let mut current = None;
@@ -4216,6 +4273,10 @@ impl Workspace {
                 };
                 list = list.child(
                     div()
+                        .id(SharedString::from(format!("activity-{label}")))
+                        .role(Role::Heading)
+                        .aria_level(2)
+                        .aria_label(label)
                         .flex()
                         .items_center()
                         .gap_1p5()
@@ -4321,7 +4382,7 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .text_color(rgb(crate::config::theme().muted_text))
-                .child("No zellij session")
+                .child(gpui::text!(id = "no-session", "No zellij session"))
                 .into_any_element(),
         }
     }
@@ -4332,6 +4393,8 @@ impl Workspace {
         let button = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
+                .role(Role::Button)
+                .aria_label(label)
                 .px_3()
                 .py_1()
                 .rounded_md()
@@ -4356,11 +4419,12 @@ impl Workspace {
                     .flex_col()
                     .gap_3()
                     .text_color(rgb(theme.tab_text))
-                    .child(div().text_lg().text_color(rgb(theme.tab_text_bright)).child("Zellij isn't installed"))
-                    .child(div().text_sm().child(
+                    .child(div().text_lg().text_color(rgb(theme.tab_text_bright)).child(gpui::text!(id = "zellij-missing-title", "Zellij isn't installed")))
+                    .child(div().text_sm().child(gpui::text!(
+                        id = "zellij-missing-body",
                         "Box runs your sessions in Zellij, so it needs Zellij installed. Install it with Homebrew, \
-                         and Box will carry on as soon as it's there.",
-                    ))
+                         and Box will carry on as soon as it's there."
+                    )))
                     .child(
                         div()
                             .flex()
@@ -4378,7 +4442,7 @@ impl Workspace {
                                     .font_family(crate::config::get().font_family.clone())
                                     .text_sm()
                                     .text_color(rgb(theme.tab_text_bright))
-                                    .child(install),
+                                    .child(gpui::text!(id = "zellij-install-command", install)),
                             )
                             .child(button("zellij-copy-install", "Copy").on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(install.into()))
@@ -4402,8 +4466,8 @@ impl Workspace {
                             .pt_2()
                             .text_xs()
                             .text_color(rgb(theme.muted_text))
-                            .child("Box looked for it in:")
-                            .children(env::zellij_search_dirs().into_iter().map(|d| div().pl_2().child(d))),
+                            .child(gpui::text!(id = "zellij-search-heading", "Box looked for it in:"))
+                            .children(env::zellij_search_dirs().into_iter().enumerate().map(|(i, d)| div().pl_2().child(gpui::text!(id = ("zellij-search-dir", i), d)))),
                     ),
             )
             .into_any_element()
@@ -4412,10 +4476,16 @@ impl Workspace {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = if self.activity_view { self.render_activity_list(cx) } else { self.render_session_list(cx) };
         if let Some(err) = crate::config::error() {
-            list = list.child(div().p_2().text_xs().text_color(rgb(crate::config::theme().error)).child(err));
+            list = list.child(div().p_2().text_xs().text_color(rgb(crate::config::theme().error)).child(gpui::text!(id = "config-error", err)));
         }
-        for err in self.poll_error.iter().chain(&self.slow_zellij_note()).chain(&self.error) {
-            list = list.child(div().p_2().text_xs().text_color(rgb(crate::config::theme().error)).child(err.clone()));
+        for (i, err) in self.poll_error.iter().chain(&self.slow_zellij_note()).chain(&self.error).enumerate() {
+            list = list.child(
+                div()
+                    .p_2()
+                    .text_xs()
+                    .text_color(rgb(crate::config::theme().error))
+                    .child(gpui::text!(id = ("sidebar-error", i), err.clone())),
+            );
         }
 
         // Top padding moves the centre of the rest of the header down to the
@@ -4482,6 +4552,8 @@ impl Workspace {
             .child(
                 div()
                     .id("sidebar")
+                    .role(Role::TabList)
+                    .aria_label(if self.activity_view { "Activity" } else { "Sessions" })
                     .flex_1()
                     .overflow_y_scroll()
                     .track_scroll(&self.sidebar_scroll)
@@ -4772,7 +4844,10 @@ fn shortcut_label(command: Option<CommandId>) -> Option<String> {
 fn tooltip(el: gpui::Stateful<gpui::Div>, label: SharedString, shortcut: Option<String>, above: bool) -> gpui::Stateful<gpui::Div> {
     let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let measured = bounds.clone();
-    el.relative()
+    el.role(Role::Button)
+        .aria_label(label.clone())
+        .when_some(shortcut.clone(), |d, s| d.aria_keyshortcuts(s))
+        .relative()
         .child(
             gpui::canvas(move |b, _, _| measured.set(b), |_, _, _, _| {})
                 .absolute()
@@ -4934,8 +5009,13 @@ impl Workspace {
             }),
             None => self.active_tab().map(|(_, tab)| tab_presentation(tab)),
         };
+        let title_label = look.as_ref().map(|l| match &l.detail {
+            Some(d) => format!("{} — {d}", l.name),
+            None => l.name.to_string(),
+        });
         div()
             .id("pane-title")
+            .when_some(title_label, |d, label| d.role(Role::Heading).aria_level(1).aria_label(label))
             .h(px(28.0))
             .flex_none()
             .flex()
@@ -5086,8 +5166,16 @@ impl Workspace {
                 let title_height = px(PANE_TITLE_HEIGHT);
                 let left = self.pane_boxes.targets.get(&pane.id).map_or(bounds.origin.x, |b| b.origin.x);
                 let under_controls = at_window_top && pane.pane_x == 0 && !self.sidebar_visible;
+                let pane_name = look.name.to_string();
                 let title = div()
                     .id(SharedString::from(format!("pane-title-{pane_id}")))
+                    .role(Role::Heading)
+                    .aria_level(1)
+                    .aria_label(match &look.detail {
+                        Some(d) => format!("{} — {d}", look.name),
+                        None => look.name.to_string(),
+                    })
+                    .when(pane.is_focused, |d| d.aria_description("focused"))
                     .h(title_height)
                     .flex_none()
                     .flex()
@@ -5161,6 +5249,7 @@ impl Workspace {
                             })
                             .child(
                                 nerd_icon_button(format!("pane-split-right-{pane_id}"), SPLIT_RIGHT_ICON, "Split Right", pane.is_focused.then_some(CommandId::SplitRight))
+                                    .aria_label(format!("Split {pane_name} Right"))
                                     .flex_none()
                                     .size(title_height.min(px(20.0)))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -5171,6 +5260,7 @@ impl Workspace {
                             )
                             .child(
                                 nerd_icon_button(format!("pane-split-down-{pane_id}"), SPLIT_DOWN_ICON, "Split Down", pane.is_focused.then_some(CommandId::SplitDown))
+                                    .aria_label(format!("Split {pane_name} Down"))
                                     .flex_none()
                                     .size(title_height.min(px(20.0)))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -5183,6 +5273,7 @@ impl Workspace {
                                 let (icon, name) = zoom_look(pane.is_fullscreen);
                                 d.child(
                                     nerd_icon_button(format!("pane-zoom-{pane_id}"), icon, name, pane.is_focused.then_some(CommandId::ToggleZoom))
+                                        .aria_label(format!("{name}: {pane_name}"))
                                         .flex_none()
                                         .size(title_height.min(px(20.0)))
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -5194,6 +5285,7 @@ impl Workspace {
                             })
                             .child(
                                 nerd_icon_button(format!("pane-close-{pane_id}"), CLOSE_ICON, "Close Pane", pane.is_focused.then_some(CommandId::CloseTab))
+                                    .aria_label(format!("Close Pane {pane_name}"))
                                     .flex_none()
                                     .size(title_height.min(px(20.0)))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -5240,12 +5332,18 @@ impl Workspace {
         let toggle = |id: &str, icon: &'static str, label: &str, shortcut: &str, on: bool| {
             nerd_icon_button(id.into(), icon, "", None)
                 .with_tooltip_shortcut(label.to_string(), Some(shortcut.to_string()))
+                .aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .flex_none()
                 .size(px(22.0))
                 .rounded(px(4.0))
                 .when(on, |d| d.bg(rgb(theme.panel_selected_bg)).text_color(rgb(theme.accent)))
         };
         let input = div()
+            .id("find-input")
+            .role(Role::SearchInput)
+            .aria_label("Find in pane")
+            .aria_value(find.query.clone())
+            .when(self.palette.is_none() && self.closing_palette.is_none(), |d| d.aria_active_descendant())
             .flex_1()
             .min_w_0()
             .flex()
@@ -5267,6 +5365,8 @@ impl Workspace {
             });
         let bar = div()
             .id("find-bar")
+            .role(Role::Search)
+            .aria_label("Find")
             .absolute()
             .map(|d| match pane {
                 Some(b) => d
@@ -5619,7 +5719,10 @@ impl Render for Workspace {
         let sidebar_view = gpui::AnyView::from(self.sidebar_view.clone());
 
         div()
+            .id("workspace")
             .track_focus(&self.focus)
+            .role(Role::Terminal)
+            .aria_label(self.active_tab().map_or("Terminal".to_string(), |(_, tab)| tab_presentation(tab).name.to_string()))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, window, cx| {
                 this.update_hovered_link(window.mouse_position(), &e.modifiers, cx);
@@ -5690,9 +5793,15 @@ impl Render for Workspace {
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.drop_pane_edge(cx)))
             .when(openness > 0.0, |d| {
                 // Cached: frames caused only by terminal output reuse the
-                // sidebar's last layout and paint.
-                let sidebar =
-                    sidebar_view.cached(gpui::StyleRefinement::default().w(px(self.sidebar_width)).h_full().flex_none());
+                // sidebar's last layout and paint. Not while assistive
+                // technology is connected, since a reused view drops out
+                // of the accessibility tree.
+                let style = gpui::StyleRefinement::default().w(px(self.sidebar_width)).h_full().flex_none();
+                let sidebar = if window.is_a11y_active() {
+                    div().w(px(self.sidebar_width)).h_full().flex_none().child(sidebar_view).into_any_element()
+                } else {
+                    sidebar_view.cached(style).into_any_element()
+                };
                 if sliding {
                     // Slide the sidebar out past the window edge rather than
                     // squashing it.

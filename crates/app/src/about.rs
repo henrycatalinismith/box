@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, SharedString, TitlebarOptions,
+    App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, Role, TitlebarOptions,
     Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 
@@ -98,6 +98,9 @@ impl Render for AboutWindow {
             Some(v) => format!("zellij {}", v.as_deref().unwrap_or("not found")),
         };
         div()
+            .id("about")
+            .role(Role::Group)
+            .aria_label("About Box")
             .track_focus(&self.focus)
             .on_key_down(|e: &KeyDownEvent, window, _| {
                 let k = &e.keystroke;
@@ -116,12 +119,14 @@ impl Render for AboutWindow {
             .text_sm()
             .text_color(rgb(theme.muted_text))
             .child(img(self.icon.clone()).size(px(96.0)).mb_2())
-            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).text_color(rgb(theme.tab_text_bright)).child("Box"))
-            .child(SharedString::from(version))
-            .child(SharedString::from(zellij))
+            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).text_color(rgb(theme.tab_text_bright)).child(gpui::text!(id = "about-name", "Box")))
+            .child(gpui::text!(id = "about-version", version))
+            .child(gpui::text!(id = "about-zellij", zellij))
             .child(
                 div()
                     .id("copy-version-info")
+                    .role(Role::Button)
+                    .aria_label(if self.copied { "Copied" } else { "Copy Version Info" })
                     .mt_3()
                     .px_3()
                     .py_1()

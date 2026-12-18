@@ -1,6 +1,6 @@
 //! Command palette state, keyboard handling and rendering.
 
-use gpui::{AnyElement, Div, KeyDownEvent, MouseButton, SharedString, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Div, KeyDownEvent, MouseButton, Role, SharedString, Stateful, div, prelude::*, px, rgb};
 
 use kdl::KdlValue;
 
@@ -605,12 +605,18 @@ pub fn render(
     on_hover: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static,
     on_click: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static,
     on_delete: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     let on_hover = std::rc::Rc::new(on_hover);
     let on_click = std::rc::Rc::new(on_click);
     let on_delete = std::rc::Rc::new(on_delete);
+    let results = palette.results();
 
     let input = div()
+        .id("palette-input")
+        .role(if palette.rename.is_some() { Role::TextInput } else { Role::SearchInput })
+        .aria_label(input_label(palette))
+        .aria_value(palette.query.clone())
+        .when(palette.rename.is_some() || results.is_empty(), |d| d.aria_active_descendant())
         .flex()
         .items_center()
         .px_4()
@@ -618,22 +624,7 @@ pub fn render(
         .text_sm()
         .when(palette.rename.is_none(), |d| d.border_b_1().border_color(rgb(crate::config::theme().panel_border)))
         .when(palette.query.is_empty(), |d| {
-            let placeholder = match (&palette.rename, &palette.close_confirm) {
-                (Some(RenameTarget::RemoteHost), _) => "ssh://user@host".to_string(),
-                (Some(RenameTarget::SaveHost { .. }), _) => "Host name".to_string(),
-                (Some(_), _) => "New name".to_string(),
-                (_, Some(c)) => c.target.question(),
-                _ if palette.projects.is_some() => "New session".to_string(),
-                _ if palette.hosts.is_some() => "Search hosts".to_string(),
-                _ if palette.remote_sessions.is_some() => {
-                    format!("Sessions on {}", palette.remote_sessions.as_ref().map_or("", |r| r.host.as_str()))
-                }
-                _ if palette.menu == Some(Menu::Settings) => "Search settings".to_string(),
-                _ if matches!(palette.menu, Some(Menu::Picker(Setting::Theme(_)))) => "Search themes".to_string(),
-                _ if palette.menu == Some(Menu::Picker(Setting::Font)) => "Search fonts".to_string(),
-                _ if palette.menu == Some(Menu::Picker(Setting::FontSize)) => "Font size".to_string(),
-                _ => "Search commands".to_string(),
-            };
+            let placeholder = input_label(palette);
             d.child(caret()).child(div().text_color(rgb(crate::config::theme().muted_text)).child(placeholder))
         })
         .when(!palette.query.is_empty(), |d| {
@@ -645,9 +636,10 @@ pub fn render(
             }
         });
 
-    let results = palette.results();
     let mut list = div()
         .id("palette-results")
+        .role(Role::ListBox)
+        .aria_label(input_label(palette))
         .max_h(px(320.0))
         .overflow_y_scroll()
         .track_scroll(&palette.scroll)
@@ -666,7 +658,7 @@ pub fn render(
             None if palette.remote_sessions.is_some() => "No matching sessions",
             None => "No matching commands",
         };
-        list = list.child(div().px_3().py_2().text_sm().text_color(rgb(crate::config::theme().muted_text)).child(empty));
+        list = list.child(div().px_3().py_2().text_sm().text_color(rgb(crate::config::theme().muted_text)).child(gpui::text!(id = "palette-empty", empty)));
     }
     for (i, item) in results.iter().enumerate() {
         let selected = i == palette.selected;
@@ -676,6 +668,13 @@ pub fn render(
         let (hover, click) = (on_hover.clone(), on_click.clone());
         let row = div()
             .id(SharedString::from(format!("palette-{i}")))
+            .role(Role::ListBoxOption)
+            .aria_label(item_label(palette, item))
+            .when_some(item_description(palette, item), |d, s| d.aria_description(s))
+            .aria_selected(selected)
+            .aria_position_in_set(i + 1)
+            .aria_size_of_set(results.len())
+            .when(selected, |d| d.aria_active_descendant())
             .flex()
             .items_center()
             .justify_between()
@@ -733,6 +732,7 @@ pub fn render(
                             .child(
                                 div().invisible().group_hover(group, |s| s.visible()).child(
                                     crate::nerd_icon_button(format!("palette-delete-{i}"), crate::CLOSE_ICON, "Delete Host", None)
+                                        .aria_label(format!("Delete {}", host.name))
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                         .on_click(move |_, window, cx| {
                                             cx.stop_propagation();
@@ -778,7 +778,7 @@ pub fn render(
         _ => None,
     };
     if let Some(note) = note {
-        list = list.child(div().px_3().py_2().text_xs().text_color(rgb(crate::config::theme().muted_text)).child(note));
+        list = list.child(div().px_3().py_2().text_xs().text_color(rgb(crate::config::theme().muted_text)).child(gpui::text!(id = "palette-note", note)));
     }
 
     let theme = crate::config::theme();
@@ -798,6 +798,9 @@ pub fn render(
         .child(input)
         .when(palette.rename.is_none(), |d| d.child(list));
     div()
+        .id("palette")
+        .role(Role::Group)
+        .aria_label(palette.header().1)
         .w(px(500.0))
         .flex()
         .flex_col()
@@ -810,6 +813,66 @@ pub fn render(
         .when_some(max_height, |d, h| d.max_h(px(h)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(content)
+}
+
+/// What the palette's input is for, shown in it while it's empty and
+/// used as its accessible name.
+fn input_label(palette: &Palette) -> String {
+    match (&palette.rename, &palette.close_confirm) {
+        (Some(RenameTarget::RemoteHost), _) => "ssh://user@host".to_string(),
+        (Some(RenameTarget::SaveHost { .. }), _) => "Host name".to_string(),
+        (Some(_), _) => "New name".to_string(),
+        (_, Some(c)) => c.target.question(),
+        _ if palette.projects.is_some() => "New session".to_string(),
+        _ if palette.hosts.is_some() => "Search hosts".to_string(),
+        _ if palette.remote_sessions.is_some() => {
+            format!("Sessions on {}", palette.remote_sessions.as_ref().map_or("", |r| r.host.as_str()))
+        }
+        _ if palette.menu == Some(Menu::Settings) => "Search settings".to_string(),
+        _ if matches!(palette.menu, Some(Menu::Picker(Setting::Theme(_)))) => "Search themes".to_string(),
+        _ if palette.menu == Some(Menu::Picker(Setting::Font)) => "Search fonts".to_string(),
+        _ if palette.menu == Some(Menu::Picker(Setting::FontSize)) => "Font size".to_string(),
+        _ => "Search commands".to_string(),
+    }
+}
+
+/// A result's name, as a screen reader should announce it.
+fn item_label(palette: &Palette, item: &Item) -> String {
+    match item {
+        Item::Command(command) => command.name_when(palette.sidebar_visible, palette.pane_zoomed, palette.debug_view).to_string(),
+        Item::Tab(_, name, _) => name.to_string(),
+        Item::CloseSession => palette.close_confirm.as_ref().map_or("Close Session", |c| c.target.label()).to_string(),
+        Item::BlankSession => "Blank Session".to_string(),
+        Item::Project(project) => project.name.clone(),
+        Item::NewHost => "New Host".to_string(),
+        Item::NewRemoteSession => "New Session".to_string(),
+        Item::RemoteSession(name, _) => name.to_string(),
+        Item::SavedHost(host) => host.name.clone(),
+        Item::Setting(setting) => setting.label().to_string(),
+        Item::Choice(choice) => choice.label(),
+    }
+}
+
+/// The secondary text shown beside a result, for screen readers.
+fn item_description(palette: &Palette, item: &Item) -> Option<String> {
+    match item {
+        Item::Command(command) => command.shortcut.map(|s| s.label()),
+        Item::Tab(_, _, reason) => Some(
+            match reason {
+                Reason::Unseen => "Unseen output",
+                Reason::Working => "Working",
+                Reason::Suspended => "Suspended",
+                Reason::Command => "Command",
+            }
+            .to_string(),
+        ),
+        Item::RemoteSession(_, true) => Some("Open".to_string()),
+        Item::SavedHost(host) => Some(host.address.clone()),
+        Item::Setting(setting) if *setting == Setting::Theme(config::mode()) => Some(format!("{}, active", setting.value())),
+        Item::Setting(setting) => Some(setting.value()),
+        Item::Choice(choice) if palette.current.as_ref() == Some(choice) => Some("current".to_string()),
+        _ => None,
+    }
 }
 
 /// `text` with the byte `ranges` drawn in `color`.
