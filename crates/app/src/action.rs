@@ -78,6 +78,7 @@ pub enum Action {
     ToggleSidebar,
     ToggleActivity,
     ToggleDebugView,
+    ToggleAnnounceOutput,
     IncreaseFontSize,
     DecreaseFontSize,
     ResetFontSize,
@@ -167,6 +168,7 @@ impl Workspace {
             CommandId::ToggleSidebar => Action::ToggleSidebar,
             CommandId::ToggleActivity => Action::ToggleActivity,
             CommandId::ToggleDebugView => Action::ToggleDebugView,
+            CommandId::ToggleAnnounceOutput => Action::ToggleAnnounceOutput,
             CommandId::CommandPalette => Action::CommandPalette,
             CommandId::Settings => Action::Settings,
             CommandId::IncreaseFontSize => Action::IncreaseFontSize,
@@ -329,6 +331,19 @@ impl Workspace {
             Action::ToggleDebugView => {
                 self.debug_view = !self.debug_view;
                 self.save_window_state(cx);
+            }
+            Action::ToggleAnnounceOutput => {
+                self.announce_output = !self.announce_output;
+                self.announcer.reset();
+                self.announce_task = None;
+                // After the palette closes, so VoiceOver doesn't cut it
+                // short to read where focus went.
+                let text = if self.announce_output { "Announcing output" } else { "Not announcing output" };
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                    let _ = cx.update(|_| crate::announce::announce(text));
+                })
+                .detach();
             }
             Action::IncreaseFontSize => self.change_font_size(Some(1.0), cx),
             Action::DecreaseFontSize => self.change_font_size(Some(-1.0), cx),

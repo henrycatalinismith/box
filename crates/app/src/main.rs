@@ -1,5 +1,6 @@
 mod about;
 mod action;
+mod announce;
 mod box_drawing;
 mod commands;
 mod config;
@@ -567,6 +568,11 @@ struct Workspace {
     frozen: Option<Frozen>,
     freezes: u64,
     last_output: Instant,
+    /// Whether new output in the focused pane is read out while VoiceOver
+    /// is on, toggled from the palette.
+    announce_output: bool,
+    announcer: terminal::announce::Announcer,
+    announce_task: Option<gpui::Task<()>>,
     last_unfreeze: Option<Instant>,
     /// The sidebar tab being dragged, if any.
     tab_drag: Option<TabDrag>,
@@ -735,6 +741,7 @@ impl Workspace {
                     let output = this.active_terminal().is_some_and(|t| t.take_dirty());
                     if output {
                         this.last_output = Instant::now();
+                        this.observe_output(cx);
                     }
                     let mut dirty = false;
                     let frame = (this.started.elapsed().as_millis() / SPINNER_INTERVAL.as_millis()) as usize;
@@ -1060,6 +1067,9 @@ impl Workspace {
             frozen: None,
             freezes: 0,
             last_output: Instant::now(),
+            announce_output: true,
+            announcer: Default::default(),
+            announce_task: None,
             last_unfreeze: None,
             tab_drag: None,
             tab_shifts: HashMap::new(),
@@ -2467,6 +2477,54 @@ impl Workspace {
             .iter()
             .filter(|s| !self.collapsed.contains(&s.name))
             .any(|s| s.tabs.iter().any(|t| t.is_busy()))
+    }
+
+    /// The focused pane's text, keyed by which pane it is and where.
+    fn focused_screen(&self) -> Option<((String, usize, usize, usize, usize), terminal::announce::Screen)> {
+        let (session, tab) = self.active_tab()?;
+        let pane = tab.focused_pane().filter(|p| !p.is_plugin)?;
+        let term = self.active_terminal()?;
+        let (x, y, cols, rows) = (pane.pane_content_x, pane.pane_content_y, pane.pane_content_columns, pane.pane_content_rows);
+        let screen = term.snapshot().screen(x, y, cols, rows, term.cursor_position().0);
+        let key = format!("{session}/{}/{}/{cols}", tab.id, pane.id);
+        Some(((key, x, y, rows, tab.panes.len()), screen))
+    }
+
+    /// Notes new output for VoiceOver to read once it settles.
+    fn observe_output(&mut self, cx: &mut Context<Self>) {
+        if !self.announce_output || !announce::voice_over_enabled() {
+            self.announcer.reset();
+            return;
+        }
+        let Some((key, screen)) = self.focused_screen() else {
+            self.announcer.reset();
+            return;
+        };
+        let due = self.announcer.due();
+        self.announcer.observe(key, screen, Instant::now());
+        if self.announcer.due() != due {
+            self.schedule_announcement(cx);
+        }
+    }
+
+    fn schedule_announcement(&mut self, cx: &mut Context<Self>) {
+        let Some(due) = self.announcer.due() else {
+            self.announce_task = None;
+            return;
+        };
+        self.announce_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(due.saturating_duration_since(Instant::now())).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some((_, screen)) = this.focused_screen() else { return };
+                let now = Instant::now();
+                if this.announcer.due().is_some_and(|d| now >= d) {
+                    if let Some(text) = this.announcer.take(screen, now) {
+                        announce::announce(&text);
+                    }
+                }
+                this.schedule_announcement(cx);
+            });
+        }));
     }
 
     fn active_terminal(&self) -> Option<&Arc<Terminal>> {

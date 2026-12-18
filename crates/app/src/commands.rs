@@ -37,6 +37,7 @@ pub enum CommandId {
     ToggleSidebar,
     ToggleActivity,
     ToggleDebugView,
+    ToggleAnnounceOutput,
     CommandPalette,
     Settings,
     IncreaseFontSize,
@@ -167,6 +168,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::ToggleActivity, name: "Toggle Activity View", shortcut: Some(cmd(".")), alt: None },
     // Named for what it does now; see Command::name_when.
     Command { id: CommandId::ToggleDebugView, name: "Enable Debug View", shortcut: Some(cmd_shift("d")), alt: None },
+    // Reads new output in the focused pane aloud while VoiceOver is on.
+    Command { id: CommandId::ToggleAnnounceOutput, name: "Announce Output", shortcut: None, alt: None },
     Command { id: CommandId::CommandPalette, name: "Command Palette", shortcut: Some(cmd_shift("p")), alt: None },
     Command { id: CommandId::Settings, name: "Settings", shortcut: Some(cmd(",")), alt: None },
     // Per tab, as an offset from the font-size setting.

@@ -1,3 +1,4 @@
+pub mod announce;
 mod palette;
 pub use palette::{Colors, set_colors};
 
@@ -205,6 +206,26 @@ pub struct Snapshot {
     /// Cursor colour set by the program (OSC 12), if any.
     pub cursor_color: Option<Rgb8>,
     pub default_bg: Rgb8,
+}
+
+impl Snapshot {
+    /// The text of a rectangle of the grid, for `announce`.
+    pub fn screen(&self, x: usize, y: usize, cols: usize, rows: usize, cursor_row: usize) -> announce::Screen {
+        let lines = (y..(y + rows).min(self.rows))
+            .map(|r| {
+                let mut line = String::new();
+                for cell in self.cells[r].iter().skip(x).take(cols).flatten() {
+                    line.push(cell.ch);
+                    if let Some(c) = &cell.combining {
+                        line.push_str(c);
+                    }
+                }
+                line.trim_end().to_string()
+            })
+            .collect();
+        let cursor_row = (cursor_row >= y && cursor_row < y + rows).then(|| cursor_row - y);
+        announce::Screen { lines, cursor_row }
+    }
 }
 
 pub struct Terminal {
