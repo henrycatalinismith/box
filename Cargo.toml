@@ -1,3 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+
+# gpui's macOS platform with a fix for VoiceOver: a window that's already
+# key when its accessibility adapter is created never reports focus. See
+# vendor/README.md.
+[patch.crates-io]
+gpui_platform_macos = { path = "vendor/gpui_platform_macos" }
