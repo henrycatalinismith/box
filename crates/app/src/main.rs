@@ -573,6 +573,9 @@ struct Workspace {
     announce_output: bool,
     announcer: terminal::announce::Announcer,
     announce_task: Option<gpui::Task<()>>,
+    announce_via: announce::Via,
+    /// The value of the terminal's live region: the last thing spoken.
+    live_output: String,
     last_unfreeze: Option<Instant>,
     /// The sidebar tab being dragged, if any.
     tab_drag: Option<TabDrag>,
@@ -1070,6 +1073,8 @@ impl Workspace {
             announce_output: true,
             announcer: Default::default(),
             announce_task: None,
+            announce_via: announce::Via::from_env(),
+            live_output: String::new(),
             last_unfreeze: None,
             tab_drag: None,
             tab_shifts: HashMap::new(),
@@ -2519,12 +2524,37 @@ impl Workspace {
                 let now = Instant::now();
                 if this.announcer.due().is_some_and(|d| now >= d) {
                     if let Some(text) = this.announcer.take(screen, now) {
-                        announce::announce(&text);
+                        this.speak(&text, cx);
                     }
                 }
                 this.schedule_announcement(cx);
             });
         }));
+    }
+
+    /// Has VoiceOver read `text` out, through the live region or directly.
+    fn speak(&mut self, text: &str, cx: &mut Context<Self>) {
+        match self.announce_via {
+            announce::Via::Live => {
+                self.live_output = announce::next_live_value(&self.live_output, text);
+                zellij::debug::event("announce", None, format!("live {:?}", self.live_output));
+                cx.notify();
+            }
+            announce::Via::Direct => {
+                zellij::debug::event("announce", None, format!("direct {text:?}"));
+                announce::announce(text);
+            }
+        }
+    }
+
+    /// `speak`, after the palette has closed, so VoiceOver doesn't cut it
+    /// short to read where focus went.
+    fn speak_later(&mut self, text: &'static str, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            let _ = this.update(cx, |this, cx| this.speak(text, cx));
+        })
+        .detach();
     }
 
     fn active_terminal(&self) -> Option<&Arc<Terminal>> {
@@ -4447,6 +4477,18 @@ impl Workspace {
                 .id("terminal")
                 .map(|d| self.track_a11y_row(d, None, cx))
                 .role(Role::Terminal)
+                .a11y_synthetic_children({
+                    // Always present under the same id, so a new value is
+                    // an update AccessKit announces, not a new node.
+                    let value = self.live_output.clone();
+                    move |builder| {
+                        let id = builder.synthetic_node_id("output");
+                        let mut node = accesskit::Node::new(accesskit::Role::Label);
+                        node.set_value(value);
+                        node.set_live(accesskit::Live::Assertive);
+                        builder.push_child(id, node);
+                    }
+                })
                 .aria_label(self.active_tab().map_or("Terminal".to_string(), |(_, tab)| tab_presentation(tab).name.to_string()))
                 // Keyboard focus stays on the workspace, so the terminal
                 // claims it for screen readers unless an overlay has it.

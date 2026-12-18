@@ -8,6 +8,8 @@ license = "MIT OR Apache-2.0"
 anyhow = "1.0.105"
 futures = "0.3"
 gpui = "0.3.0"
+# The version gpui uses, for the live region's synthetic node.
+accesskit = "0.24"
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
 kdl = "6.7.1"
 libc = "0.2"

@@ -339,12 +339,9 @@ impl Workspace {
                 // After the palette closes, so VoiceOver doesn't cut it
                 // short to read where focus went.
                 let text = if self.announce_output { "Announcing output" } else { "Not announcing output" };
-                cx.spawn(async move |_, cx| {
-                    cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-                    let _ = cx.update(|_| crate::announce::announce(text));
-                })
-                .detach();
+                self.speak_later(text, cx);
             }
+
             Action::IncreaseFontSize => self.change_font_size(Some(1.0), cx),
             Action::DecreaseFontSize => self.change_font_size(Some(-1.0), cx),
             Action::ResetFontSize => self.change_font_size(None, cx),
