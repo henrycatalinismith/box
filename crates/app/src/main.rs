@@ -4328,6 +4328,14 @@ impl Workspace {
         }
         match self.active_terminal() {
             Some(term) => div()
+                .id("terminal")
+                .role(Role::Terminal)
+                .aria_label(self.active_tab().map_or("Terminal".to_string(), |(_, tab)| tab_presentation(tab).name.to_string()))
+                // Keyboard focus stays on the workspace, so the terminal
+                // claims it for screen readers unless an overlay has it.
+                .when(self.palette.is_none() && self.closing_palette.is_none() && self.find.is_none(), |d| {
+                    d.aria_active_descendant()
+                })
                 .size_full()
                 .when(!chrome, |d| {
                     d.px_1()
@@ -5721,8 +5729,8 @@ impl Render for Workspace {
         div()
             .id("workspace")
             .track_focus(&self.focus)
-            .role(Role::Terminal)
-            .aria_label(self.active_tab().map_or("Terminal".to_string(), |(_, tab)| tab_presentation(tab).name.to_string()))
+            .role(Role::Group)
+            .aria_label("Box")
             .on_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, window, cx| {
                 this.update_hovered_link(window.mouse_position(), &e.modifiers, cx);
