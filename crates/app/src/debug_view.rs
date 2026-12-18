@@ -314,7 +314,7 @@ impl Workspace {
         };
         let open = self.debug_log_menu == Some(menu);
         let button = filter_button(&format!("debug-menu-{label}"), hidden_count > 0)
-            .role(Role::Button)
+            .role(Role::Button).map(crate::a11y_focusable)
             .aria_label(format!("{label}: {summary}"))
             .aria_expanded(open)
             .child(format!("{label}: {summary}"))
@@ -336,7 +336,7 @@ impl Workspace {
             let id = SharedString::from(format!("debug-menu-{label}-{option}"));
             div()
                 .id(id)
-                .role(Role::MenuItemCheckBox)
+                .role(Role::MenuItemCheckBox).map(crate::a11y_focusable)
                 .aria_label(option.clone())
                 .aria_toggled(if shown { Toggled::True } else { Toggled::False })
                 .flex()
@@ -381,7 +381,7 @@ impl Workspace {
             d.child(gpui::deferred(
                 div()
                     .id(SharedString::from(format!("debug-menu-list-{label}")))
-                    .role(Role::Menu)
+                    .role(Role::Menu).map(crate::a11y_focusable)
                     .aria_label(label)
                     .occlude()
                     .absolute()
@@ -449,7 +449,7 @@ impl Workspace {
             .child(self.render_log_menu(LogMenu::Types, TYPES.map(String::from).to_vec(), cx))
             .child(
                 filter_button("debug-slow", filter.slow)
-                    .role(Role::CheckBox)
+                    .role(Role::CheckBox).map(crate::a11y_focusable)
                     .aria_label("Slow")
                     .aria_toggled(if filter.slow { Toggled::True } else { Toggled::False })
                     .child(nerd_check(filter.slow))

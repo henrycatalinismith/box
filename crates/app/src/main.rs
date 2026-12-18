@@ -3469,6 +3469,7 @@ impl Workspace {
 
     fn on_terminal_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        set_a11y_on_terminal(true);
         self.close_find(cx);
         let Some(button) = to_mouse_button(event.button) else { return };
         if button == mouse::Button::Left
@@ -3529,7 +3530,7 @@ impl Workspace {
         cx.stop_propagation();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.pane_drag.as_ref().is_some_and(|d| !d.released) {
             cx.stop_propagation();
             if event.keystroke.key == "escape" {
@@ -3576,6 +3577,12 @@ impl Workspace {
             if let Some(action) = self.nav_order().get(n - 1).and_then(|(s, id)| self.go_to_action(s, *id)) {
                 self.dispatch(action, cx);
             }
+            return;
+        }
+        // A screen reader has its focus elsewhere, so the terminal isn't
+        // what's being typed into.
+        if !typing_to_terminal(window) {
+            cx.stop_propagation();
             return;
         }
         // Leave plain text unhandled so macOS text input gets it: it comes
@@ -4018,7 +4025,7 @@ impl Workspace {
             // Each session's heading and tabs, together for screen readers.
             let mut group = div()
                 .id(SharedString::from(format!("session-group-{name}{leaving_suffix}")))
-                .role(Role::Group)
+                .role(Role::Group).map(a11y_focusable)
                 .aria_label(name.clone())
                 .flex()
                 .flex_col()
@@ -4168,10 +4175,10 @@ impl Workspace {
     /// its tabs, looking like a session's.
     fn render_debug_rows(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let theme = crate::config::theme();
-        let mut rows = div().id("debug-group").role(Role::Group).aria_label(debug_view::SESSION).flex().flex_col().gap_0p5().child(
+        let mut rows = div().id("debug-group").role(Role::Group).map(a11y_focusable).aria_label(debug_view::SESSION).flex().flex_col().gap_0p5().child(
             div()
                 .id("debug-session")
-                .role(Role::Heading)
+                .role(Role::Heading).map(a11y_focusable)
                 .aria_level(2)
                 .aria_label(debug_view::SESSION)
                 .pl(px(TAB_PADDING_X))
@@ -4194,7 +4201,7 @@ impl Workspace {
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("debug-tab-{}", tab.id())))
-                    .role(Role::Tab)
+                    .role(Role::Tab).map(a11y_focusable)
                     .aria_label(tab.name())
                     .aria_selected(selected)
                     .when_some(shortcut, |d, n| d.aria_keyshortcuts(format!("⌘{n}")))
@@ -4310,7 +4317,7 @@ impl Workspace {
                     .py_1()
                     .text_xs()
                     .text_color(rgb(crate::config::theme().muted_text))
-                    .child(gpui::text!(id = "no-activity", "No agent activity")),
+                    .child(a11y_text("no-activity", "No agent activity")),
             );
         }
         let mut current = None;
@@ -4325,7 +4332,7 @@ impl Workspace {
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("activity-{label}")))
-                        .role(Role::Heading)
+                        .role(Role::Heading).map(a11y_focusable)
                         .aria_level(2)
                         .aria_label(label)
                         .flex()
@@ -4536,7 +4543,7 @@ impl Workspace {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = if self.activity_view { self.render_activity_list(cx) } else { self.render_session_list(cx) };
         if let Some(err) = crate::config::error() {
-            list = list.child(div().p_2().text_xs().text_color(rgb(crate::config::theme().error)).child(gpui::text!(id = "config-error", err)));
+            list = list.child(div().p_2().text_xs().text_color(rgb(crate::config::theme().error)).child(a11y_text("config-error", err)));
         }
         for (i, err) in self.poll_error.iter().chain(&self.slow_zellij_note()).chain(&self.error).enumerate() {
             list = list.child(
@@ -4544,7 +4551,7 @@ impl Workspace {
                     .p_2()
                     .text_xs()
                     .text_color(rgb(crate::config::theme().error))
-                    .child(gpui::text!(id = ("sidebar-error", i), err.clone())),
+                    .child(a11y_text(("sidebar-error", i), err.clone())),
             );
         }
 
@@ -4612,7 +4619,7 @@ impl Workspace {
             .child(
                 div()
                     .id("sidebar")
-                    .role(Role::Group)
+                    .role(Role::Group).map(a11y_focusable)
                     .aria_label(if self.activity_view { "Activity" } else { "Sessions" })
                     .flex_1()
                     .overflow_y_scroll()
@@ -4904,7 +4911,7 @@ fn shortcut_label(command: Option<CommandId>) -> Option<String> {
 /// Makes `el` a button named by its tooltip.
 fn tooltip(el: gpui::Stateful<gpui::Div>, label: SharedString, shortcut: Option<String>, above: bool) -> gpui::Stateful<gpui::Div> {
     let el = el.role(Role::Button).aria_label(label.clone()).when_some(shortcut.clone(), |d, s| d.aria_keyshortcuts(s));
-    plain_tooltip(el, label, shortcut, above)
+    plain_tooltip(a11y_focusable(el), label, shortcut, above)
 }
 
 /// `tooltip` without making `el` a button for screen readers.
@@ -5033,6 +5040,38 @@ fn sidebar_button(el: gpui::Stateful<gpui::Div>, icon: &'static str, active: boo
 
 /// The button that hides and shows the sidebar, next to the traffic
 /// lights: a window outline with a strip down its left side.
+/// Whether a screen reader's focus is on the terminal. Keyboard focus
+/// stays on the workspace whatever a screen reader is on, and apps aren't
+/// told where the VoiceOver cursor is, so Box goes by the focus requests
+/// VoiceOver sends as its cursor moves, when keyboard focus follows it.
+/// Every element in the accessibility tree takes them, so landing anywhere
+/// but the terminal is noticed.
+/// It starts true as Box opens with screen readers on the terminal.
+static A11Y_ON_TERMINAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn set_a11y_on_terminal(on: bool) {
+    A11Y_ON_TERMINAL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether typing goes to the terminal: always without assistive
+/// technology, and otherwise only while its focus is on the terminal.
+fn typing_to_terminal(window: &Window) -> bool {
+    !window.is_a11y_active() || A11Y_ON_TERMINAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// An element that takes a screen reader's focus off the terminal when it
+/// focuses it (see `A11Y_ON_TERMINAL`).
+fn a11y_focusable<E: StatefulInteractiveElement>(el: E) -> E {
+    el.on_a11y_action(AccessibleAction::Focus, |_, _, _| set_a11y_on_terminal(false))
+}
+
+/// Text that screen readers can read and focus, unlike `text!`, which
+/// can't take a screen reader's focus off the terminal.
+fn a11y_text(id: impl Into<gpui::ElementId>, text: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    let text = text.into();
+    a11y_focusable(div().id(id).role(Role::Label).aria_value(text.clone()).child(text))
+}
+
 /// A sidebar row, for `Workspace::a11y_row`.
 #[derive(Clone, PartialEq)]
 enum A11yRow {
@@ -5043,10 +5082,12 @@ enum A11yRow {
 impl Workspace {
     /// Notes `row` as the one VoiceOver's cursor is on when `el` gets
     /// focus from it, which it sends as the cursor moves when keyboard
-    /// focus follows the VoiceOver cursor. `None` clears it.
+    /// focus follows the VoiceOver cursor. `None`, for the terminal, clears
+    /// it and sends typing to the terminal again.
     fn track_a11y_row<E: StatefulInteractiveElement>(&self, el: E, row: Option<A11yRow>, cx: &mut Context<Self>) -> E {
         let this = cx.entity().downgrade();
         el.on_a11y_action(AccessibleAction::Focus, move |_, _, cx| {
+            set_a11y_on_terminal(row.is_none());
             let _ = this.update(cx, |this, cx| {
                 if this.a11y_row != row {
                     this.a11y_row = row.clone();
@@ -5087,6 +5128,7 @@ fn a11y_proxy(id: &'static str, label: &'static str, command: CommandId, bounds:
         .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
             let _ = this.update(cx, |this, cx| this.run_command(command, cx));
         })
+        .map(a11y_focusable)
 }
 
 fn sidebar_toggle_button(sidebar_visible: bool) -> gpui::Stateful<gpui::Div> {
@@ -5182,7 +5224,7 @@ impl Workspace {
             .children(look.map(|look| {
                 div()
                     .id("pane-title-name")
-                    .when_some(title_label, |d, label| d.role(Role::Heading).aria_level(1).aria_label(label))
+                    .when_some(title_label, |d, label| a11y_focusable(d.role(Role::Heading).aria_level(1).aria_label(label)))
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -5343,7 +5385,7 @@ impl Workspace {
                     .child(
                         div()
                             .id(SharedString::from(format!("pane-title-name-{pane_id}")))
-                            .role(Role::Heading)
+                            .role(Role::Heading).map(a11y_focusable)
                             .aria_level(1)
                             .aria_label(match &look.detail {
                                 Some(d) => format!("{} — {d}", look.name),
@@ -5697,10 +5739,13 @@ impl EntityInputHandler for Workspace {
         &mut self,
         _: Option<std::ops::Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.marked_text = None;
+        if !typing_to_terminal(window) {
+            return;
+        }
         if let Some(term) = self.active_terminal() {
             term.write(text.as_bytes());
         }
@@ -5784,6 +5829,11 @@ impl Render for Workspace {
             p.set_fonts(self.fonts.clone());
         }
         self.sync_preview();
+        if self.palette.is_some() || self.find.is_some() {
+            // These take screen readers' focus, and give it back to the
+            // terminal when they close.
+            set_a11y_on_terminal(true);
+        }
         self.update_palette_fade(window);
         if self.palette_fade.is_some() {
             self.terminal_pane.update(cx, |_, cx| cx.notify());
@@ -5848,7 +5898,7 @@ impl Render for Workspace {
         div()
             .id("workspace")
             .track_focus(&self.focus)
-            .role(Role::Group)
+            .role(Role::Group).map(a11y_focusable)
             .aria_label("Box")
             .on_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, window, cx| {
