@@ -489,6 +489,9 @@ struct Workspace {
     /// Tab under the mouse. Tracked here because gpui's hover styles don't
     /// change text colour: text is laid out before hover state is known.
     hovered_tab: Option<(String, u64)>,
+    /// The sidebar row VoiceOver's cursor is on, whose hover-only buttons
+    /// show as if it were hovered.
+    a11y_row: Option<A11yRow>,
     /// ⌘ alone is held, so tab rows show their ⌘1–⌘9 shortcuts.
     cmd_held: bool,
     /// ⌘ alone is down right now; the badges wait BADGE_DELAY to follow.
@@ -1021,6 +1024,7 @@ impl Workspace {
             pane_drag: None,
             dragging_title: false,
             hovered_tab: None,
+            a11y_row: None,
             cmd_held: false,
             cmd_down: false,
             cmd_press: 0,
@@ -3615,7 +3619,9 @@ impl Workspace {
         let tab_id = tab.id;
         let selected = self.debug_tab.is_none() && self.active.as_deref() == Some(&session.name) && tab.active;
         let look = tab_presentation(tab);
-        let hovered = self.hovered_tab.as_ref().is_some_and(|(s, id)| *s == session.name && *id == tab_id);
+        let row_key = A11yRow::Tab(session.name.clone(), tab_id);
+        let hovered = self.hovered_tab.as_ref().is_some_and(|(s, id)| *s == session.name && *id == tab_id)
+            || self.a11y_row.as_ref() == Some(&row_key);
         let badge_out = if show_session { 0.0 } else { self.badge_openness() };
         let shortcut = (badge_out > 0.0)
             .then(|| self.nav_order().iter().position(|(s, id)| *s == session.name && *id == tab_id))
@@ -3774,6 +3780,7 @@ impl Workspace {
                         .hover(|d| d.opacity(0.75))
                         .with_tooltip("Run", None)
                         .aria_label(format!("Run {tab_name}"))
+                        .map(|d| self.track_a11y_row(d, Some(row_key.clone()), cx))
                         .child(nerd_badge(look.icon, look.badge))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -3787,6 +3794,7 @@ impl Workspace {
                 // hidden inside it.
                 div()
                     .id(SharedString::from(format!("tab-name-{}-{tab_id}", session.name)))
+                    .map(|d| self.track_a11y_row(d, Some(row_key.clone()), cx))
                     .role(Role::Tab)
                     .aria_label(tab_name.clone())
                     .aria_selected(selected)
@@ -3932,17 +3940,18 @@ impl Workspace {
                             SharedString::from(format!("tab-row-{}-{tab_id}", session.name)),
                             |s| s.visible(),
                         )
+                        .when(hovered, |d| d.visible())
                     })
                     .when(launcher && !suspended, |d| {
                         let name = session.name.clone();
-                        d.child(nerd_icon_button(format!("suspend-{}-{tab_id}", session.name), PAUSE_ICON, "Suspend", None).aria_label(format!("Suspend {tab_name}")).on_click(
+                        d.child(nerd_icon_button(format!("suspend-{}-{tab_id}", session.name), PAUSE_ICON, "Suspend", None).aria_label(format!("Suspend {tab_name}")).map(|d| self.track_a11y_row(d, Some(row_key.clone()), cx)).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.dispatch(Action::ToggleSuspended { session: name.clone(), tab_id }, cx);
                             }),
                         ))
                     })
-                    .child(icon_button(format!("close-{}-{tab_id}", session.name), "×", "Close Tab", None).aria_label(format!("Close {tab_name}")).on_click(
+                    .child(icon_button(format!("close-{}-{tab_id}", session.name), "×", "Close Tab", None).aria_label(format!("Close {tab_name}")).map(|d| self.track_a11y_row(d, Some(row_key.clone()), cx)).on_click(
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.dispatch(Action::CloseTab { session: name.clone(), tab_id }, cx);
@@ -4036,6 +4045,7 @@ impl Workspace {
                     .child(
                         div()
                             .id(SharedString::from(format!("session-name-{name}{leaving_suffix}")))
+                            .map(|d| self.track_a11y_row(d, Some(A11yRow::Session(session.name.clone())), cx))
                             .role(Role::Heading)
                             .aria_level(2)
                             .aria_label(name.clone())
@@ -4065,6 +4075,7 @@ impl Workspace {
                     )
                     .map(|row| {
                         let group = SharedString::from(format!("session-row-{name}"));
+                        let session_key = A11yRow::Session(session.name.clone());
                         let new_tab_name = session.name.clone();
                         row.child(
                             div()
@@ -4073,9 +4084,11 @@ impl Workspace {
                                 .gap_0p5()
                                 .invisible()
                                 .group_hover(group, |s| s.visible())
+                                .when(self.a11y_row.as_ref() == Some(&session_key), |d| d.visible())
                                 .child(
                                     nerd_icon_button(format!("new-tab-{name}"), ADD_ICON, "New Tab", None)
                                         .aria_label(format!("New Tab in {name}"))
+                                        .map(|d| self.track_a11y_row(d, Some(session_key.clone()), cx))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.dispatch(Action::NewTab(new_tab_name.clone()), cx);
@@ -4089,6 +4102,7 @@ impl Workspace {
                                         None,
                                     )
                                     .aria_label(format!("{} {name}", if collapsed { "Expand" } else { "Collapse" }))
+                                    .map(|d| self.track_a11y_row(d, Some(session_key.clone()), cx))
                                     .aria_expanded(!collapsed)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
@@ -4366,6 +4380,7 @@ impl Workspace {
         match self.active_terminal() {
             Some(term) => div()
                 .id("terminal")
+                .map(|d| self.track_a11y_row(d, None, cx))
                 .role(Role::Terminal)
                 .aria_label(self.active_tab().map_or("Terminal".to_string(), |(_, tab)| tab_presentation(tab).name.to_string()))
                 // Keyboard focus stays on the workspace, so the terminal
@@ -5018,6 +5033,30 @@ fn sidebar_button(el: gpui::Stateful<gpui::Div>, icon: &'static str, active: boo
 
 /// The button that hides and shows the sidebar, next to the traffic
 /// lights: a window outline with a strip down its left side.
+/// A sidebar row, for `Workspace::a11y_row`.
+#[derive(Clone, PartialEq)]
+enum A11yRow {
+    Tab(String, u64),
+    Session(String),
+}
+
+impl Workspace {
+    /// Notes `row` as the one VoiceOver's cursor is on when `el` gets
+    /// focus from it, which it sends as the cursor moves when keyboard
+    /// focus follows the VoiceOver cursor. `None` clears it.
+    fn track_a11y_row<E: StatefulInteractiveElement>(&self, el: E, row: Option<A11yRow>, cx: &mut Context<Self>) -> E {
+        let this = cx.entity().downgrade();
+        el.on_a11y_action(AccessibleAction::Focus, move |_, _, cx| {
+            let _ = this.update(cx, |this, cx| {
+                if this.a11y_row != row {
+                    this.a11y_row = row.clone();
+                    cx.notify();
+                }
+            });
+        })
+    }
+}
+
 fn sidebar_toggle_label(sidebar_visible: bool) -> &'static str {
     if sidebar_visible { "Hide Sidebar" } else { "Show Sidebar" }
 }
