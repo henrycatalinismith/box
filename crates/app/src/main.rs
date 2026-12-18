@@ -581,6 +581,9 @@ struct Workspace {
     /// painted, in window coordinates.
     tab_bounds: Rc<RefCell<HashMap<(String, u64), Bounds<Pixels>>>>,
     tab_list_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Where New Session and New Remote Session are, for their stand-ins
+    /// at the end of the window (see `footer_proxies`).
+    footer_bounds: [Rc<Cell<Bounds<Pixels>>>; 2],
     /// The tab whose row was last highlighted.
     drawn_focus: Option<(String, u64)>,
     /// The highlight sliding to the focused tab: where it started, relative
@@ -1063,6 +1066,7 @@ impl Workspace {
             departed_tabs: HashMap::new(),
             tab_bounds: Rc::default(),
             tab_list_bounds: Rc::default(),
+            footer_bounds: Default::default(),
             drawn_focus: None,
             focus_slide: None,
             diff_stats: HashMap::new(),
@@ -4612,9 +4616,7 @@ impl Workspace {
                     )
                     .child(list),
             )
-            // Deferred so screen readers reach these after the terminal,
-            // as they're at the bottom of the window.
-            .child(gpui::deferred(
+            .child(
                 div()
                     .flex_none()
                     .flex()
@@ -4623,14 +4625,14 @@ impl Workspace {
                     .px_3()
                     .py_2()
                     .child(
-                        sidebar_header_button_above("sidebar-new-session", SELECT_MULTIPLE_ICON, "New Session", Some(CommandId::NewSession), false, 14.0)
+                        sidebar_footer_button("sidebar-new-session", SELECT_MULTIPLE_ICON, "New Session", CommandId::NewSession, self.footer_bounds[0].clone())
                             .on_click(cx.listener(|this, _, _, cx| this.dispatch(Action::NewSession, cx))),
                     )
                     .child(
-                        sidebar_header_button_above("sidebar-new-remote", REMOTE_ICON, "New Remote Session", Some(CommandId::NewRemoteSession), false, 14.0)
+                        sidebar_footer_button("sidebar-new-remote", REMOTE_ICON, "New Remote Session", CommandId::NewRemoteSession, self.footer_bounds[1].clone())
                             .on_click(cx.listener(|this, _, _, cx| this.dispatch(Action::NewRemoteSession, cx))),
                     ),
-            ))
+            )
             .child(handle)
     }
 }
@@ -4990,8 +4992,13 @@ fn sidebar_header_button(id: &'static str, icon: &'static str, tooltip: impl Int
 
 /// A `sidebar_header_button` for the bottom of the sidebar, with its
 /// tooltip above it.
-fn sidebar_header_button_above(id: &'static str, icon: &'static str, tooltip: impl Into<SharedString>, command: Option<CommandId>, active: bool, icon_size: f32) -> gpui::Stateful<gpui::Div> {
-    sidebar_button(div().id(id).with_tooltip_above(tooltip, command), icon, active, icon_size)
+/// A button at the bottom of the sidebar, with its tooltip above it.
+/// Screen readers see a stand-in instead (see `footer_proxies`), and its
+/// bounds are written to `bounds` for that.
+fn sidebar_footer_button(id: &'static str, icon: &'static str, tooltip: &'static str, command: CommandId, bounds: Rc<Cell<Bounds<Pixels>>>) -> gpui::Stateful<gpui::Div> {
+    let el = plain_tooltip(div().id(id), tooltip.into(), shortcut_label(Some(command)), true)
+        .child(gpui::canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full());
+    sidebar_button(el, icon, false, 14.0)
 }
 
 fn sidebar_button(el: gpui::Stateful<gpui::Div>, icon: &'static str, active: bool, icon_size: f32) -> gpui::Stateful<gpui::Div> {
@@ -5019,24 +5026,28 @@ fn sidebar_toggle_label(sidebar_visible: bool) -> &'static str {
 /// drawn last so it stays on top of the pane title, but it's first on
 /// screen, so this stands in for it at the start of the window.
 fn sidebar_toggle_proxy(sidebar_visible: bool, cx: &mut Context<Workspace>) -> gpui::Stateful<gpui::Div> {
-    let mut proxy = div()
-        .id("sidebar-toggle-a11y")
+    let bounds = Bounds::new(point(px(SIDEBAR_TOGGLE_X), px(SIDEBAR_TOGGLE_Y)), size(px(SIDEBAR_TOGGLE_SIZE), px(SIDEBAR_TOGGLE_SIZE)));
+    a11y_proxy("sidebar-toggle-a11y", sidebar_toggle_label(sidebar_visible), CommandId::ToggleSidebar, bounds, cx)
+}
+
+/// An invisible button over `bounds` that only screen readers see, for a
+/// visible button that's out of place in the reading order. Pressing it
+/// runs `command`.
+fn a11y_proxy(id: &'static str, label: &'static str, command: CommandId, bounds: Bounds<Pixels>, cx: &mut Context<Workspace>) -> gpui::Stateful<gpui::Div> {
+    let this = cx.entity().downgrade();
+    div()
+        .id(id)
         .role(Role::Button)
-        .aria_label(sidebar_toggle_label(sidebar_visible))
+        .aria_label(label)
+        .when_some(shortcut_label(Some(command)), |d, s| d.aria_keyshortcuts(s))
         .absolute()
-        .left(px(SIDEBAR_TOGGLE_X))
-        .top(px(SIDEBAR_TOGGLE_Y))
-        .size(px(SIDEBAR_TOGGLE_SIZE))
-        .on_a11y_action(AccessibleAction::Click, {
-            let this = cx.entity().downgrade();
-            move |_, _, cx| {
-                let _ = this.update(cx, |this, cx| this.run_command(CommandId::ToggleSidebar, cx));
-            }
-        });
-    if let Some(s) = shortcut_label(Some(CommandId::ToggleSidebar)) {
-        proxy = proxy.aria_keyshortcuts(s);
-    }
-    proxy
+        .left(bounds.origin.x)
+        .top(bounds.origin.y)
+        .w(bounds.size.width)
+        .h(bounds.size.height)
+        .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+            let _ = this.update(cx, |this, cx| this.run_command(command, cx));
+        })
 }
 
 fn sidebar_toggle_button(sidebar_visible: bool) -> gpui::Stateful<gpui::Div> {
@@ -5940,6 +5951,10 @@ impl Render for Workspace {
                     .occlude()
                     .on_click(cx.listener(|this, _, _, cx| this.run_command(CommandId::ToggleSidebar, cx))),
             )
+            .when(self.sidebar_visible, |d| {
+                d.child(a11y_proxy("sidebar-new-session-a11y", "New Session", CommandId::NewSession, self.footer_bounds[0].get(), cx))
+                    .child(a11y_proxy("sidebar-new-remote-a11y", "New Remote Session", CommandId::NewRemoteSession, self.footer_bounds[1].get(), cx))
+            })
             .children(self.render_marked_text())
             .children(self.render_palette(cx))
             .children(self.context_menu.as_ref().map(|menu| {
