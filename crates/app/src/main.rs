@@ -576,6 +576,14 @@ struct Workspace {
     announce_via: announce::Via,
     /// The value of the terminal's live region: the last thing spoken.
     live_output: String,
+    /// The focused pane's cursor line and the caret's index in it, given
+    /// to VoiceOver as the terminal's text so it echoes typing.
+    cursor_line: Option<(String, usize)>,
+    /// A newer cursor line waiting for typing to pause, since when, and
+    /// the task that hands it over.
+    pending_cursor_line: Option<Option<(String, usize)>>,
+    cursor_line_since: Option<Instant>,
+    cursor_line_task: Option<gpui::Task<()>>,
     last_unfreeze: Option<Instant>,
     /// The sidebar tab being dragged, if any.
     tab_drag: Option<TabDrag>,
@@ -1075,6 +1083,10 @@ impl Workspace {
             announce_task: None,
             announce_via: announce::Via::from_env(),
             live_output: String::new(),
+            cursor_line: None,
+            pending_cursor_line: None,
+            cursor_line_since: None,
+            cursor_line_task: None,
             last_unfreeze: None,
             tab_drag: None,
             tab_shifts: HashMap::new(),
@@ -2495,16 +2507,54 @@ impl Workspace {
         Some(((key, x, y, rows, tab.panes.len()), screen))
     }
 
+    /// Gives VoiceOver the cursor line once typing pauses. Each change
+    /// interrupts VoiceOver's last echo, so one per keystroke leaves only
+    /// the last character heard; a burst like `pwd` goes as one change.
+    fn queue_cursor_line(&mut self, line: Option<(String, usize)>, cx: &mut Context<Self>) {
+        if self.pending_cursor_line.as_ref() == Some(&line) {
+            return;
+        }
+        let now = Instant::now();
+        let since = *self.cursor_line_since.get_or_insert(now);
+        self.pending_cursor_line = Some(line);
+        let due = (now + Duration::from_millis(100)).min(since + Duration::from_millis(400));
+        self.cursor_line_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(due.saturating_duration_since(Instant::now())).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(line) = this.pending_cursor_line.take() {
+                    this.cursor_line = line;
+                    this.cursor_line_since = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     /// Notes new output for VoiceOver to read once it settles.
     fn observe_output(&mut self, cx: &mut Context<Self>) {
-        if !self.announce_output || !announce::voice_over_enabled() {
+        if !announce::voice_over_enabled() {
             self.announcer.reset();
+            self.cursor_line = None;
+            self.pending_cursor_line = None;
             return;
         }
         let Some((key, screen)) = self.focused_screen() else {
             self.announcer.reset();
+            self.cursor_line = None;
+            self.pending_cursor_line = None;
             return;
         };
+        let cursor_line = screen.cursor_row.and_then(|row| {
+            let col = self.active_terminal()?.cursor_position().1.checked_sub(key.1)?;
+            Some(announce::cursor_line(&screen.lines[row], col))
+        });
+        if cursor_line != self.cursor_line {
+            self.queue_cursor_line(cursor_line, cx);
+        }
+        if !self.announce_output {
+            self.announcer.reset();
+            return;
+        }
         let due = self.announcer.due();
         self.announcer.observe(key, screen, Instant::now());
         if self.announcer.due() != due {
@@ -4481,12 +4531,25 @@ impl Workspace {
                     // Always present under the same id, so a new value is
                     // an update AccessKit announces, not a new node.
                     let value = self.live_output.clone();
+                    let cursor_line = self.cursor_line.clone();
                     move |builder| {
                         let id = builder.synthetic_node_id("output");
                         let mut node = accesskit::Node::new(accesskit::Role::Label);
                         node.set_value(value);
                         node.set_live(accesskit::Live::Assertive);
                         builder.push_child(id, node);
+                        // With a text run the terminal is a text area to
+                        // VoiceOver, which echoes typing as the line and
+                        // caret change.
+                        if let Some((text, caret)) = cursor_line {
+                            let id = builder.synthetic_node_id("cursor-line");
+                            let mut run = accesskit::Node::new(accesskit::Role::TextRun);
+                            run.set_character_lengths(text.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
+                            run.set_value(text);
+                            builder.push_child(id, run);
+                            let caret = accesskit::TextPosition { node: id, character_index: caret };
+                            builder.parent_node().set_text_selection(accesskit::TextSelection { anchor: caret, focus: caret });
+                        }
                     }
                 })
                 .aria_label(self.active_tab().map_or("Terminal".to_string(), |(_, tab)| tab_presentation(tab).name.to_string()))

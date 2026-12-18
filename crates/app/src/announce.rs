@@ -88,3 +88,26 @@ mod tests {
         assert_eq!(third, "hi");
     }
 }
+
+/// The cursor's line as VoiceOver's text: the line, padded with spaces
+/// up to the cursor so the caret is never past the end, and the caret's
+/// character index.
+pub fn cursor_line(line: &str, col: usize) -> (String, usize) {
+    let mut text = line.to_string();
+    let len = text.chars().count();
+    if col > len {
+        text.extend(std::iter::repeat_n(' ', col - len));
+    }
+    (text, col)
+}
+
+#[cfg(test)]
+mod cursor_line_tests {
+    use super::cursor_line;
+
+    #[test]
+    fn pads_up_to_the_cursor() {
+        assert_eq!(cursor_line("$ echo", 7), ("$ echo ".to_string(), 7));
+        assert_eq!(cursor_line("$ echo hi", 4), ("$ echo hi".to_string(), 4));
+    }
+}
