@@ -30,7 +30,7 @@ use gpui::{
     App, Bounds, ClipboardItem, ElementInputHandler, EntityInputHandler, UTF16Selection, Context, KeyBinding, Menu, MenuItem, SystemMenuType, actions, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, rgb, size, linear_gradient, linear_color_stop, Rgba,
-    Role, Toggled,
+    AccessibleAction, Role, Toggled,
 };
 use commands::CommandId;
 use action::Action;
@@ -3718,11 +3718,6 @@ impl Workspace {
         let tab_name = look.name.to_string();
         div()
             .id(SharedString::from(format!("tab-{}-{tab_id}", session.name)))
-            .role(Role::Tab)
-            .aria_label(tab_name.clone())
-            .aria_selected(selected)
-            .when(!description.is_empty(), |d| d.aria_description(description))
-            .when_some(nav_shortcut, |d, s| d.aria_keyshortcuts(s))
             .relative()
             .top(px(shift))
             .left(px((1.0 - entrance) * TAB_ENTER_OFFSET))
@@ -3783,7 +3778,22 @@ impl Workspace {
                 )
             })
             .child(
+                // The tab's accessibility node is its name rather than the
+                // whole row, so the row's buttons are its siblings and not
+                // hidden inside it.
                 div()
+                    .id(SharedString::from(format!("tab-name-{}-{tab_id}", session.name)))
+                    .role(Role::Tab)
+                    .aria_label(tab_name.clone())
+                    .aria_selected(selected)
+                    .when(!description.is_empty(), |d| d.aria_description(description))
+                    .when_some(nav_shortcut, |d, s| d.aria_keyshortcuts(s))
+                    .on_a11y_action(AccessibleAction::Click, {
+                        let (this, name) = (cx.entity().downgrade(), session.name.clone());
+                        move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| this.dispatch(Action::SelectTab { session: name.clone(), tab_id }, cx));
+                        }
+                    })
                     .flex_1()
                     .relative()
                     .overflow_hidden()
@@ -3991,14 +4001,18 @@ impl Workspace {
             let name = session.name.clone();
             let toggle_name = session.name.clone();
             let entrance = self.session_entrance(&session.name);
-            list = list.child(
+            let leaving_suffix = if leaving < 1.0 { "-leaving" } else { "" };
+            // Each session's heading and tabs, together for screen readers.
+            let mut group = div()
+                .id(SharedString::from(format!("session-group-{name}{leaving_suffix}")))
+                .role(Role::Group)
+                .aria_label(name.clone())
+                .flex()
+                .flex_col()
+                .gap_0p5();
+            group = group.child(
                 div()
-                    .id(SharedString::from(format!("session-{name}{}", if leaving < 1.0 { "-leaving" } else { "" })))
-                    .role(Role::Heading)
-                    .aria_level(2)
-                    .aria_label(name.clone())
-                    .aria_expanded(!collapsed)
-                    .when(self.is_stuck(&session.name), |d| d.aria_description("not responding"))
+                    .id(SharedString::from(format!("session-{name}{leaving_suffix}")))
                     .relative()
                     .left(px((1.0 - entrance) * TAB_ENTER_OFFSET))
                     .when(entrance < 1.0, |d| d.opacity(entrance))
@@ -4016,7 +4030,24 @@ impl Workspace {
                     .text_color(rgb(crate::config::theme().muted_text))
                     .group(SharedString::from(format!("session-row-{name}")))
                     .child(
-                        div().flex().items_center().gap_2().child(session.name.clone()).when(
+                        div()
+                            .id(SharedString::from(format!("session-name-{name}{leaving_suffix}")))
+                            .role(Role::Heading)
+                            .aria_level(2)
+                            .aria_label(name.clone())
+                            .aria_expanded(!collapsed)
+                            .when(self.is_stuck(&session.name), |d| d.aria_description("not responding"))
+                            .on_a11y_action(AccessibleAction::Click, {
+                                let (this, name) = (cx.entity().downgrade(), name.clone());
+                                move |_, _, cx| {
+                                    let _ = this.update(cx, |this, cx| this.dispatch(Action::ActivateSession(name.clone()), cx));
+                                }
+                            })
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(session.name.clone())
+                            .when(
                             self.is_stuck(&session.name),
                             |d| {
                                 d.child(
@@ -4084,6 +4115,7 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, _, cx| this.dispatch(Action::ActivateSession(name.clone()), cx))),
             );
             if collapsed {
+                list = list.child(group);
                 continue;
             }
             let departed = self.departed_tabs.get(&session.name).map_or(&[][..], |d| d.as_slice());
@@ -4094,7 +4126,7 @@ impl Workspace {
             };
             for (tab, gone) in tabs {
                 let row = self.render_tab_row(session, tab, false, cx);
-                list = list.child(match gone {
+                group = group.child(match gone {
                     _ if leaving < 1.0 => div().opacity(leaving).child(row).into_any_element(),
                     None => row.into_any_element(),
                     Some(d) => {
@@ -4109,15 +4141,16 @@ impl Workspace {
                     }
                 });
             }
+            list = list.child(group);
         }
         list
     }
 
     /// `box:debug` in the session list: a heading and a row for each of
     /// its tabs, looking like a session's.
-    fn render_debug_rows(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_debug_rows(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let theme = crate::config::theme();
-        let mut rows = div().flex().flex_col().gap_0p5().child(
+        let mut rows = div().id("debug-group").role(Role::Group).aria_label(debug_view::SESSION).flex().flex_col().gap_0p5().child(
             div()
                 .id("debug-session")
                 .role(Role::Heading)
@@ -4560,7 +4593,7 @@ impl Workspace {
             .child(
                 div()
                     .id("sidebar")
-                    .role(Role::TabList)
+                    .role(Role::Group)
                     .aria_label(if self.activity_view { "Activity" } else { "Sessions" })
                     .flex_1()
                     .overflow_y_scroll()
@@ -4579,7 +4612,9 @@ impl Workspace {
                     )
                     .child(list),
             )
-            .child(
+            // Deferred so screen readers reach these after the terminal,
+            // as they're at the bottom of the window.
+            .child(gpui::deferred(
                 div()
                     .flex_none()
                     .flex()
@@ -4595,7 +4630,7 @@ impl Workspace {
                         sidebar_header_button_above("sidebar-new-remote", REMOTE_ICON, "New Remote Session", Some(CommandId::NewRemoteSession), false, 14.0)
                             .on_click(cx.listener(|this, _, _, cx| this.dispatch(Action::NewRemoteSession, cx))),
                     ),
-            )
+            ))
             .child(handle)
     }
 }
@@ -4849,13 +4884,17 @@ fn shortcut_label(command: Option<CommandId>) -> Option<String> {
     command.and_then(|id| commands::COMMANDS.iter().find(|c| c.id == id)?.shortcut.map(|s| s.label()))
 }
 
+/// Makes `el` a button named by its tooltip.
 fn tooltip(el: gpui::Stateful<gpui::Div>, label: SharedString, shortcut: Option<String>, above: bool) -> gpui::Stateful<gpui::Div> {
+    let el = el.role(Role::Button).aria_label(label.clone()).when_some(shortcut.clone(), |d, s| d.aria_keyshortcuts(s));
+    plain_tooltip(el, label, shortcut, above)
+}
+
+/// `tooltip` without making `el` a button for screen readers.
+fn plain_tooltip(el: gpui::Stateful<gpui::Div>, label: SharedString, shortcut: Option<String>, above: bool) -> gpui::Stateful<gpui::Div> {
     let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let measured = bounds.clone();
-    el.role(Role::Button)
-        .aria_label(label.clone())
-        .when_some(shortcut.clone(), |d, s| d.aria_keyshortcuts(s))
-        .relative()
+    el.relative()
         .child(
             gpui::canvas(move |b, _, _| measured.set(b), |_, _, _, _| {})
                 .absolute()
@@ -4972,11 +5011,39 @@ fn sidebar_button(el: gpui::Stateful<gpui::Div>, icon: &'static str, active: boo
 
 /// The button that hides and shows the sidebar, next to the traffic
 /// lights: a window outline with a strip down its left side.
+fn sidebar_toggle_label(sidebar_visible: bool) -> &'static str {
+    if sidebar_visible { "Hide Sidebar" } else { "Show Sidebar" }
+}
+
+/// The sidebar toggle as screen readers see it. The visible toggle is
+/// drawn last so it stays on top of the pane title, but it's first on
+/// screen, so this stands in for it at the start of the window.
+fn sidebar_toggle_proxy(sidebar_visible: bool, cx: &mut Context<Workspace>) -> gpui::Stateful<gpui::Div> {
+    let mut proxy = div()
+        .id("sidebar-toggle-a11y")
+        .role(Role::Button)
+        .aria_label(sidebar_toggle_label(sidebar_visible))
+        .absolute()
+        .left(px(SIDEBAR_TOGGLE_X))
+        .top(px(SIDEBAR_TOGGLE_Y))
+        .size(px(SIDEBAR_TOGGLE_SIZE))
+        .on_a11y_action(AccessibleAction::Click, {
+            let this = cx.entity().downgrade();
+            move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| this.run_command(CommandId::ToggleSidebar, cx));
+            }
+        });
+    if let Some(s) = shortcut_label(Some(CommandId::ToggleSidebar)) {
+        proxy = proxy.aria_keyshortcuts(s);
+    }
+    proxy
+}
+
 fn sidebar_toggle_button(sidebar_visible: bool) -> gpui::Stateful<gpui::Div> {
     let (idle, hover) = (rgb(crate::config::theme().icon), rgb(crate::config::theme().icon_hover));
     div()
         .id("sidebar-toggle")
-        .with_tooltip(if sidebar_visible { "Hide Sidebar" } else { "Show Sidebar" }, Some(CommandId::ToggleSidebar))
+        .map(|d| plain_tooltip(d, sidebar_toggle_label(sidebar_visible).into(), shortcut_label(Some(CommandId::ToggleSidebar)), false))
         .group("sidebar-toggle")
         .flex()
         .items_center()
@@ -5023,7 +5090,6 @@ impl Workspace {
         });
         div()
             .id("pane-title")
-            .when_some(title_label, |d, label| d.role(Role::Heading).aria_level(1).aria_label(label))
             .h(px(28.0))
             .flex_none()
             .flex()
@@ -5065,6 +5131,8 @@ impl Workspace {
             })
             .children(look.map(|look| {
                 div()
+                    .id("pane-title-name")
+                    .when_some(title_label, |d, label| d.role(Role::Heading).aria_level(1).aria_label(label))
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -5177,13 +5245,6 @@ impl Workspace {
                 let pane_name = look.name.to_string();
                 let title = div()
                     .id(SharedString::from(format!("pane-title-{pane_id}")))
-                    .role(Role::Heading)
-                    .aria_level(1)
-                    .aria_label(match &look.detail {
-                        Some(d) => format!("{} — {d}", look.name),
-                        None => look.name.to_string(),
-                    })
-                    .when(pane.is_focused, |d| d.aria_description("focused"))
                     .h(title_height)
                     .flex_none()
                     .flex()
@@ -5231,6 +5292,14 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .id(SharedString::from(format!("pane-title-name-{pane_id}")))
+                            .role(Role::Heading)
+                            .aria_level(1)
+                            .aria_label(match &look.detail {
+                                Some(d) => format!("{} — {d}", look.name),
+                                None => look.name.to_string(),
+                            })
+                            .when(pane.is_focused, |d| d.aria_description("focused"))
                             .flex()
                             .items_center()
                             .gap_1p5()
@@ -5799,6 +5868,7 @@ impl Render for Workspace {
                 }),
             )
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.drop_pane_edge(cx)))
+            .child(sidebar_toggle_proxy(self.sidebar_visible, cx))
             .when(openness > 0.0, |d| {
                 // Cached: frames caused only by terminal output reuse the
                 // sidebar's last layout and paint. Not while assistive
