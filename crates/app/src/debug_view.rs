@@ -258,7 +258,7 @@ impl Workspace {
     fn follow_log(&mut self, entries: &[(u64, Entry)]) {
         let scroll = &self.debug_log_scroll;
         let scrolled = -f32::from(scroll.offset().y);
-        let max = f32::from(scroll.max_offset().height);
+        let max = f32::from(scroll.max_offset().y);
         if self.debug_log_shown.is_empty() || scrolled >= max - LOG_ROW / 2.0 {
             scroll.scroll_to_bottom();
         } else {

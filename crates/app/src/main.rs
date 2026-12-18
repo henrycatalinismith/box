@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 
 use gpui::{
-    App, Application, Bounds, ClipboardItem, ElementInputHandler, EntityInputHandler, UTF16Selection, Context, KeyBinding, Menu, MenuItem, SystemMenuType, actions, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
+    App, Bounds, ClipboardItem, ElementInputHandler, EntityInputHandler, UTF16Selection, Context, KeyBinding, Menu, MenuItem, SystemMenuType, actions, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, rgb, size, linear_gradient, linear_color_stop, Rgba,
 };
 use commands::CommandId;
@@ -2706,7 +2706,7 @@ impl Workspace {
         } else {
             return;
         };
-        let max = self.sidebar_scroll.max_offset().height;
+        let max = self.sidebar_scroll.max_offset().y;
         let y = (offset.y + shift).min(px(0.0)).max(-max);
         self.sidebar_scroll.set_offset(point(offset.x, y));
     }
@@ -3459,7 +3459,7 @@ impl Workspace {
     }
 
     fn on_terminal_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         self.close_find(cx);
         let Some(button) = to_mouse_button(event.button) else { return };
         if button == mouse::Button::Left
@@ -3505,7 +3505,7 @@ impl Workspace {
         self.send_mouse(mouse::Event::Move(held), event.position, &event.modifiers);
     }
 
-    fn on_terminal_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_terminal_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(geometry) = self.term_geometry.get() else { return };
         self.scroll_lines += match event.delta {
             ScrollDelta::Lines(d) => d.y,
@@ -4284,7 +4284,7 @@ impl Workspace {
                 .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_terminal_mouse_up))
                 .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_terminal_mouse_up))
                 .on_mouse_move(cx.listener(Self::on_terminal_mouse_move))
-                .on_scroll_wheel(cx.listener(Self::on_terminal_scroll))
+                .on_scroll(cx.listener(Self::on_terminal_scroll))
                 .when(self.hovered_link.is_some(), |d| d.cursor_pointer())
                 .relative()
                 .children(if regions.is_some() { self.render_pane_chrome(cx) } else { vec![] })
@@ -5103,7 +5103,7 @@ impl Workspace {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            window.focus(&this.focus);
+                            window.focus(&this.focus, cx);
                             this.dispatch(Action::FocusPane(pane_id), cx);
                             this.dragging_title = at_window_top;
                         }),
@@ -5819,8 +5819,9 @@ fn install_menus(cx: &mut App) {
                 MenuItem::separator(),
                 MenuItem::action("Quit Box", Quit),
             ],
+            disabled: false,
         },
-        Menu { name: "Edit".into(), items: vec![MenuItem::action("Paste", Paste), MenuItem::action("Clear Terminal", ClearScreen)] },
+        Menu { name: "Edit".into(), items: vec![MenuItem::action("Paste", Paste), MenuItem::action("Clear Terminal", ClearScreen)], disabled: false },
         Menu {
             name: "View".into(),
             items: vec![
@@ -5830,15 +5831,17 @@ fn install_menus(cx: &mut App) {
                 MenuItem::action("Smaller", DecreaseFontSize),
                 MenuItem::action("Actual Size", ResetFontSize),
             ],
+            disabled: false,
         },
         Menu {
             name: "Window".into(),
             items: vec![MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)],
+            disabled: false,
         },
     ]);
     // Closing the main window quits rather than leaving a windowless
     // process with attached zellij clients running.
-    cx.on_window_closed(|cx| {
+    cx.on_window_closed(|cx, _| {
         if !cx.windows().iter().any(|w| w.downcast::<Workspace>().is_some()) {
             cx.quit();
         }
@@ -5865,7 +5868,7 @@ fn appearance_mode(appearance: gpui::WindowAppearance) -> config::Mode {
 fn main() {
     env::fix_launch_environment();
     config::load();
-    Application::new().run(|cx: &mut App| {
+    gpui_platform::application().run(|cx: &mut App| {
         config::set_mode(appearance_mode(cx.window_appearance()));
         install_menus(cx);
         if let Err(e) = fonts::register(SYMBOLS_FONT) {
@@ -5882,8 +5885,7 @@ fn main() {
             }
             None => WindowBounds::Windowed(Bounds::centered(None, size(px(1200.0), px(800.0)), cx)),
         };
-        let window = cx
-            .open_window(
+        cx.open_window(
                 WindowOptions {
                     window_bounds: Some(window_bounds),
                     titlebar: Some(TitlebarOptions {
@@ -5895,12 +5897,11 @@ fn main() {
                 },
                 |window, cx| {
                     let view = cx.new(|cx| Workspace::new(window, cx));
-                    window.focus(&view.focus_handle(cx));
+                    window.focus(&view.focus_handle(cx), cx);
                     view
                 },
             )
-            .unwrap();
-        let _ = window;
+            .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

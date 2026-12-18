@@ -45,7 +45,7 @@ pub fn open(cx: &mut App) {
     let handle = cx.open_window(options, |window, cx| {
         cx.new(|cx| {
             let focus = cx.focus_handle();
-            window.focus(&focus);
+            window.focus(&focus, cx);
             cx.spawn(async move |this, cx| {
                 let version = cx.background_executor().spawn(async { zellij_version() }).await;
                 let _ = this.update(cx, |this: &mut AboutWindow, cx| {
@@ -57,9 +57,12 @@ pub fn open(cx: &mut App) {
             AboutWindow { focus, icon: Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec())), zellij: None, copied: false }
         })
     });
-    if let Ok(handle) = handle {
-        OPEN.with_borrow_mut(|h| *h = Some(handle));
-    }
+    cx.spawn(async move |_| {
+        if let Ok(handle) = handle.await {
+            OPEN.with_borrow_mut(|h| *h = Some(handle));
+        }
+    })
+    .detach();
 }
 
 fn version_info(zellij: Option<&str>) -> String {

@@ -314,7 +314,7 @@ mod tests {
 
     #[test]
     fn cmd_digits_pick_tabs() {
-        let ks = |s: &str| Keystroke::parse(s).unwrap();
+        let ks = |s: &str| Keystroke::parse(s.to_string().leak()).unwrap();
         assert_eq!(tab_number(&ks("cmd-1")), Some(1));
         assert_eq!(tab_number(&ks("cmd-9")), Some(9));
         assert_eq!(tab_number(&ks("cmd-0")), None);

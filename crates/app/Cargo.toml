@@ -7,7 +7,8 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 anyhow = "1.0.105"
 futures = "0.3"
-gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
 kdl = "6.7.1"
 libc = "0.2"
 block2 = "0.6"

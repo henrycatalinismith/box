@@ -126,7 +126,7 @@ fn paint_text(
     // combining marks (see the grid painter), so let it shape naturally.
     let force = (text.chars().count() <= cells).then_some(cw);
     let line = window.text_system().shape_line(SharedString::from(text), fonts.size, &[run], force);
-    let _ = line.paint(at, lh, window, cx);
+    let _ = line.paint(at, lh, gpui::TextAlign::Left, None, window, cx);
     paint_underline(style.underline, line_color, at, cw * cells as f32, lh, window);
 }
 

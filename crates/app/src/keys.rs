@@ -137,7 +137,7 @@ mod tests {
 
     /// A keystroke with key_char filled in the way macOS reports it.
     fn ks(s: &str) -> Keystroke {
-        let mut ks = Keystroke::parse(s).unwrap();
+        let mut ks = Keystroke::parse(s.to_string().leak()).unwrap();
         let m = ks.modifiers;
         ks.key_char = match ks.key.as_str() {
             _ if m.control || m.platform => None,
