@@ -20,3 +20,45 @@ gpui_platform_macos 0.3.0 from crates.io, with two changes in
 
 Drop this and the `[patch.crates-io]` entry in `Cargo.toml` once gpui
 ships fixes for both.
+
+### Upstream status
+
+Checked against gpui's `main` in December 2026. Neither change is there
+yet.
+
+1. **Focus when the adapter is created.** Not reported on its own. It's
+   mentioned in passing in a comment on
+   [zed-industries/gpui#201](https://github.com/zed-industries/gpui/issues/201)
+   ("one case I haven't seen tested is the very first activation"). The
+   change is small and self-contained, so it's a good candidate for its
+   own issue or PR. To reproduce it, launch the app while it's frontmost:
+   no element reports focus until the window loses and regains key
+   status.
+
+2. **`accessibilityFocusedUIElement` on `GPUIView`.** This is
+   [zed-industries/gpui#201](https://github.com/zed-industries/gpui/issues/201).
+   The fix proposed there is to point the `SubclassingAdapter` at
+   `GPUIView` (with `SubclassingAdapter::new`) instead of the content
+   view, and [zed-industries/zed#65186](https://github.com/zed-industries/zed/pull/65186)
+   reportedly fixes both focus and hit testing. Our change only forwards
+   the one method, so hit testing (VoiceOver's touch exploration, Voice
+   Control) still lands on the window. Prefer the upstream fix to this one
+   when it ships, and drop ours.
+
+### Related gpui issues worked around in Box itself
+
+- **Cached views drop their accessibility nodes:**
+  [zed-industries/gpui#200](https://github.com/zed-industries/gpui/issues/200).
+  When a view is drawn from its cache, its subtree leaves the
+  accessibility tree. Box draws the sidebar uncached while assistive
+  technology is connected (see `Workspace::render`). Patches in the
+  issue's comments record a cached view's accessibility subtree and
+  replay it.
+- **Deferred elements leave their accessibility parent.** Not reported
+  anywhere we found. A `deferred` element is added to the accessibility
+  tree under the window's root rather than its parent, because deferred
+  draws are prepainted after the rest of the frame. Deferring the
+  sidebar's footer buttons put them outside the workspace's group, and
+  VoiceOver then skipped the group. Box uses invisible stand-ins
+  (`a11y_proxy`) instead. It has the same cause as #200: prepaint replay
+  and deferral ignore `window.a11y`. It could be a comment there.
