@@ -13,6 +13,9 @@ use crate::theme::THEMES;
 pub struct Palette {
     pub query: String,
     pub selected: usize,
+    /// Whether the arrow keys have moved the selection since the query
+    /// last changed, which moves screen readers from the input to it.
+    pub browsing: bool,
     /// When set, the palette is a prompt for a new name instead of a
     /// command search.
     pub rename: Option<RenameTarget>,
@@ -545,10 +548,12 @@ impl Palette {
             "delete" if self.hosts.is_some() => return self.delete(self.selected),
             "up" if !results.is_empty() => {
                 self.selected = (self.selected + results.len() - 1) % results.len();
+                self.browsing = true;
                 self.scroll.scroll_to_item(self.selected);
             }
             "down" if !results.is_empty() => {
                 self.selected = (self.selected + 1) % results.len();
+                self.browsing = true;
                 self.scroll.scroll_to_item(self.selected);
             }
             "backspace" if m.platform => self.set_query(String::new()),
@@ -585,6 +590,7 @@ impl Palette {
 
     fn set_query(&mut self, query: String) {
         self.query = query;
+        self.browsing = false;
         self.selected = 0;
         self.scroll.scroll_to_item(0);
         if self.close_confirm.is_some() && self.query.is_empty() {
@@ -613,10 +619,22 @@ pub fn render(
 
     let input = div()
         .id("palette-input")
-        .role(if palette.rename.is_some() { Role::TextInput } else { Role::SearchInput })
-        .aria_label(input_label(palette))
+        .map(|d| match palette.rename {
+            Some(_) => d.role(Role::TextInput).aria_label(palette.header().1),
+            None => d
+                .role(Role::EditableComboBox)
+                .aria_label(palette.header().1)
+                .aria_expanded(true)
+                .aria_description(match results.len() {
+                    1 => "1 result".to_string(),
+                    n => format!("{n} results"),
+                }),
+        })
+        .aria_placeholder(input_label(palette))
         .aria_value(palette.query.clone())
-        .when(palette.rename.is_some() || results.is_empty(), |d| d.aria_active_descendant())
+        // Screen readers are on the input until the arrow keys move them
+        // to the selected result.
+        .when(palette.rename.is_some() || results.is_empty() || !palette.browsing, |d| d.aria_active_descendant())
         .flex()
         .items_center()
         .px_4()
@@ -639,7 +657,7 @@ pub fn render(
     let mut list = div()
         .id("palette-results")
         .role(Role::ListBox)
-        .aria_label(input_label(palette))
+        .aria_label(palette.header().1)
         .max_h(px(320.0))
         .overflow_y_scroll()
         .track_scroll(&palette.scroll)
@@ -674,7 +692,7 @@ pub fn render(
             .aria_selected(selected)
             .aria_position_in_set(i + 1)
             .aria_size_of_set(results.len())
-            .when(selected, |d| d.aria_active_descendant())
+            .when(selected && palette.browsing, |d| d.aria_active_descendant())
             .flex()
             .items_center()
             .justify_between()
