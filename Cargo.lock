@@ -9,6 +9,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3b7f7f85a7e5f68090000ed7622545829afd484d210358702ae4cb97dd0c320"
 dependencies = [
  "enumn",
+ "serde",
  "uuid",
 ]
 
@@ -534,6 +535,8 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
  "procinfo",
+ "serde",
+ "serde_json",
  "terminal",
  "zellij",
 ]
@@ -1546,8 +1549,6 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c"
 dependencies = [
  "accesskit",
  "anyhow",

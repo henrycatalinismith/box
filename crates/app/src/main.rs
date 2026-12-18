@@ -13,6 +13,7 @@ mod fonts;
 mod find;
 mod keys;
 mod links;
+mod molerat;
 mod mouse;
 mod palette;
 mod terminal_view;
@@ -794,6 +795,22 @@ impl Workspace {
         }
         zellij::reap_orphans();
         zellij::debug::start();
+        // Molerat apps in panes send their accessibility trees.
+        let (app_tx, mut app_rx) = futures::channel::mpsc::unbounded::<()>();
+        molerat::start(move || {
+            let _ = app_tx.unbounded_send(());
+        });
+        cx.spawn(async move |this, cx| {
+            while app_rx.next().await.is_some() {
+                let Ok(()) = this.update(cx, |this, cx| {
+                    this.terminal_pane.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
         // Keep box:debug current while it's shown.
         cx.spawn(async move |this, cx| {
             loop {
@@ -1469,6 +1486,15 @@ impl Workspace {
         for (session, tab_id, title, body) in posts {
             notify::post(&session, tab_id, &title, &body);
         }
+    }
+
+    /// The molerat app in the focused pane: its session, pane, name and
+    /// tree.
+    fn focused_app(&self) -> Option<(String, u64, String, Arc<molerat::Tree>)> {
+        let (session, tab) = self.active_tab()?;
+        let pane = tab.focused_pane().filter(|p| !p.is_plugin)?.id;
+        let (name, tree) = molerat::tree(session, pane)?;
+        Some((session.to_string(), pane, name, tree))
     }
 
     fn active_tab(&self) -> Option<(&str, &zellij::Tab)> {
@@ -2533,6 +2559,13 @@ impl Workspace {
     /// Notes new output for VoiceOver to read once it settles.
     fn observe_output(&mut self, cx: &mut Context<Self>) {
         if !announce::voice_over_enabled() {
+            self.announcer.reset();
+            self.cursor_line = None;
+            self.pending_cursor_line = None;
+            return;
+        }
+        // The app describes itself, so its output isn't read out.
+        if self.focused_app().is_some() {
             self.announcer.reset();
             self.cursor_line = None;
             self.pending_cursor_line = None;
@@ -4532,7 +4565,12 @@ impl Workspace {
                     // an update AccessKit announces, not a new node.
                     let value = self.live_output.clone();
                     let cursor_line = self.cursor_line.clone();
+                    let app = self.focused_app();
                     move |builder| {
+                        if let Some((session, pane, name, tree)) = app {
+                            molerat::graft(builder, &session, pane, &name, &tree);
+                            return;
+                        }
                         let id = builder.synthetic_node_id("output");
                         let mut node = accesskit::Node::new(accesskit::Role::Label);
                         node.set_value(value);
@@ -4598,6 +4636,24 @@ impl Workspace {
                         |_, _, _| {},
                         move |bounds, _, window, cx| {
                             window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx)
+                        },
+                    )
+                    .absolute()
+                    .size_full()
+                })
+                .child({
+                    let app = self.focused_app();
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            let Some((session, pane, _, tree)) = &app else { return };
+                            for (id, node, action) in molerat::actions(session, *pane, tree) {
+                                let session = session.clone();
+                                let pane = *pane;
+                                window.on_a11y_action(id, action, move |_, _, _| {
+                                    molerat::send_action(&session, pane, node, action)
+                                });
+                            }
                         },
                     )
                     .absolute()
@@ -6321,6 +6377,7 @@ fn appearance_mode(appearance: gpui::WindowAppearance) -> config::Mode {
 
 fn main() {
     env::fix_launch_environment();
+    molerat::export_socket();
     config::load();
     gpui_platform::application().run(|cx: &mut App| {
         config::set_mode(appearance_mode(cx.window_appearance()));
