@@ -140,6 +140,9 @@ fn serve(stream: UnixStream, changed: &(dyn Fn() + Send + Sync)) {
             Ok(Incoming::Tree(tree)) => {
                 let Some(k) = &key else { continue };
                 if let Some(app) = APPS.lock().unwrap().get_mut(k) {
+                    if app.tree.is_none() {
+                        zellij::debug::event("molerat-tree", Some(&k.0), format!("{} nodes from pane {}", tree.nodes.len(), k.1));
+                    }
                     app.tree = Some(Arc::new(tree));
                 }
             }
@@ -160,7 +163,16 @@ fn serve(stream: UnixStream, changed: &(dyn Fn() + Send + Sync)) {
 /// The app in `pane` of `session` and its latest tree, if it has sent one.
 pub fn tree(session: &str, pane: u64) -> Option<(String, Arc<Tree>)> {
     let apps = APPS.lock().unwrap();
-    let app = apps.get(&(session.to_string(), pane))?;
+    let Some(app) = apps.get(&(session.to_string(), pane)) else {
+        static LAST: Mutex<String> = Mutex::new(String::new());
+        let miss = format!("focused {session}/{pane}, apps {:?}", apps.keys().collect::<Vec<_>>());
+        let mut last = LAST.lock().unwrap();
+        if !apps.is_empty() && *last != miss {
+            zellij::debug::event("molerat-miss", Some(session), miss.clone());
+            *last = miss;
+        }
+        return None;
+    };
     Some((app.name.clone(), app.tree.clone()?))
 }
 
