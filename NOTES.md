@@ -38,7 +38,7 @@
 
 ## OSC 508 (semantic trees)
 
-Box implements the terminal side of the OSC 508 draft 0.3: `crates/osc508` is the protocol, `crates/app/src/semantic.rs` grafts trees under the terminal for VoiceOver.
+Box implements the terminal side of the OSC 508 draft 0.3.1: `crates/osc508` is the protocol, `crates/app/src/semantic.rs` grafts trees under the terminal for VoiceOver.
 
 - zellij drops OSC 508 and doesn't answer the support query, so programs in panes reach Box over the socket (`~/Library/Application Support/box/osc508/osc508.sock`, in `OSC508_SOCKET` for zellij servers Box starts). Sessions started by an older Box don't have the variable, so Box also links the draft's well-known path, `~/Library/Application Support/osc508/socket`, to it. The last terminal started owns that link.
 - The escape-sequence transport runs on the terminal's own output, so it only sees what zellij itself sends. It's there for a multiplexer that speaks the protocol.

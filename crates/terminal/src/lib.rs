@@ -899,7 +899,7 @@ mod tests {
         // Detect, enable, send a tree, then show every byte that came back.
         let tree = r#"{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[{"id":1,"role":"button","label":"Go","actions":["click"]}]}"#;
         let script = format!(
-            "stty raw -echo; printf '\\033[?2508$p\\033[c\\033[?2508h\\033[?2509h\\033]508;t=update;{}\\033\\\\'; \
+            "stty raw -echo; printf '\\033[?2508$p\\033[c\\033[?2508h\\033[?2509h\\033]508;t=update:f=1;{}\\033\\\\'; \
              dd bs=1 count=67 2>/dev/null | tr '\\033' E; sleep 5",
             osc508::inband::encode(tree.as_bytes())
         );

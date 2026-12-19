@@ -182,7 +182,7 @@ impl Server {
                 Line::Disable => {
                     self.with(id, |c, _| c.session.end());
                 }
-                Line::Update => self.message(id, Message::Update(line), now),
+                Line::Update => self.message(id, Message::Update { json: line, full: None }, now),
                 Line::Clear => self.message(id, Message::Clear, now),
                 Line::Announce => self.message(id, Message::Announce(line), now),
                 Line::Hello { .. } | Line::Unknown => continue,

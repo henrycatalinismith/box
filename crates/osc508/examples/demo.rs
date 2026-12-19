@@ -262,12 +262,13 @@ impl App {
 
 /// `payload` as one OSC 508 message, in as many chunks as it takes.
 fn osc(kind: &str, id: u64, payload: &Value) -> String {
+    let full = if payload["full"] == true { ":f=1" } else { "" };
     let payload = encode(payload.to_string().as_bytes());
     let chunks: Vec<_> = payload.as_bytes().chunks(4000).collect();
     let last = chunks.len() - 1;
     let chunk = |(n, c): (usize, &&[u8])| {
         let more = if n < last { ":m=1" } else { "" };
-        format!("\x1b]508;t={kind}:i={id}{more};{}\x1b\\", std::str::from_utf8(c).unwrap())
+        format!("\x1b]508;t={kind}{full}:i={id}{more};{}\x1b\\", std::str::from_utf8(c).unwrap())
     };
     chunks.iter().enumerate().map(chunk).collect()
 }

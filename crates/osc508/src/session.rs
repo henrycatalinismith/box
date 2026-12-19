@@ -26,7 +26,8 @@ const MAX_LOG: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     /// JSON, as in §8.1.
-    Update(Vec<u8>),
+    /// In-band updates also say outside the JSON whether they're full (§3.1).
+    Update { json: Vec<u8>, full: Option<bool> },
     Clear,
     /// JSON, as in §4.
     Announce(Vec<u8>),
@@ -285,7 +286,8 @@ impl Session {
         }
     }
 
-    /// Part of an update has arrived, so it isn't overdue yet.
+    /// Part of a full update has arrived, so it isn't overdue yet. If the
+    /// rest never comes, the retry still does.
     pub fn arriving(&mut self, now: Instant) {
         if let Some(Waiting { retry: Some(at), .. }) = &mut self.waiting {
             *at = (*at).max(now + DEMAND_RETRY);
@@ -297,8 +299,8 @@ impl Session {
             return;
         }
         match message {
-            Message::Update(json) if self.trees => self.update(&json, now),
-            Message::Update(_) => {}
+            Message::Update { json, full } if self.trees => self.update(&json, full, now),
+            Message::Update { .. } => {}
             Message::Clear => {
                 self.note("clear");
                 self.tree = None;
@@ -308,9 +310,13 @@ impl Session {
         }
     }
 
-    fn update(&mut self, json: &[u8], now: Instant) {
+    fn update(&mut self, json: &[u8], flagged: Option<bool>, now: Instant) {
         let update: Result<crate::tree::Update, _> = serde_json::from_slice(json);
-        let full = update.as_ref().is_ok_and(|u| u.full);
+        let full = update.as_ref().map_or(flagged == Some(true), |u| u.full);
+        if flagged.is_some_and(|f| f != full) {
+            self.note("rejected update: f doesn't match full");
+            return;
+        }
         // Until the full update comes, only a full one can be used.
         if !full && update.is_ok() && self.waiting.is_some() {
             return;
@@ -426,7 +432,7 @@ mod tests {
         {"id":65538,"role":"button","custom_actions":[{"id":3,"label":"Stage"}]}]}"#;
 
     fn update(s: &mut Session, json: &str, now: Instant) {
-        s.message(Message::Update(json.into()), now);
+        s.message(Message::Update { json: json.into(), full: None }, now);
     }
 
     fn started(now: Instant) -> Session {

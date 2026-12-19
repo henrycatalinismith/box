@@ -94,11 +94,15 @@ impl Bridge {
             Event::Osc { len, params, payload } if self.enabled => {
                 let Some(message) = self.assembler.push(len, &params, &payload, Instant::now()) else { return };
                 let (kind, json) = match &message {
-                    Message::Update(json) => ("update", &json[..]),
+                    Message::Update { json, .. } => ("update", &json[..]),
                     Message::Announce(json) => ("announce", &json[..]),
                     Message::Clear => ("clear", &b"{}"[..]),
                 };
                 if let Ok(mut line @ Value::Object(_)) = serde_json::from_slice(json) {
+                    // The socket has no `f` for Box to check.
+                    if matches!(message, Message::Update { full: Some(f), .. } if f != (line["full"] == true)) {
+                        return;
+                    }
                     line["t"] = kind.into();
                     self.send(line);
                 }

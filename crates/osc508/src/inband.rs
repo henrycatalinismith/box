@@ -122,34 +122,38 @@ pub struct Assembler {
 struct Partial {
     kind: String,
     id: Option<u32>,
+    /// `f=1`: part of a full update.
+    full: bool,
     /// When its last chunk arrived.
     last: Instant,
     payload: Vec<u8>,
 }
 
 impl Assembler {
-    /// Whether an update has started arriving but isn't all here.
-    pub fn is_receiving_update(&self) -> bool {
-        self.partial.as_ref().is_some_and(|p| p.kind == "update")
+    /// Whether a full update has started arriving but isn't all here.
+    pub fn is_receiving_full_update(&self) -> bool {
+        self.partial.as_ref().is_some_and(|p| p.full)
     }
 
     /// The message this sequence completes, if it does.
     pub fn push(&mut self, len: usize, params: &str, payload: &[u8], now: Instant) -> Option<Message> {
-        let (mut kind, mut id, mut more) = (None, None, false);
+        let (mut kind, mut id, mut more, mut full) = (None, None, false, false);
         for (key, value) in params.split(':').filter_map(|p| p.split_once('=')) {
             match key {
                 "t" => kind = Some(value),
                 "i" => id = value.parse::<u32>().ok().filter(|i| *i < 1 << 31),
                 "m" => more = value == "1",
+                "f" => full = value == "1",
                 _ => {}
             }
         }
         let kind = kind.filter(|k| matches!(*k, "update" | "clear" | "announce"))?;
-        let continues = self.partial.take().filter(|p| id.is_some() && p.id == id && p.kind == kind && now.duration_since(p.last) <= CHUNK_TIMEOUT);
+        let full = full && kind == "update";
+        let continues = self.partial.take().filter(|p| id.is_some() && p.id == id && p.kind == kind && p.full == full && now.duration_since(p.last) <= CHUNK_TIMEOUT);
         if len > CHUNK_BYTES {
             return None;
         }
-        let mut message = continues.unwrap_or_else(|| Partial { kind: kind.into(), id, last: now, payload: vec![] });
+        let mut message = continues.unwrap_or_else(|| Partial { kind: kind.into(), id, full, last: now, payload: vec![] });
         message.last = now;
         message.payload.extend_from_slice(payload);
         if message.payload.len() > MESSAGE_BYTES.div_ceil(3) * 4 {
@@ -163,7 +167,7 @@ impl Assembler {
             return Some(Message::Clear);
         }
         let json = decode(&message.payload).filter(|j| j.len() <= MESSAGE_BYTES)?;
-        Some(if kind == "update" { Message::Update(json) } else { Message::Announce(json) })
+        Some(if kind == "update" { Message::Update { json, full: Some(full) } } else { Message::Announce(json) })
     }
 }
 
@@ -263,7 +267,7 @@ impl Reader {
             Event::Osc { len, params, payload } => {
                 if let Some(message) = self.assembler.push(len, &params, &payload, now) {
                     session.message(message, now);
-                } else if self.assembler.is_receiving_update() {
+                } else if self.assembler.is_receiving_full_update() {
                     session.arriving(now);
                 }
             }
@@ -310,7 +314,7 @@ mod tests {
     }
 
     fn full() -> String {
-        osc("t=update", &encode(FULL.as_bytes()))
+        osc("t=update:f=1", &encode(FULL.as_bytes()))
     }
 
     #[test]
@@ -341,16 +345,16 @@ mod tests {
         let payload = encode(FULL.as_bytes()).trim_end_matches('=').to_string();
         let (a, b) = payload.split_at(31);
         let mut rig = Rig::new();
-        rig.read("\x1b[?2508h").read(&osc("t=update:i=7:m=1", a)).read("cells");
+        rig.read("\x1b[?2508h").read(&osc("t=update:f=1:i=7:m=1", a)).read("cells");
         assert!(!rig.has_tree());
-        assert!(rig.read(&osc("t=update:i=7", b)).has_tree());
+        assert!(rig.read(&osc("t=update:f=1:i=7", b)).has_tree());
     }
 
     #[test]
     fn interrupted_late_and_oversized_chunks_are_discarded() {
         let payload = encode(FULL.as_bytes());
         let (a, b) = payload.split_at(32);
-        let (first, last) = (osc("t=update:i=7:m=1", a), osc("t=update:i=7", b));
+        let (first, last) = (osc("t=update:f=1:i=7:m=1", a), osc("t=update:f=1:i=7", b));
         let mut rig = Rig::new();
         rig.read("\x1b[?2508h").read(&first).read(&osc("t=announce:i=8", "e30=")).read(&last);
         assert!(!rig.has_tree());
@@ -362,13 +366,40 @@ mod tests {
         let (b, c) = b.split_at(32);
         rig.read(&first);
         rig.now += Duration::from_millis(900);
-        rig.read(&osc("t=update:i=7:m=1", b));
+        rig.read(&osc("t=update:f=1:i=7:m=1", b));
         rig.now += Duration::from_millis(900);
-        assert!(rig.read(&osc("t=update:i=7", c)).has_tree());
+        assert!(rig.read(&osc("t=update:f=1:i=7", c)).has_tree());
         rig.read("\x1b[?2508l\x1b[?2508h");
 
         let padded = FULL.replace("hello", &"x".repeat(1000)).replace("\"seq\"", &format!("\"pad\":\"{}\",\"seq\"", "y".repeat(3000)));
-        assert!(!rig.read(&osc("t=update", &encode(padded.as_bytes()))).has_tree());
+        assert!(!rig.read(&osc("t=update:f=1", &encode(padded.as_bytes()))).has_tree());
+    }
+
+    #[test]
+    fn the_full_flag_must_match_the_payload() {
+        let mut rig = Rig::new();
+        rig.read("\x1b[?2508h").read(&osc("t=update", &encode(FULL.as_bytes())));
+        assert!(!rig.has_tree());
+        rig.read(&full()).read(&osc("t=update:f=1", &encode(br#"{"seq":2}"#)));
+        assert_eq!(rig.session.lock().unwrap().tree().unwrap().seq, 1);
+    }
+
+    #[test]
+    fn only_a_full_update_arriving_holds_off_the_retry() {
+        let retried = |params: &str| {
+            let mut rig = Rig::new();
+            rig.read("\x1b[?2508h");
+            rig.now += Duration::from_millis(1900);
+            rig.read(&osc(params, "AAAA"));
+            let mut session = rig.session.lock().unwrap();
+            // The rest never comes, so it's asked for again in the end.
+            [2500, 4000].map(|ms| {
+                session.poll(rig.now + Duration::from_millis(ms - 1900));
+                !session.take_replies().is_empty()
+            })
+        };
+        assert_eq!(retried("t=update:f=1:i=1:m=1"), [false, true]);
+        assert_eq!(retried("t=update:i=1:m=1"), [true, false]);
     }
 
     #[test]
