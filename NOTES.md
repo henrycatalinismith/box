@@ -35,3 +35,15 @@
 - ⌘T presses are queued per session and sent to zellij one `new-tab` at a time, with one session read once the queue is empty. Sent all at once (one `zellij action` process per press), they queue up inside the server: a burst of ~30 took up to ~1 s each and most hit zellij's own "did not complete within 1s, its outcome is unknown", though the tabs were usually still created.
 - Dead end: optimistic placeholder tabs. Box showed a "New Tab" row with a spinner and a blank "Waiting for zellij…" pane straight away, swapping each placeholder for the next tab zellij listed. It felt instant, but it meant box keeping its own idea of which tabs exist and which is active, and fighting zellij over focus: each `new-tab` focuses the tab it makes, the concurrent calls finished in any order, and after a burst zellij's plugin pushes still reported the active tab jumping through the new tabs at random for a second or so (seemingly as the short-lived `zellij action` clients went away). Pinning the newest placeholder, switching to its tab at the end and dropping stale lists each helped but didn't stop the highlight dancing. Sending the calls one at a time fixed both the lag and the dancing, so zellij stays the only source of tab state.
 - Untried: batching a burst into one call, either `new-tab --layout` with a layout of several tabs (unverified that 0.46 opens them all) or asking box's plugin to open them with `new_tabs_with_layout`.
+
+## OSC 508 (semantic trees)
+
+Box implements the terminal side of the OSC 508 draft 0.2: `crates/osc508` is the protocol, `crates/app/src/semantic.rs` grafts trees under the terminal for VoiceOver.
+
+- zellij drops OSC 508 and doesn't answer the support query, so programs in panes reach Box over the socket (`~/Library/Application Support/box/osc508/osc508.sock`, in `OSC508_SOCKET` for zellij servers Box starts). Sessions started by an older Box don't have the variable, so their programs have to know the path.
+- The escape-sequence transport runs on the terminal's own output, so it only sees what zellij itself sends. It's there for a multiplexer that speaks the protocol.
+- `cargo run -p osc508 --example demo` is a small history search to try it with. `--example bridge -- <program>` runs a program that only speaks escape sequences, and carries them to Box over the socket.
+- Trees are asked for while something is using the window's accessibility tree. `BOX_OSC508_DEMAND=always` asks for them regardless.
+- `scripts/debug.sh events | grep osc508` shows sessions, demands, full updates, rejected updates and why, and actions. Tree content is never logged.
+- Not sent to programs: `focus`, because VoiceOver asks for it just by moving its cursor, and `dismiss`, which AccessKit lacks. AccessKit's macOS adapter (0.26) doesn't expose positions ("2 of 3"), expanded state or custom actions. `terminal` nodes don't show their cells yet.
+- Remote sessions aren't covered: the socket isn't forwarded over ssh.
