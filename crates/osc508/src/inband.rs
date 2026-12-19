@@ -11,6 +11,7 @@ use base64::engine::DecodePaddingMode;
 use crate::session::{Accepts, Message, Session};
 use crate::{CHUNK_BYTES, MESSAGE_BYTES, MODE, MODE_ACTIONS, MODE_TEXT_ACTIONS};
 
+/// The longest gap between one chunk and the next.
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(1);
 /// As much as the terminal itself holds back in synchronised output.
 const MAX_HELD_BYTES: usize = 2 * 1024 * 1024;
@@ -121,11 +122,17 @@ pub struct Assembler {
 struct Partial {
     kind: String,
     id: Option<u32>,
-    since: Instant,
+    /// When its last chunk arrived.
+    last: Instant,
     payload: Vec<u8>,
 }
 
 impl Assembler {
+    /// Whether an update has started arriving but isn't all here.
+    pub fn is_receiving_update(&self) -> bool {
+        self.partial.as_ref().is_some_and(|p| p.kind == "update")
+    }
+
     /// The message this sequence completes, if it does.
     pub fn push(&mut self, len: usize, params: &str, payload: &[u8], now: Instant) -> Option<Message> {
         let (mut kind, mut id, mut more) = (None, None, false);
@@ -138,11 +145,12 @@ impl Assembler {
             }
         }
         let kind = kind.filter(|k| matches!(*k, "update" | "clear" | "announce"))?;
-        let continues = self.partial.take().filter(|p| id.is_some() && p.id == id && p.kind == kind && now.duration_since(p.since) <= CHUNK_TIMEOUT);
+        let continues = self.partial.take().filter(|p| id.is_some() && p.id == id && p.kind == kind && now.duration_since(p.last) <= CHUNK_TIMEOUT);
         if len > CHUNK_BYTES {
             return None;
         }
-        let mut message = continues.unwrap_or_else(|| Partial { kind: kind.into(), id, since: now, payload: vec![] });
+        let mut message = continues.unwrap_or_else(|| Partial { kind: kind.into(), id, last: now, payload: vec![] });
+        message.last = now;
         message.payload.extend_from_slice(payload);
         if message.payload.len() > MESSAGE_BYTES.div_ceil(3) * 4 {
             return None;
@@ -164,9 +172,8 @@ impl Assembler {
 pub struct Modes(Arc<AtomicU8>);
 
 impl Modes {
-    fn store(&self, session: &Session) {
-        let accepts = session.accepts();
-        let bits = [session.is_enabled(), accepts.numeric, accepts.text];
+    pub fn set(&self, enabled: bool, accepts: Accepts) {
+        let bits = [enabled, accepts.numeric, accepts.text];
         self.0.store(bits.iter().enumerate().map(|(i, on)| (*on as u8) << i).sum(), Ordering::Release);
     }
 
@@ -229,7 +236,7 @@ impl Reader {
                     self.handle(event, &mut session, at);
                 }
             }
-            self.modes.store(&session);
+            self.modes.set(session.is_enabled(), session.accepts());
             for r in session.take_replies() {
                 reply(r.to_bytes());
             }
@@ -241,7 +248,7 @@ impl Reader {
             Event::Mode(MODE, true) => {
                 self.began_on_alt = self.alt_screen;
                 self.assembler = Assembler::default();
-                session.enable(now);
+                session.enable(true, now);
             }
             Event::Mode(MODE, false) | Event::Gone => session.end(),
             Event::Mode(MODE_ACTIONS, on) => session.set_accepts(Accepts { numeric: on, ..session.accepts() }),
@@ -256,6 +263,8 @@ impl Reader {
             Event::Osc { len, params, payload } => {
                 if let Some(message) = self.assembler.push(len, &params, &payload, now) {
                     session.message(message, now);
+                } else if self.assembler.is_receiving_update() {
+                    session.arriving(now);
                 }
             }
             // The terminal's own parser answers, with `Modes::report`.
@@ -349,6 +358,15 @@ mod tests {
         rig.now += Duration::from_millis(1100);
         assert!(!rig.read(&last).has_tree());
 
+        // The limit is on each gap, not the whole message.
+        let (b, c) = b.split_at(32);
+        rig.read(&first);
+        rig.now += Duration::from_millis(900);
+        rig.read(&osc("t=update:i=7:m=1", b));
+        rig.now += Duration::from_millis(900);
+        assert!(rig.read(&osc("t=update:i=7", c)).has_tree());
+        rig.read("\x1b[?2508l\x1b[?2508h");
+
         let padded = FULL.replace("hello", &"x".repeat(1000)).replace("\"seq\"", &format!("\"pad\":\"{}\",\"seq\"", "y".repeat(3000)));
         assert!(!rig.read(&osc("t=update", &encode(padded.as_bytes()))).has_tree());
     }
@@ -394,7 +412,10 @@ mod tests {
         let mut rig = Rig::new();
         let modes = rig.reader.modes();
         assert_eq!(modes.report(2508).unwrap(), "\x1b[?2508;2$y");
-        rig.read("\x1b[?2508;2510h");
+        // The action modes only count after 2508.
+        rig.read("\x1b[?2510h\x1b[?2508h");
+        assert_eq!(modes.report(2510).unwrap(), "\x1b[?2510;2$y");
+        rig.read("\x1b[?2510h");
         assert_eq!(modes.report(2508).unwrap(), "\x1b[?2508;1$y");
         assert_eq!(modes.report(2509).unwrap(), "\x1b[?2509;2$y");
         assert_eq!(modes.report(2510).unwrap(), "\x1b[?2510;1$y");

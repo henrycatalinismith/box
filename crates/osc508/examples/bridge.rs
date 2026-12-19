@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use osc508::inband::{Assembler, Event, Modes, Scanner};
-use osc508::session::{NUMERIC_ACTIONS, Message, Reply, Request};
+use osc508::session::{Accepts, NUMERIC_ACTIONS, Message, Reply, Request};
 use osc508::{MODE, MODE_ACTIONS};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde_json::{Value, json};
@@ -57,9 +57,9 @@ struct Bridge {
     input: mpsc::Sender<Vec<u8>>,
     assembler: Assembler,
     modes: Modes,
-    wanted: [bool; 3],
-    /// The modes the socket was last told about.
-    enabled: [bool; 3],
+    /// Whether the program has a session, and which actions it takes.
+    enabled: bool,
+    accepts: Accepts,
     socket: Option<UnixStream>,
     alt: bool,
     began_on_alt: bool,
@@ -74,14 +74,15 @@ impl Bridge {
                     let _ = self.input.send(reply.into_bytes());
                 }
             }
-            Event::Mode(mode, on) => {
-                if mode == MODE {
-                    self.end();
-                    self.wanted = [on, false, false];
-                    self.began_on_alt = self.alt;
-                } else if self.wanted[0] {
-                    self.wanted[if mode == MODE_ACTIONS { 1 } else { 2 }] = on;
-                }
+            Event::Mode(MODE, on) => {
+                self.end();
+                self.enabled = on;
+                self.began_on_alt = self.alt;
+                self.enable();
+            }
+            Event::Mode(mode, on) if self.enabled => {
+                *(if mode == MODE_ACTIONS { &mut self.accepts.numeric } else { &mut self.accepts.text }) = on;
+                self.enable();
             }
             Event::AltScreen(on) => {
                 self.alt = on;
@@ -90,10 +91,8 @@ impl Bridge {
                 }
             }
             Event::Gone => self.end(),
-            Event::Osc { len, params, payload } => {
+            Event::Osc { len, params, payload } if self.enabled => {
                 let Some(message) = self.assembler.push(len, &params, &payload, Instant::now()) else { return };
-                self.sync();
-                let Some(socket) = &mut self.socket else { return };
                 let (kind, json) = match &message {
                     Message::Update(json) => ("update", &json[..]),
                     Message::Announce(json) => ("announce", &json[..]),
@@ -101,39 +100,45 @@ impl Bridge {
                 };
                 if let Ok(mut line @ Value::Object(_)) = serde_json::from_slice(json) {
                     line["t"] = kind.into();
-                    common::send(socket, line);
+                    self.send(line);
                 }
             }
-            Event::Sync(_) => {}
+            Event::Mode(..) | Event::Osc { .. } | Event::Sync(_) => {}
         }
     }
 
-    /// Tells the socket about mode changes, all at once: `enable` starts a
-    /// new session, so one per mode would ask for a tree each time.
-    fn sync(&mut self) {
-        if !self.wanted[0] || self.enabled == self.wanted {
-            return;
+    fn connect(&mut self) -> bool {
+        self.socket = common::connect(&self.name);
+        if let Some(socket) = &self.socket {
+            let (lines, input) = (common::lines(socket), self.input.clone());
+            std::thread::spawn(move || lines.filter_map(|l| to_bytes(&l)).try_for_each(|b| input.send(b)));
         }
-        if self.socket.is_none() {
-            self.socket = common::connect(&self.name);
-            if let Some(socket) = &self.socket {
-                let (lines, input) = (common::lines(socket), self.input.clone());
-                std::thread::spawn(move || lines.filter_map(|l| to_bytes(&l)).try_for_each(|b| input.send(b)));
+        self.socket.is_some()
+    }
+
+    fn send(&mut self, line: Value) -> bool {
+        self.socket.as_mut().is_some_and(|s| common::send(s, line))
+    }
+
+    /// Starts the session, or changes which actions it takes, connecting
+    /// again if Box has restarted.
+    fn enable(&mut self) {
+        self.modes.set(self.enabled, self.accepts);
+        if self.enabled {
+            let line = json!({"t": "enable", "actions": self.accepts.numeric, "text_actions": self.accepts.text});
+            if !self.send(line.clone()) && self.connect() {
+                self.send(line);
             }
         }
-        if let Some(socket) = &mut self.socket {
-            common::send(socket, json!({"t": "enable", "actions": self.wanted[1], "text_actions": self.wanted[2]}));
-            self.enabled = self.wanted;
-        }
     }
 
-    /// Closing the connection is the socket's `disable`.
     fn end(&mut self) {
-        if let Some(socket) = self.socket.take() {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
+        if self.enabled {
+            self.send(json!({"t": "disable"}));
         }
         self.assembler = Assembler::default();
-        (self.wanted, self.enabled) = Default::default();
+        (self.enabled, self.accepts) = Default::default();
+        self.modes.set(false, self.accepts);
     }
 }
 
@@ -182,18 +187,18 @@ fn main() -> Result<()> {
 
     // Without Box there's nobody to answer for, so queries go unanswered
     // and the program sees an ordinary terminal.
-    let reachable = common::connect(&name).is_some();
     let mut bridge = Bridge {
         name,
         input,
         assembler: Assembler::default(),
         modes: Modes::default(),
-        wanted: [false; 3],
-        enabled: [false; 3],
+        enabled: false,
+        accepts: Accepts::default(),
         socket: None,
         alt: false,
         began_on_alt: false,
     };
+    let reachable = bridge.connect();
     let mut scanner = Scanner::default();
     let mut out = std::io::stdout();
     let mut buf = [0; 64 * 1024];
@@ -211,7 +216,6 @@ fn main() -> Result<()> {
             bytes = rest;
         }
         out.flush()?;
-        bridge.sync();
     }
     bridge.end();
     let status = child.wait()?;

@@ -10,8 +10,13 @@ use crate::tree::{Live, Reject, Tree, clean_text};
 use crate::{CHUNK_BYTES, FLAGS, MAX_NODES, MESSAGE_BYTES, VERSION};
 
 /// How long to wait for the full update a `demand` asks for before
-/// asking again.
-const DEMAND_RETRY: Duration = Duration::from_secs(1);
+/// asking again. Doubles each time, up to the maximum (§8.4).
+const DEMAND_RETRY: Duration = Duration::from_secs(2);
+const MAX_DEMAND_RETRY: Duration = Duration::from_secs(60);
+/// How long to leave a program that sent a bad full update before asking
+/// for another, and how many times to in one session.
+const BAD_TREE_RETRY: Duration = Duration::from_secs(10);
+const BAD_TREE_TRIES: usize = 3;
 /// The most announcements passed on per second. Later ones replace the
 /// last one waiting.
 const ANNOUNCEMENTS_PER_SECOND: usize = 4;
@@ -153,17 +158,33 @@ pub struct Accepts {
     pub text: bool,
 }
 
+impl Accepts {
+    pub fn takes(&self, request: &Request) -> bool {
+        if request.is_text() { self.text } else { self.numeric }
+    }
+}
+
+/// Waiting for a full update. Incremental ones are ignored meanwhile, so
+/// those already on their way don't each ask for another full tree.
+#[derive(Debug)]
+struct Waiting {
+    /// When to send `demand` again, if ever.
+    retry: Option<Instant>,
+    delay: Duration,
+}
+
 #[derive(Debug, Default)]
 pub struct Session {
     enabled: bool,
+    /// Whether the program sends trees here, rather than only taking
+    /// actions (§10).
+    trees: bool,
     accepts: Accepts,
     /// Whether a consumer is attached.
     wanted: bool,
     tree: Option<Arc<Tree>>,
-    /// When a full update was asked for, until it comes. Incremental
-    /// updates already on their way are ignored meanwhile, so that each
-    /// one doesn't ask for another full tree.
-    demanded: Option<Instant>,
+    waiting: Option<Waiting>,
+    bad_trees: usize,
     replies: Vec<Reply>,
     announcements: Vec<Announcement>,
     announced: Vec<Instant>,
@@ -174,30 +195,49 @@ impl Session {
     /// Starts a session, replacing any the last program left behind. The
     /// action modes start off, so a program never gets an OSC because a
     /// crashed one asked for them.
-    pub fn enable(&mut self, now: Instant) {
+    pub fn enable(&mut self, trees: bool, now: Instant) {
         self.end();
         self.enabled = true;
         self.note("enable");
         self.replies.push(Reply::Capabilities);
-        if self.wanted {
-            self.demand(now);
+        self.set_trees(trees, now);
+    }
+
+    /// Changes whether the program sends its trees here.
+    pub fn set_trees(&mut self, trees: bool, now: Instant) {
+        if self.trees == trees || !self.enabled {
+            return;
+        }
+        self.trees = trees;
+        self.tree = None;
+        self.waiting = None;
+        if trees && self.wanted {
+            self.demand(DEMAND_RETRY, now);
         }
     }
 
-    /// Ends the session and drops the tree.
+    /// Ends the session and drops the tree. The program isn't told: it has
+    /// usually gone, and a shell would take a reply for typing (§6.5).
     pub fn end(&mut self) {
         if self.enabled {
             self.note("end");
         }
         self.enabled = false;
+        self.trees = false;
         self.accepts = Accepts::default();
         self.tree = None;
-        self.demanded = None;
+        self.waiting = None;
+        self.bad_trees = 0;
+        self.replies.clear();
         self.announcements.clear();
     }
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub fn sends_trees(&self) -> bool {
+        self.trees
     }
 
     pub fn accepts(&self) -> Accepts {
@@ -218,22 +258,38 @@ impl Session {
             return;
         }
         self.wanted = wanted;
-        if !self.enabled {
+        if !self.trees {
             return;
         }
         if wanted {
-            self.demand(now);
+            self.demand(DEMAND_RETRY, now);
         } else {
-            self.demanded = None;
+            self.waiting = None;
             self.note("idle");
             self.replies.push(Reply::Idle);
         }
     }
 
-    fn demand(&mut self, now: Instant) {
-        self.demanded = Some(now);
+    fn demand(&mut self, delay: Duration, now: Instant) {
+        self.waiting = Some(Waiting { retry: Some(now + delay), delay });
         self.note("demand");
         self.replies.push(Reply::Demand);
+    }
+
+    /// Asks again for a full update that's overdue. Call every second or so.
+    pub fn poll(&mut self, now: Instant) {
+        if let Some(Waiting { retry: Some(at), delay }) = self.waiting
+            && now >= at
+        {
+            self.demand((delay * 2).min(MAX_DEMAND_RETRY), now);
+        }
+    }
+
+    /// Part of an update has arrived, so it isn't overdue yet.
+    pub fn arriving(&mut self, now: Instant) {
+        if let Some(Waiting { retry: Some(at), .. }) = &mut self.waiting {
+            *at = (*at).max(now + DEMAND_RETRY);
+        }
     }
 
     pub fn message(&mut self, message: Message, now: Instant) {
@@ -241,10 +297,12 @@ impl Session {
             return;
         }
         match message {
-            Message::Update(json) => self.update(&json, now),
+            Message::Update(json) if self.trees => self.update(&json, now),
+            Message::Update(_) => {}
             Message::Clear => {
                 self.note("clear");
                 self.tree = None;
+                self.waiting = None;
             }
             Message::Announce(json) => self.announce(&json, now),
         }
@@ -253,8 +311,8 @@ impl Session {
     fn update(&mut self, json: &[u8], now: Instant) {
         let update: Result<crate::tree::Update, _> = serde_json::from_slice(json);
         let full = update.as_ref().is_ok_and(|u| u.full);
-        let resyncing = self.demanded.is_some_and(|at| now.duration_since(at) < DEMAND_RETRY);
-        if !full && resyncing {
+        // Until the full update comes, only a full one can be used.
+        if !full && update.is_ok() && self.waiting.is_some() {
             return;
         }
         let result = update
@@ -265,18 +323,21 @@ impl Session {
             Ok(tree) => {
                 if full {
                     self.note(format!("full update seq {}, {} nodes", tree.seq, tree.nodes.len()));
-                    self.demanded = None;
+                    self.waiting = None;
                 }
                 self.tree = Some(Arc::new(tree));
             }
             Err(why) => {
                 self.note(format!("rejected update: {why}"));
-                // Asking again after a bad full update would only get the
-                // same one back, forever.
                 if full {
-                    self.demanded = None;
-                } else if self.wanted {
-                    self.demand(now);
+                    // Asking again at once would only get the same tree
+                    // back, forever.
+                    self.tree = None;
+                    self.bad_trees += 1;
+                    let retry = (self.wanted && self.bad_trees <= BAD_TREE_TRIES).then(|| now + BAD_TREE_RETRY);
+                    self.waiting = Some(Waiting { retry, delay: BAD_TREE_RETRY });
+                } else if self.wanted && self.waiting.is_none() {
+                    self.demand(DEMAND_RETRY, now);
                 }
             }
         }
@@ -309,16 +370,25 @@ impl Session {
         self.tree.clone()
     }
 
+    /// Whether the tree has the node, and the node lists the action.
+    pub fn lists(&self, node: u32, request: &Request) -> bool {
+        let Some(target) = self.tree.as_ref().and_then(|t| t.nodes.get(&node)) else { return false };
+        match request {
+            Request::Custom(id) => target.custom_actions.iter().any(|a| a.id == *id),
+            r => target.accepts(r.name()),
+        }
+    }
+
     /// Passes on an action, if the node still exists, lists it, and the
     /// program can receive it (§9).
     pub fn act(&mut self, node: u32, request: Request) -> bool {
-        let Some(target) = self.tree.as_ref().and_then(|t| t.nodes.get(&node)) else { return false };
-        let listed = match &request {
-            Request::Custom(id) => target.custom_actions.iter().any(|a| a.id == *id),
-            r => target.accepts(r.name()),
-        };
-        let deliverable = if request.is_text() { self.accepts.text } else { self.accepts.numeric };
-        if !listed || !deliverable {
+        self.lists(node, &request) && self.deliver(node, request)
+    }
+
+    /// Sends an action already checked with `lists`, which may have been
+    /// against another connection's tree.
+    pub fn deliver(&mut self, node: u32, request: Request) -> bool {
+        if !self.accepts.takes(&request) {
             return false;
         }
         self.note(format!("action {} on node {node}", request.name()));
@@ -362,7 +432,7 @@ mod tests {
     fn started(now: Instant) -> Session {
         let mut s = Session::default();
         s.set_wanted(true, now);
-        s.enable(now);
+        s.enable(true, now);
         assert_eq!(s.take_replies(), [Reply::Capabilities, Reply::Demand]);
         update(&mut s, FULL, now);
         s
@@ -381,7 +451,7 @@ mod tests {
     fn consumers_coming_and_going_send_demand_and_idle() {
         let now = Instant::now();
         let mut s = Session::default();
-        s.enable(now);
+        s.enable(true, now);
         assert_eq!(s.take_replies(), [Reply::Capabilities]);
         s.set_wanted(true, now);
         s.set_wanted(true, now);
@@ -398,9 +468,13 @@ mod tests {
         }
         assert_eq!(s.take_replies(), [Reply::Demand]);
         assert_eq!(s.tree().unwrap().seq, 1);
-        // The answer got lost, so it's asked for again.
-        update(&mut s, r#"{"seq":6}"#, now + Duration::from_secs(2));
-        assert_eq!(s.take_replies(), [Reply::Demand]);
+        // The answer got lost, so it's asked for again, less and less often.
+        let mut asked = vec![];
+        for second in 0..200 {
+            s.poll(now + Duration::from_secs(second));
+            asked.extend(s.take_replies().iter().map(|_| second));
+        }
+        assert_eq!(asked, [2, 6, 14, 30, 62, 122, 182]);
         update(&mut s, &FULL.replace("\"seq\":1", "\"seq\":7"), now);
         update(&mut s, r#"{"seq":8}"#, now);
         assert!(s.take_replies().is_empty());
@@ -411,9 +485,48 @@ mod tests {
     fn a_bad_full_update_does_not_loop() {
         let now = Instant::now();
         let mut s = started(now);
-        update(&mut s, r#"{"full":true,"seq":2,"root":1,"focus":1,"name":"t","nodes":[]}"#, now);
+        let bad = r#"{"full":true,"seq":2,"root":1,"focus":1,"name":"t","nodes":[]}"#;
+        update(&mut s, bad, now);
+        update(&mut s, r#"{"seq":3}"#, now);
+        assert!(s.tree().is_none() && s.take_replies().is_empty());
+        // A program that answers every time with the same tree.
+        let mut asked = vec![];
+        for second in 0..600 {
+            let now = now + Duration::from_secs(second);
+            s.poll(now);
+            if !s.take_replies().is_empty() {
+                asked.push(second);
+                update(&mut s, bad, now);
+            }
+        }
+        assert_eq!(asked, [10, 20, 30]);
+        update(&mut s, FULL, now);
+        assert!(s.tree().is_some());
+    }
+
+    #[test]
+    fn a_slow_answer_is_not_asked_for_again() {
+        let now = Instant::now();
+        let mut s = started(now);
+        update(&mut s, r#"{"seq":9}"#, now);
+        s.take_replies();
+        let later = |ms| now + Duration::from_millis(ms);
+        s.arriving(later(1900));
+        s.poll(later(2500));
         assert!(s.take_replies().is_empty());
-        assert_eq!(s.tree().unwrap().seq, 1);
+        s.poll(later(4000));
+        assert_eq!(s.take_replies(), [Reply::Demand]);
+    }
+
+    #[test]
+    fn nothing_is_sent_once_a_session_ends() {
+        let now = Instant::now();
+        let mut s = Session::default();
+        s.set_wanted(true, now);
+        s.enable(true, now);
+        s.end();
+        s.poll(now + Duration::from_secs(9));
+        assert!(s.take_replies().is_empty());
     }
 
     #[test]
@@ -444,7 +557,7 @@ mod tests {
         let now = Instant::now();
         let mut s = started(now);
         s.set_accepts(Accepts { numeric: true, text: true });
-        s.enable(now);
+        s.enable(true, now);
         assert!(s.tree().is_none());
         assert_eq!(s.accepts(), Accepts::default());
     }

@@ -166,7 +166,8 @@ impl Node {
             if value.len() > MAX_VALUE {
                 return bad("value too long");
             }
-            if !clean(value, self.multiline) {
+            let multiline = self.multiline || matches!(self.role.as_str(), "document" | "code" | "log");
+            if !clean(value, multiline) {
                 return bad("control character in value");
             }
         }
@@ -176,9 +177,10 @@ impl Node {
 
 /// Replaces bidirectional overrides and isolates with zero-width spaces,
 /// one for one so `sel` offsets still line up. False if `text` has a
-/// control character it shouldn't.
+/// control character it shouldn't: only newline and tab, and only in
+/// multi-line values.
 fn clean(text: &mut String, multiline: bool) -> bool {
-    if text.chars().any(|c| c.is_control() && !(multiline && c == '\n')) {
+    if text.chars().any(|c| c.is_control() && !(multiline && matches!(c, '\n' | '\t'))) {
         return false;
     }
     let is_bidi = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
@@ -422,7 +424,12 @@ mod tests {
         let node = |rest: &str| apply(&format!(r#"{{"seq":2,"nodes":[{{"id":3,"role":"textbox",{rest}}}]}}"#)).map(|t| t.nodes[&3].clone());
         assert!(node(r#""label":"a\u001b[31m""#).is_err());
         assert!(node(r#""value":"a\nb""#).is_err());
-        assert!(node(r#""value":"a\nb","multiline":true"#).is_ok());
+        assert!(node(r#""value":"a\nb\tc","multiline":true"#).is_ok());
+        assert!(node(r#""label":"a\tb","multiline":true"#).is_err());
+        for (role, ok) in [("document", true), ("code", true), ("log", true), ("text", false)] {
+            let json = format!(r#"{{"seq":2,"nodes":[{{"id":3,"role":"{role}","value":"fn\n\tx"}}]}}"#);
+            assert_eq!(apply(&json).is_ok(), ok, "{role}");
+        }
         assert!(node(&format!(r#""label":"{}""#, "x".repeat(1025))).is_err());
         assert_eq!(node(r#""label":"a\u202eb""#).unwrap().label.as_deref(), Some("a\u{200b}b"));
         assert_eq!(node(r#""value":"hunter2","protected":true"#).unwrap().value, None);

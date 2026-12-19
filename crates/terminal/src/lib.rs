@@ -423,6 +423,11 @@ impl Terminal {
         self.with_semantics(|s| s.set_wanted(wanted, Instant::now()));
     }
 
+    /// Ask again for a tree that's overdue. Call every second or so.
+    pub fn poll_semantics(&self) {
+        self.with_semantics(|s| s.poll(Instant::now()));
+    }
+
     /// Ask the program to act on one of its nodes.
     pub fn semantic_action(&self, node: u32, request: osc508::session::Request) -> bool {
         self.with_semantics(|s| s.act(node, request))

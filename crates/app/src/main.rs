@@ -817,6 +817,21 @@ impl Workspace {
             }
         })
         .detach();
+        // Ask again for trees that are overdue.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let Ok(()) = this.read_with(cx, |this, _| {
+                    this.terminals.values().for_each(|t| t.poll_semantics());
+                    if let Some(server) = semantic::server() {
+                        server.poll();
+                    }
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
         // Keep box:debug current while it's shown.
         cx.spawn(async move |this, cx| {
             loop {

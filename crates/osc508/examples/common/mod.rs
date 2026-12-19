@@ -39,21 +39,19 @@ pub fn size() -> (u16, u16) {
 }
 
 /// Connects to the terminal's socket and says which zellij pane this is.
-/// Sessions older than Box's OSC 508 support lack the variable, so Box's
-/// usual path is tried too.
+/// Tries the well-known path if the variable is unset or out of date.
 pub fn connect(name: &str) -> Option<UnixStream> {
     let session = std::env::var("ZELLIJ_SESSION_NAME").ok()?;
     let pane = std::env::var("ZELLIJ_PANE_ID").ok()?;
-    let path = std::env::var(osc508::SOCKET_ENV).ok().or_else(|| {
-        Some(format!("{}/Library/Application Support/box/osc508/osc508.sock", std::env::var("HOME").ok()?))
-    })?;
-    let mut stream = UnixStream::connect(path).ok()?;
+    let paths = std::env::var_os(osc508::SOCKET_ENV).map(Into::into).into_iter().chain(osc508::socket::well_known_path());
+    let mut stream = paths.filter_map(|p: std::path::PathBuf| UnixStream::connect(p).ok()).next()?;
     send(&mut stream, json!({"t": "hello", "v": 1, "name": name, "pid": std::process::id(), "mux": "zellij", "session": session, "pane": pane}));
     Some(stream)
 }
 
-pub fn send(stream: &mut UnixStream, line: Value) {
-    let _ = stream.write_all(format!("{line}\n").as_bytes());
+/// False if the terminal has gone.
+pub fn send(stream: &mut UnixStream, line: Value) -> bool {
+    stream.write_all(format!("{line}\n").as_bytes()).is_ok()
 }
 
 pub fn lines(stream: &UnixStream) -> impl Iterator<Item = Value> + use<> {

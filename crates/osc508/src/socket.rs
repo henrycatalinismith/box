@@ -2,9 +2,9 @@
 //! drops OSC 508, so this is how programs in Box's panes reach Box.
 
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Instant;
@@ -23,16 +23,59 @@ pub type Pane = (String, String);
 enum Line {
     Hello { name: Option<String>, pid: Option<u32>, mux: Option<String>, session: Option<String>, pane: Option<String> },
     Enable {
+        #[serde(default = "yes")]
+        trees: bool,
         #[serde(default)]
         actions: bool,
         #[serde(default)]
         text_actions: bool,
     },
+    Disable,
     Update,
     Clear,
     Announce,
     #[serde(other)]
     Unknown,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Where programs look when `OSC508_SOCKET` is unset, as it is in a
+/// multiplexer server older than the terminal (§10).
+pub fn well_known_path() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/osc508/socket"));
+    }
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("osc508"));
+    Some(dir.or_else(|| {
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(std::env::var_os("HOME")?).ok()?);
+        Some(PathBuf::from(format!("/tmp/osc508-{uid}")))
+    })?
+    .join("socket"))
+}
+
+/// Points `link` at the socket at `path`, taking it over from any
+/// terminal started earlier.
+pub fn link(path: &Path, link: &Path) -> io::Result<()> {
+    private_dir(link)?;
+    remove(link)?;
+    symlink(path, link)
+}
+
+/// Makes the directory `file` goes in, readable only by the user.
+fn private_dir(file: &Path) -> io::Result<()> {
+    let dir = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+fn remove(file: &Path) -> io::Result<()> {
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 struct Connection {
@@ -74,13 +117,8 @@ impl Server {
     /// Listens at `path`, in a directory of its own only the user can
     /// read. `changed` is called whenever there may be something new.
     pub fn start(path: &Path, changed: impl Fn() + Send + Sync + 'static, log: impl Fn(&str, Option<&str>, String) + Send + Sync + 'static) -> io::Result<Arc<Self>> {
-        let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        match std::fs::remove_file(path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+        private_dir(path)?;
+        remove(path)?;
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         let server = Arc::new(Self { state: Default::default(), changed: Box::new(changed), log: Box::new(log) });
@@ -104,7 +142,6 @@ impl Server {
         let mut id = None;
         while let Ok(Some(line)) = read_line(&mut lines) {
             let Some(line) = line else {
-                self.with(id, |c, _| c.session.take_log());
                 (self.log)("osc508-bad-line", None, "too long".into());
                 continue;
             };
@@ -124,18 +161,26 @@ impl Server {
                     (self.log)("osc508-connect", Some(&session), format!("{name} pid {} in pane {pane}", pid.unwrap_or(0)));
                     id = Some(self.connect((session, pane), &out));
                 }
-                Line::Enable { actions, text_actions } => {
+                Line::Enable { trees, actions, text_actions } => {
                     let order = {
                         let mut state = self.state();
                         state.next += 1;
                         state.next
                     };
                     self.with(id, |c, wanted| {
-                        c.order = order;
                         c.session.set_wanted(wanted, now);
-                        c.session.enable(now);
+                        // Once a session is going, this only changes its flags.
+                        if c.session.is_enabled() {
+                            c.session.set_trees(trees, now);
+                        } else {
+                            c.order = order;
+                            c.session.enable(trees, now);
+                        }
                         c.session.set_accepts(Accepts { numeric: actions, text: text_actions });
                     });
+                }
+                Line::Disable => {
+                    self.with(id, |c, _| c.session.end());
                 }
                 Line::Update => self.message(id, Message::Update(line), now),
                 Line::Clear => self.message(id, Message::Clear, now),
@@ -212,15 +257,35 @@ impl Server {
         }
     }
 
+    /// Asks again for trees that are overdue. Call every second or so.
+    pub fn poll(&self) {
+        let ids: Vec<_> = self.state().connections.iter().map(|c| c.id).collect();
+        for id in ids {
+            self.with(Some(id), |c, _| c.session.poll(Instant::now()));
+        }
+    }
+
     /// The tree of the program that owns a pane, if it has sent one.
     pub fn surface(&self, session: &str, pane: &str) -> Option<Surface> {
         let state = self.state();
         let owner = state.owner(session, pane)?;
-        Some(Surface { connection: owner.id, tree: owner.session.tree()?, accepts: owner.session.accepts() })
+        let (own, other) = (owner.session.accepts(), state.actions_only(&owner.pane).map(|c| c.session.accepts()).unwrap_or_default());
+        let accepts = Accepts { numeric: own.numeric || other.numeric, text: own.text || other.text };
+        Some(Surface { connection: owner.id, tree: owner.session.tree()?, accepts })
     }
 
+    /// Sends an action on a node of `connection`'s tree, to the pane's
+    /// actions-only connection if there's one that takes it.
     pub fn act(&self, connection: u64, node: u32, request: Request) -> bool {
-        self.with(Some(connection), |c, _| c.session.act(node, request)).unwrap_or(false)
+        let target = {
+            let state = self.state();
+            let Some(owner) = state.connections.iter().find(|c| c.id == connection) else { return false };
+            if !owner.session.lists(node, &request) {
+                return false;
+            }
+            state.actions_only(&owner.pane).filter(|c| c.session.accepts().takes(&request)).map_or(connection, |c| c.id)
+        };
+        self.with(Some(target), |c, _| c.session.deliver(node, request)).unwrap_or(false)
     }
 
     /// Takes every waiting announcement, keeping those from `pane`'s owner.
@@ -240,7 +305,11 @@ impl Server {
 
 impl State {
     fn owner(&self, session: &str, pane: &str) -> Option<&Connection> {
-        self.connections.iter().filter(|c| c.session.is_enabled() && c.pane.0 == session && c.pane.1 == pane).max_by_key(|c| c.order)
+        self.connections.iter().filter(|c| c.session.sends_trees() && c.pane.0 == session && c.pane.1 == pane).max_by_key(|c| c.order)
+    }
+
+    fn actions_only(&self, pane: &Pane) -> Option<&Connection> {
+        self.connections.iter().filter(|c| c.session.is_enabled() && !c.session.sends_trees() && c.pane == *pane).max_by_key(|c| c.order)
     }
 }
 
@@ -373,6 +442,61 @@ mod tests {
         rig.wait(|s| name(s).as_deref() == Some("inner"));
         drop(inner);
         rig.wait(|s| name(s).as_deref() == Some("outer"));
+    }
+
+    #[test]
+    fn flags_change_and_sessions_end_without_reconnecting() {
+        let rig = Rig::new("flags");
+        rig.server.set_wanted(true);
+        let mut p = rig.program("3");
+        assert_eq!(p.receive()["t"], "demand");
+        p.send_tree("one");
+        rig.wait(|s| name(s).is_some());
+        p.send(json!({"t":"enable","actions":true}));
+        rig.wait(|s| s.surface("s", "3").is_some_and(|s| s.accepts == Accepts { numeric: true, text: false }));
+        p.send(json!({"t":"disable"}));
+        rig.wait(|s| name(s).is_none());
+        // The change of flags sent nothing: capabilities come next.
+        p.send(json!({"t":"enable"}));
+        assert_eq!(p.receive()["t"], "caps");
+        assert_eq!(p.receive()["t"], "demand");
+    }
+
+    #[test]
+    fn an_actions_only_connection_takes_its_panes_actions() {
+        let rig = Rig::new("actions-only");
+        rig.server.set_wanted(true);
+        let mut trees = rig.program("3");
+        assert_eq!(trees.receive()["t"], "demand");
+        trees.send_tree("one");
+        rig.wait(|s| name(s).is_some());
+        let mut actions = rig.program("3");
+        assert_eq!(actions.receive()["t"], "demand");
+        actions.send(json!({"t":"enable","trees":false,"text_actions":true}));
+        // Its own tree would be ignored, and the other keeps the pane.
+        actions.send_tree("two");
+        rig.wait(|s| name(s).as_deref() == Some("one"));
+        let surface = rig.server.surface("s", "3").unwrap();
+        assert!(rig.server.act(surface.connection, 1, Request::SetValue("hi".into())));
+        assert_eq!(actions.receive()["do"], "set_value");
+        assert!(!rig.server.act(surface.connection, 1, Request::Standard("click")));
+        // Sending trees after all asks for one.
+        actions.send(json!({"t":"enable"}));
+        assert_eq!(actions.receive()["t"], "demand");
+    }
+
+    #[test]
+    fn a_link_leads_to_the_latest_socket() {
+        let (one, two) = (Rig::new("link-one"), Rig::new("link-two"));
+        let well_known = one.path.with_file_name("dir").join("socket");
+        link(&one.path, &well_known).unwrap();
+        link(&two.path, &well_known).unwrap();
+        let mut p = Program(BufReader::new(UnixStream::connect(&well_known).unwrap()));
+        p.send(json!({"t":"hello","mux":"zellij","session":"s","pane":"3"}));
+        p.send(json!({"t":"enable"}));
+        p.send_tree("linked");
+        two.wait(|s| name(s).is_some());
+        assert!(name(&one.server).is_none());
     }
 
     #[test]

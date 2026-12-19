@@ -38,7 +38,13 @@ pub fn export_socket() {
 pub fn start(changed: impl Fn() + Send + Sync + 'static) {
     let Some(path) = socket_path() else { return };
     match Server::start(&path, changed, |kind, session, detail| zellij::debug::event(kind, session, detail)) {
-        Ok(server) => drop(SERVER.set(server)),
+        Ok(server) => {
+            drop(SERVER.set(server));
+            // For programs in zellij servers that don't have the variable.
+            if let Some(Err(e)) = osc508::socket::well_known_path().map(|link| osc508::socket::link(&path, &link)) {
+                zellij::debug::event("osc508-unlinked", None, e.to_string());
+            }
+        }
         Err(e) => zellij::debug::event("osc508-unavailable", None, e.to_string()),
     }
 }
@@ -261,8 +267,11 @@ impl Program {
         if let Some(v) = value {
             node.set_value(v);
         }
-        if let Some(v) = &wire.description {
-            node.set_description(v.clone());
+        // AccessKit's macOS adapter doesn't pass on positions.
+        let position = wire.pos.zip(wire.size).map(|(pos, size)| format!("{pos} of {size}"));
+        let description: Vec<_> = wire.description.iter().cloned().chain(position).collect();
+        if !description.is_empty() {
+            node.set_description(description.join(", "));
         }
         if let Some(v) = &wire.placeholder {
             node.set_placeholder(v.clone());
@@ -515,7 +524,7 @@ mod tests {
         {"id":1,"role":"group","label":"History","children":[2,3,4]},
         {"id":2,"role":"textbox","multiline":true,"value":"añb\ncd","sel":{"anchor":1,"focus":5},"actions":["focus","set_value","set_selection"],"bounds":[2,1,200,1]},
         {"id":3,"role":"status","label":"3 results"},
-        {"id":4,"role":"made-up","actions":["click"],"labelled_by":[3,99]}]"#;
+        {"id":4,"role":"made-up","actions":["click"],"description":"Runs it","pos":1,"size":3,"labelled_by":[3,99]}]"#;
 
     #[test]
     fn nodes_become_platform_nodes() {
@@ -527,6 +536,12 @@ mod tests {
         assert_eq!((status.value(), status.label(), status.live()), (Some("3 results"), None, Some(accesskit::Live::Polite)));
         let other = built(&p, 4);
         assert_eq!((other.role(), other.labelled_by()), (Role::GenericContainer, &[p.node_id(3)][..]));
+    }
+
+    #[test]
+    fn positions_are_read_from_the_description() {
+        let node = built(&program(NODES, BOTH), 4);
+        assert_eq!((node.description(), node.position_in_set()), (Some("Runs it, 1 of 3"), Some(1)));
     }
 
     #[test]
