@@ -6,6 +6,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 base64 = "0.22"
+libc = "0.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 # The version alacritty_terminal uses.
@@ -13,5 +14,4 @@ vte = "0.15"
 
 [dev-dependencies]
 anyhow = "1.0.105"
-libc = "0.2"
 portable-pty = "0.9"

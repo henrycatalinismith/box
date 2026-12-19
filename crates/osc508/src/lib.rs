@@ -1,4 +1,4 @@
-//! The terminal side of OSC 508, the Semantic Tree Protocol, draft 0.3.1:
+//! The terminal side of OSC 508, the Semantic Tree Protocol, draft 0.3.2:
 //! programs describe their interface as a tree of controls, and the
 //! terminal hands it to screen readers and other consumers.
 //!

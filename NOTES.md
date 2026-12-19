@@ -38,7 +38,7 @@
 
 ## OSC 508 (semantic trees)
 
-Box implements the terminal side of the OSC 508 draft 0.3.1: `crates/osc508` is the protocol, `crates/app/src/semantic.rs` grafts trees under the terminal for VoiceOver.
+Box implements the terminal side of the OSC 508 draft 0.3.2: `crates/osc508` is the protocol, `crates/app/src/semantic.rs` grafts trees under the terminal for VoiceOver.
 
 - zellij drops OSC 508 and doesn't answer the support query, so programs in panes reach Box over the socket (`~/Library/Application Support/box/osc508/osc508.sock`, in `OSC508_SOCKET` for zellij servers Box starts). Sessions started by an older Box don't have the variable, so Box also links the draft's well-known path, `~/Library/Application Support/osc508/socket`, to it. The last terminal started owns that link.
 - The escape-sequence transport runs on the terminal's own output, so it only sees what zellij itself sends. It's there for a multiplexer that speaks the protocol.
@@ -47,4 +47,6 @@ Box implements the terminal side of the OSC 508 draft 0.3.1: `crates/osc508` is 
 - `scripts/debug.sh events | grep osc508` shows sessions, demands, full updates, rejected updates and why, and actions. Tree content is never logged.
 - Not sent to programs: `focus`, because VoiceOver asks for it just by moving its cursor, and `dismiss`, which AccessKit lacks. AccessKit's macOS adapter (0.26) doesn't expose expanded state or custom actions, or positions, which Box adds to the description ("2 of 3") instead. `terminal` nodes don't show their cells yet.
 - Actions-only connections get the actions for trees another connection sent for the same pane. A tree in the terminal's own output comes from a multiplexer with its own node ids, so its actions always go back the same way.
+- A program that mentions tmux as well as zellij in its hello is only used if its nearest multiplexer process is zellij, so that the tmux variables must be inherited. Otherwise its tree could cover an unknown part of the pane.
+- The socket still takes the hello from before draft 0.3.2 (`mux`, `session` and `pane` as strings), until the Go library has changed over.
 - Remote sessions aren't covered: the socket isn't forwarded over ssh.

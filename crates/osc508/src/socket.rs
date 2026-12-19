@@ -1,6 +1,7 @@
 //! The socket transport (§10): the same messages as JSON lines. zellij
 //! drops OSC 508, so this is how programs in Box's panes reach Box.
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -21,7 +22,7 @@ pub type Pane = (String, String);
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 enum Line {
-    Hello { name: Option<String>, pid: Option<u32>, mux: Option<String>, session: Option<String>, pane: Option<String> },
+    Hello(Hello),
     Enable {
         #[serde(default = "yes")]
         trees: bool,
@@ -36,6 +37,99 @@ enum Line {
     Announce,
     #[serde(other)]
     Unknown,
+}
+
+#[derive(Deserialize)]
+struct Hello {
+    name: Option<String>,
+    pid: Option<u32>,
+    mux: Option<Mux>,
+    /// Only in drafts before 0.3.2, beside `mux` as a string.
+    session: Option<String>,
+    pane: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Mux {
+    /// Every multiplexer the program's environment mentions.
+    All(Vec<MuxPane>),
+    One(String),
+}
+
+#[derive(Deserialize)]
+struct MuxPane {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    server: String,
+    #[serde(default)]
+    pane: String,
+}
+
+impl Hello {
+    /// The zellij pane the program says it's in, and the other
+    /// multiplexers it mentions.
+    fn place(&mut self) -> Option<(Pane, Vec<String>)> {
+        match self.mux.take()? {
+            Mux::All(mut all) => {
+                let i = all.iter().position(|m| m.kind == "zellij" && !m.server.is_empty() && !m.pane.is_empty())?;
+                let zellij = all.remove(i);
+                Some(((zellij.server, zellij.pane), all.into_iter().map(|m| m.kind).collect()))
+            }
+            Mux::One(kind) if kind == "zellij" => Some(((self.session.take()?, self.pane.take()?), vec![])),
+            Mux::One(_) => None,
+        }
+    }
+}
+
+/// Whether the other multiplexers a program mentions are only variables
+/// its zellij server inherited, rather than running inside the pane. Only
+/// tmux's processes are known well enough to say.
+fn are_stale(others: &[String], pid: Option<u32>, stream: &UnixStream) -> bool {
+    // A forwarded socket's pid is from another machine.
+    let Some(pid) = pid.filter(|p| peer_pid(stream) == Some(*p)) else { return false };
+    others.iter().all(|kind| kind == "tmux")
+        && std::process::Command::new("/bin/ps")
+            .args(["-axo", "pid=,ppid=,comm="])
+            .output()
+            .is_ok_and(|ps| zellij_is_innermost(&String::from_utf8_lossy(&ps.stdout), pid))
+}
+
+/// Whether a process's nearest multiplexer is zellij, given every
+/// process's id, parent and path.
+fn zellij_is_innermost(ps: &str, mut pid: u32) -> bool {
+    let processes: HashMap<u32, (u32, &str)> = ps
+        .lines()
+        .filter_map(|line| {
+            let (pid, rest) = line.trim_start().split_once(' ')?;
+            let (parent, path) = rest.trim_start().split_once(' ')?;
+            Some((pid.parse().ok()?, (parent.parse().ok()?, path.trim().rsplit('/').next()?)))
+        })
+        .collect();
+    for _ in 0..processes.len() {
+        let Some((parent, name)) = processes.get(&pid) else { return false };
+        match *name {
+            "zellij" => return true,
+            name if name.starts_with("tmux") => return false,
+            _ => pid = *parent,
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut pid: libc::pid_t = 0;
+    let mut len = size_of::<libc::pid_t>() as libc::socklen_t;
+    let result = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) };
+    (result == 0).then(|| pid.try_into().ok())?
+}
+
+#[cfg(not(target_os = "macos"))]
+fn peer_pid(_: &UnixStream) -> Option<u32> {
+    None
 }
 
 fn yes() -> bool {
@@ -81,6 +175,9 @@ fn remove(file: &Path) -> io::Result<()> {
 struct Connection {
     id: u64,
     pane: Pane,
+    /// Whether it may be in another multiplexer inside the pane, which
+    /// could be showing anything. Its trees are never asked for or used.
+    nested: bool,
     /// When it last enabled, in order. The latest owns its pane, and the
     /// one before gets it back when it goes.
     order: u64,
@@ -151,15 +248,19 @@ impl Server {
             };
             let now = Instant::now();
             match kind {
-                Line::Hello { name, pid, mux, session, pane } if id.is_none() => {
-                    let (Some("zellij"), Some(session), Some(pane)) = (mux.as_deref(), session, pane) else {
+                Line::Hello(mut hello) if id.is_none() => {
+                    let Some(((session, pane), others)) = hello.place() else {
                         // Everything Box shows is in zellij.
                         (self.log)("osc508-refused", None, "hello without a zellij pane".into());
                         return;
                     };
-                    let name = name.and_then(crate::tree::clean_text).unwrap_or_default();
-                    (self.log)("osc508-connect", Some(&session), format!("{name} pid {} in pane {pane}", pid.unwrap_or(0)));
-                    id = Some(self.connect((session, pane), &out));
+                    let name = hello.name.and_then(crate::tree::clean_text).unwrap_or_default();
+                    (self.log)("osc508-connect", Some(&session), format!("{name} pid {} in pane {pane}", hello.pid.unwrap_or(0)));
+                    let nested = !others.is_empty() && !are_stale(&others, hello.pid, &out);
+                    if nested {
+                        (self.log)("osc508-nested", Some(&session), format!("pane {pane}: not using its trees, as it may be in another multiplexer"));
+                    }
+                    id = Some(self.connect((session, pane), nested, &out));
                 }
                 Line::Enable { trees, actions, text_actions } => {
                     let order = {
@@ -185,7 +286,7 @@ impl Server {
                 Line::Update => self.message(id, Message::Update { json: line, full: None }, now),
                 Line::Clear => self.message(id, Message::Clear, now),
                 Line::Announce => self.message(id, Message::Announce(line), now),
-                Line::Hello { .. } | Line::Unknown => continue,
+                Line::Hello(_) | Line::Unknown => continue,
             }
             (self.changed)();
         }
@@ -200,7 +301,7 @@ impl Server {
         }
     }
 
-    fn connect(&self, pane: Pane, out: &UnixStream) -> u64 {
+    fn connect(&self, pane: Pane, nested: bool, out: &UnixStream) -> u64 {
         let (writer, rx) = mpsc::channel::<Vec<u8>>();
         // Its own thread, so a program that stops reading can't block the UI.
         if let Ok(mut out) = out.try_clone() {
@@ -215,7 +316,7 @@ impl Server {
         let mut state = self.state();
         state.next += 1;
         let id = state.next;
-        state.connections.push(Connection { id, pane, order: id, session: Session::default(), writer });
+        state.connections.push(Connection { id, pane, nested, order: id, session: Session::default(), writer });
         id
     }
 
@@ -228,7 +329,7 @@ impl Server {
         let mut state = self.state();
         let wanted = state.wanted;
         let c = state.connections.iter_mut().find(|c| Some(c.id) == id)?;
-        let result = change(c, wanted);
+        let result = change(c, wanted && !c.nested);
         let logs = c.flush();
         let session = c.pane.0.clone();
         drop(state);
@@ -248,7 +349,7 @@ impl Server {
             }
             state.wanted = wanted;
             for c in &mut state.connections {
-                c.session.set_wanted(wanted, Instant::now());
+                c.session.set_wanted(wanted && !c.nested, Instant::now());
                 logs.extend(c.flush().into_iter().map(|l| (c.pane.0.clone(), l)));
             }
         }
@@ -305,11 +406,11 @@ impl Server {
 
 impl State {
     fn owner(&self, session: &str, pane: &str) -> Option<&Connection> {
-        self.connections.iter().filter(|c| c.session.sends_trees() && c.pane.0 == session && c.pane.1 == pane).max_by_key(|c| c.order)
+        self.connections.iter().filter(|c| !c.nested && c.session.sends_trees() && c.pane.0 == session && c.pane.1 == pane).max_by_key(|c| c.order)
     }
 
     fn actions_only(&self, pane: &Pane) -> Option<&Connection> {
-        self.connections.iter().filter(|c| c.session.is_enabled() && !c.session.sends_trees() && c.pane == *pane).max_by_key(|c| c.order)
+        self.connections.iter().filter(|c| !c.nested && c.session.is_enabled() && !c.session.sends_trees() && c.pane == *pane).max_by_key(|c| c.order)
     }
 }
 
@@ -373,7 +474,7 @@ mod tests {
             let stream = UnixStream::connect(&self.path).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut p = Program(BufReader::new(stream));
-            p.send(json!({"t":"hello","v":1,"name":"t","pid":1,"mux":"zellij","session":"s","pane":pane}));
+            p.send(json!({"t":"hello","v":1,"name":"t","pid":1,"mux":[{"kind":"zellij","server":"s","pane":pane}]}));
             p.send(json!({"t":"enable","actions":true,"text_actions":true}));
             assert_eq!(p.receive()["t"], "caps");
             p
@@ -486,12 +587,47 @@ mod tests {
     }
 
     #[test]
+    fn trees_from_nested_multiplexers_are_not_used() {
+        let rig = Rig::new("nested");
+        rig.server.set_wanted(true);
+        let mut p = Program(BufReader::new(UnixStream::connect(&rig.path).unwrap()));
+        // Not this process's pid, so there's no telling that tmux is stale.
+        p.send(json!({"t":"hello","pid":1,"mux":[{"kind":"tmux","server":"/tmp/tmux","pane":"%3"},{"kind":"zellij","server":"s","pane":"3"}]}));
+        p.send(json!({"t":"enable"}));
+        p.send_tree("nested");
+        p.send(json!({"t":"disable"}));
+        p.send(json!({"t":"enable"}));
+        // No `demand` in between.
+        assert_eq!((&p.receive()["t"], &p.receive()["t"]), (&json!("caps"), &json!("caps")));
+        p.send_tree("nested");
+        // Another program in the pane still works.
+        let mut direct = rig.program("3");
+        direct.send_tree("direct");
+        rig.wait(|s| name(s).is_some());
+        assert_eq!(name(&rig.server).unwrap(), "direct");
+    }
+
+    #[test]
+    fn the_nearest_multiplexer_is_found() {
+        let ps = "    1     0 /sbin/launchd\n  10     1 /opt/homebrew/bin/zellij\n  11    10 -zsh\n  12    11 demo\n\
+                  20     1 /opt/homebrew/bin/tmux\n  21    20 /bin/zsh\n  22    21 demo\n  30     1 /Applications/Some App/demo\n";
+        assert_eq!([12, 22, 30, 99].map(|pid| zellij_is_innermost(ps, pid)), [true, false, false, false]);
+    }
+
+    #[test]
+    fn the_peers_pid_is_known() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert_eq!(peer_pid(&a), cfg!(target_os = "macos").then(std::process::id));
+    }
+
+    #[test]
     fn a_link_leads_to_the_latest_socket() {
         let (one, two) = (Rig::new("link-one"), Rig::new("link-two"));
         let well_known = one.path.with_file_name("dir").join("socket");
         link(&one.path, &well_known).unwrap();
         link(&two.path, &well_known).unwrap();
         let mut p = Program(BufReader::new(UnixStream::connect(&well_known).unwrap()));
+        // The hello from before draft 0.3.2 works too.
         p.send(json!({"t":"hello","mux":"zellij","session":"s","pane":"3"}));
         p.send(json!({"t":"enable"}));
         p.send_tree("linked");

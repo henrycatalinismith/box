@@ -41,11 +41,14 @@ pub fn size() -> (u16, u16) {
 /// Connects to the terminal's socket and says which zellij pane this is.
 /// Tries the well-known path if the variable is unset or out of date.
 pub fn connect(name: &str) -> Option<UnixStream> {
-    let session = std::env::var("ZELLIJ_SESSION_NAME").ok()?;
-    let pane = std::env::var("ZELLIJ_PANE_ID").ok()?;
+    let var = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let mut mux = vec![json!({"kind": "zellij", "server": var("ZELLIJ_SESSION_NAME")?, "pane": var("ZELLIJ_PANE_ID")?})];
+    if let (Some(tmux), Some(pane)) = (var("TMUX"), var("TMUX_PANE")) {
+        mux.push(json!({"kind": "tmux", "server": tmux.split(',').next(), "pane": pane}));
+    }
     let paths = std::env::var_os(osc508::SOCKET_ENV).map(Into::into).into_iter().chain(osc508::socket::well_known_path());
     let mut stream = paths.filter_map(|p: std::path::PathBuf| UnixStream::connect(p).ok()).next()?;
-    send(&mut stream, json!({"t": "hello", "v": 1, "name": name, "pid": std::process::id(), "mux": "zellij", "session": session, "pane": pane}));
+    send(&mut stream, json!({"t": "hello", "v": 1, "name": name, "pid": std::process::id(), "mux": mux}));
     Some(stream)
 }
 
